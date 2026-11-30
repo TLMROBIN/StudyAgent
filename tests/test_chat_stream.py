@@ -4464,3 +4464,41 @@ def test_complete_math_reply_reviews_only_ambiguous_numbers(monkeypatch, candida
     ))
     assert result.allowed is allowed
     assert len(called) == review_calls
+
+
+def test_topic_audit_binds_new_conversation_and_records_visible_reply(tmp_path, monkeypatch):
+    from backend.services import topic_decision_audit as audit
+    from backend.services.filter_service import FilterDecision
+
+    monkeypatch.setattr(audit, "AUDIT_DIRECTORY", tmp_path)
+    session_factory = _build_session_factory()
+    current_user = _create_student(session_factory)
+
+    async def fake_check(*args, **kwargs):
+        audit.record_topic_context(laya_payload={"subject": "物理", "text": "合力怎么求", "context": ""})
+        return FilterDecision(True, "topic_model_academic", "物理")
+
+    async def fake_stream(messages, fallback_text, **kwargs):
+        yield "请先画出受力图，再判断各力方向。"
+
+    monkeypatch.setattr(chat_router, "_check_chat_question", fake_check)
+    monkeypatch.setattr(chat_router.llm_service, "stream_response", fake_stream)
+    monkeypatch.setattr(chat_router.rag_service, "retrieve", lambda *args, **kwargs: RetrievalResult(context="", chunks=[]))
+    monkeypatch.setattr(chat_router.question_cache_service, "is_cacheable", lambda **kwargs: False)
+    with session_factory() as db:
+        response = asyncio.run(chat_router.stream_chat(
+            ChatRequest(subject="物理", message="合力怎么求", request_id="audit-new-conversation"),
+            db, current_user, FakeRequest(),
+        ))
+        events = _parse_sse(asyncio.run(_read_streaming_response(response)))
+        assert events[-1][0] == "done"
+    records = [json.loads(line) for path in tmp_path.glob("*.jsonl") for line in path.read_text().splitlines()]
+    decision = next(row for row in records if row["phase"] == "input_decision")
+    binding = next(row for row in records if row["phase"] == "message_bound")
+    end = next(row for row in records if row["phase"] == "request_end")
+    assert decision["conversation_key"] is None
+    assert binding["conversation_key"] and binding["message_key"]
+    assert decision["attempt_id"] == binding["attempt_id"] == end["attempt_id"]
+    assert end["outcome"] == "completed" and end["first_visible_ms"] is not None
+    assert end["input_decision_recorded"]
+    assert decision["snapshot_saved"]

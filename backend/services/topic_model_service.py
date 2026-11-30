@@ -16,6 +16,7 @@ import httpx
 
 from backend.config import get_settings
 from backend.services.first_refusal_audit import record_model
+from backend.services.topic_decision_audit import record_topic_context
 from backend.services.metrics_service import chat_topic_model_seconds, chat_topic_model_total
 
 logger = logging.getLogger(__name__)
@@ -103,6 +104,8 @@ class TopicModelService:
             "context": (context or "")[-CONTEXT_MAX_CHARS:],
             "kind": kind,
         }
+        if kind == "input":
+            record_topic_context(laya_payload=payload)
         started = perf_counter()
         if kind == "input":
             record_model(laya_kind=metric_kind or kind, laya_status="pending",

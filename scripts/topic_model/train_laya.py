@@ -12,7 +12,7 @@ from collections import Counter
 from pathlib import Path
 
 from topic_model_common import LABELS, LAYA_TOPIC_QUESTIONS, format_input
-from train import INPUT_FORMAT_VERSION, report, resolve_labels, split
+from train import INPUT_FORMAT_VERSION, report, resolve_labels, split, training_manifest
 
 
 def state(sample: dict) -> str:
@@ -80,6 +80,7 @@ def main() -> None:
         "backend": "laya", "model_version": args.out.name, "base_model": str(args.base_model),
         "labels": list(LABELS), "input_format_version": INPUT_FORMAT_VERSION,
         "train_size": len(train_set), "eval_size": len(eval_set), "metrics": metrics,
+        "training_manifest": training_manifest(train_set, eval_set),
     }
     (args.out / "topic_model_meta.json").write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
     print(json.dumps(metrics, ensure_ascii=False, indent=2))

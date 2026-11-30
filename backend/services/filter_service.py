@@ -55,6 +55,21 @@ class FilterService:
     def rules_status(self) -> dict[str, object]:
         return self._rules_payload(self._engine.snapshot())
 
+    def audit_snapshot(self) -> dict:
+        snapshot = self._engine.snapshot()
+        return {
+            "source": snapshot.source,
+            "subjects": snapshot.subjects,
+            "generic_tokens": snapshot.generic_tokens,
+            "generic_min_length": snapshot.generic_min_length,
+            "rules": [
+                {"id": rule.id, "layer": rule.layer, "type": rule.type,
+                 "pattern": rule.raw_pattern, "flags": rule.pattern.flags,
+                 "subjects": rule.subjects}
+                for rules in snapshot.rules_by_layer.values() for rule in rules
+            ],
+        }
+
     @staticmethod
     def _rules_payload(snapshot: RuleSnapshot) -> dict[str, object]:
         return {

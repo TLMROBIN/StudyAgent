@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+import hashlib
 import json
 import random
 import sys
@@ -59,6 +60,21 @@ def resolve_labels(samples: list[dict], review_csv: str | None) -> list[dict]:
 
 def split(samples: list[dict], eval_ratio: float, seed: int) -> tuple[list[dict], list[dict]]:
     """同一正文跨上下文、学科与标签分到同一组，对抗题正文不进入训练。"""
+    if any("purpose" in sample for sample in samples):
+        if any(sample.get("purpose") not in {"train", "calibration"} for sample in samples):
+            raise SystemExit("Explicit weekly datasets require train/calibration roles; test and quarantine cannot be trained")
+        group_roles = {}
+        input_roles = {}
+        for sample in samples:
+            role = sample["purpose"]
+            group = sample["group"]
+            wire = normalize(format_input(sample["subject"], sample["text"], sample.get("context")))
+            if group_roles.setdefault(group, role) != role or input_roles.setdefault(wire, role) != role:
+                raise SystemExit("Training and calibration contain overlapping conversations or model inputs")
+        return (
+            [s for s in samples if s["purpose"] == "train"],
+            [s for s in samples if s["purpose"] == "calibration"],
+        )
     adversarial = [s for s in samples if s["source"] == "adversarial"]
     groups: dict[str, list[dict]] = defaultdict(list)
     adversarial_texts = {normalize(s.get("text") or s["sample_id"]) for s in adversarial}
@@ -78,6 +94,16 @@ def split(samples: list[dict], eval_ratio: float, seed: int) -> tuple[list[dict]
         for index, key in enumerate(keys):
             (evaluation if index < cut else train).extend(groups[key])
     return train, evaluation
+
+
+def training_manifest(train_set: list[dict], eval_set: list[dict]) -> dict:
+    def members(rows):
+        return [
+            {"sample_key": row.get("sample_key"), "group": row.get("group"),
+             "input_sha256": hashlib.sha256(format_input(row["subject"], row["text"], row.get("context")).encode()).hexdigest()}
+            for row in rows
+        ]
+    return {"train": members(train_set), "calibration": members(eval_set)}
 
 
 def _encode(tokenizer, batch: list[dict], max_length: int):
@@ -225,6 +251,7 @@ def main(argv: list[str] | None = None) -> int:
         "train_size": len(train_set),
         "eval_size": len(eval_set),
         "metrics": metrics,
+        "training_manifest": training_manifest(train_set, eval_set),
     }
     (out / "topic_model_meta.json").write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
     errors = [

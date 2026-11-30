@@ -46,6 +46,7 @@ def test_local_accept_and_cached_rejection_keep_distinct_provenance(tmp_path, mo
 
     asyncio.run(run())
     records = [json.loads(line) for path in tmp_path.glob("*.jsonl") for line in path.read_text().splitlines()]
+    records = [r for r in records if r.get("phase") == "input_decision"]
     assert [r["source"] for r in records] == ["laya", "cache"]
     assert records[0]["event_key"] == records[1]["event_key"]
     assert records[0]["candidate"] and records[1]["candidate"]
@@ -95,6 +96,67 @@ def test_unavailable_local_model_still_records_real_remote_review(tmp_path, monk
         assert trace["classifier_called"] is True
         assert trace["source"] == "classifier"
         assert trace["input_kind"] == "ordinary"
+        await service.aclose()
+
+    asyncio.run(run())
+
+
+def test_context_is_frozen_and_kept_out_of_operational_records(tmp_path, monkeypatch):
+    monkeypatch.setattr(audit, "AUDIT_DIRECTORY", tmp_path)
+    with audit.capture_topic_context() as context:
+        payload = {"text": "不会", "context": "private-name 的上一问", "subject": "物理"}
+        audit.record_topic_context(laya_payload=payload)
+        payload["context"] = "edited afterwards"
+    attempt = audit.start_topic_audit(user_id=123, request_id="retry")
+    audit.log_topic_decision(
+        subject="物理", question="private-name 不会", allowed=True, reason="topic_model_academic",
+        models={"input_kind": "contextual"}, started=perf_counter(), request_id="retry",
+        user_id=123, conversation_id=None, has_image=False, attempt=attempt, context=context,
+        redactor=lambda value: value.replace("private-name", "[隐去]"), rules={"version": "fixture"},
+    )
+    audit.bind_topic_message(attempt, conversation_id=456, message_id=789)
+    audit.observe_topic_frame(attempt, 'event: meta\ndata: {"conversation_id":456}\n\n')
+    assert "_first_visible_ms" not in attempt
+    audit.observe_topic_frame(attempt, 'event: done\ndata: {"content":"你先画受力图"}\n\n')
+    audit.finish_topic_audit(attempt, "completed")
+    records = [json.loads(line) for path in tmp_path.glob("*.jsonl") for line in path.read_text().splitlines()]
+    assert {row["attempt_id"] for row in records} == {attempt["attempt_id"]}
+    snapshot = json.loads(next((tmp_path / "review").glob("*.jsonl")).read_text())
+    assert snapshot["evidence"]["laya_payload"]["context"] == "[隐去] 的上一问"
+    assert "private-name" not in json.dumps(records)
+    assert "不会" not in json.dumps(records, ensure_ascii=False)
+    assert records[-1]["first_visible_ms"] is not None
+    assert records[-1]["input_decision_recorded"] is True
+    assert records[-2]["conversation_key"] is not None
+    assert audit._key("request|123|retry") == attempt["event_key"]
+    retry = audit.start_topic_audit(user_id=123, request_id="retry")
+    assert retry["event_key"] == attempt["event_key"]
+    assert retry["attempt_id"] != attempt["attempt_id"]
+
+
+def test_academic_cache_retains_model_provenance_and_supports_legacy_values():
+    class Classifier:
+        calls = 0
+
+        async def complete_response(self, *args, **kwargs):
+            self.calls += 1
+            return "academic"
+
+    llm = Classifier()
+    service = IntentClassifyService(
+        topic_model=TopicModelService(mode="off"), store_backend=MemoryStore(), llm=llm,
+    )
+
+    async def run():
+        with trace_first_question(True) as original:
+            assert await service.classify_topic(question="合力", subject="物理") == "academic"
+        with trace_first_question(True) as cached:
+            assert await service.classify_topic(question="合力", subject="物理") == "academic"
+        assert llm.calls == 1 and cached["source"] == "cache"
+        assert cached["classifier_prompt_hash"] == original["classifier_prompt_hash"]
+        key = service._topic_cache_key("input", "物理", "旧缓存")
+        service.store_backend.set(key, "academic", ttl_seconds=100)
+        assert await service.classify_topic(question="旧缓存", subject="物理") == "academic"
         await service.aclose()
 
     asyncio.run(run())

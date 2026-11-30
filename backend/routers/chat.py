@@ -59,8 +59,11 @@ from backend.services.agent_role_service import (
 )
 from backend.services.chat_attachment_service import StoredChatAttachment, chat_attachment_service
 from backend.services.chat_image_understanding_service import ImageUnderstandingResult, chat_image_understanding_service
-from backend.services.topic_decision_audit import log_topic_decision
-from backend.services.first_refusal_audit import log_first_refusal, trace_first_question
+from backend.services.topic_decision_audit import (
+    bind_topic_message, capture_topic_context, finish_topic_audit, log_topic_decision,
+    observe_topic_frame, record_topic_output, start_topic_audit,
+)
+from backend.services.first_refusal_audit import _redacted_question, log_first_refusal, record_model, trace_first_question
 from backend.services.filter_service import AMBIGUOUS_NUMERIC_RULES, FilterDecision, OutputValidation, filter_service
 from backend.services.llm_quota_service import QuotaDenied, QuotaReservation, llm_quota_service
 from backend.services.llm_service import LLMCallError, MODEL_CALL_FAILED_MESSAGE, LeadingModeTagParser, LLMService, LLMStreamEvent, LLMUsage, closing_llm_stream, llm_service
@@ -754,6 +757,10 @@ async def _check_contextual_topic(
     if after_block and previous_prompt:
         # A block disables the shortcut, but the student can return to the prior exercise.
         previous_question = next((text for role, text in reversed(history_pairs) if role == MessageRole.USER.value), None)
+    record_model(
+        previous_source=previous_source or "unknown",
+        contextual_model_eligible=bool(previous_prompt) and not after_block and previous_source == "llm",
+    )
     topic = await intent_classify_service.classify_topic_with_source(
         question=question, subject=subject, model_key=model_key,
         context=previous_question,
@@ -2328,6 +2335,7 @@ async def _stream_chat(
         if not conversation:
             replay_state = None
         elif replay_state.status == "completed" and replay_state.final_content:
+            request.state.topic_audit["_exit_kind"] = "completed_replay"
             completed_role = snapshot_from_replay(replay_state.role_snapshot, payload.role_id) or ResolvedRoleSnapshot.none(
                 payload.role_id
             )
@@ -2381,6 +2389,7 @@ async def _stream_chat(
             has_image_turn = True
         existing_assistant = _assistant_message_for_turn(db, conversation.id, user_turn_index)
         if existing_assistant:
+            request.state.topic_audit["_exit_kind"] = "existing_reply"
             if payload.request_id:
                 request_replay_service.mark_completed(
                     user_id=current_user.id,
@@ -2497,6 +2506,7 @@ async def _stream_chat(
         understanding=image_understanding,
     ):
         bypassed_role = role_snapshot.bypassed()
+        request.state.topic_audit["_exit_kind"] = "image_short_circuit"
         short_circuit_text = _build_short_circuit_reply(payload.subject, image_understanding)
         # 图片与学科无关属于拒绝，不是答疑回合：学生历史里不应留下这一问一答。
         # 图片看不清（is_academic 为真）是正常的引导提示，仍然保留。
@@ -2560,8 +2570,9 @@ async def _stream_chat(
         _latest_topic_turn(conversation.messages, before_turn=user_turn_index)
         if contextual_gate and conversation is not None else (None, None)
     )
+    request.state.chat_conversation_created_at = conversation.created_at.isoformat() if conversation is not None else None
     topic_started = perf_counter()
-    with trace_first_question(True) as audit_models:
+    with capture_topic_context() as audit_context, trace_first_question(True) as audit_models:
         decision = await _check_chat_question(
             filter_question,
             payload.subject,
@@ -2583,6 +2594,10 @@ async def _stream_chat(
         request_id=payload.request_id, user_id=current_user.id,
         conversation_id=conversation.id if conversation is not None else None,
         has_image=has_image_turn,
+        attempt=request.state.topic_audit,
+        context={"history": [list(pair) for pair in history_pairs[-4:]], **audit_context},
+        redactor=lambda text: _redacted_question(text, current_user, max_chars=6000),
+        rules=filter_service.audit_snapshot(),
     )
     if decision.reason == "topic_classifier_unavailable":
         if payload.request_id:
@@ -2690,6 +2705,7 @@ async def _stream_chat(
                 role_snapshot=role_snapshot.replay_snapshot(),
             )
 
+    request.state.chat_conversation_created_at = conversation.created_at.isoformat()
     verified_message = persisted_user_message or (replayed_user_message if replay_state else None)
     topic_source = {
         "topic_verified": "llm",
@@ -3551,6 +3567,7 @@ async def _stream_chat(
                         break
                     if not validation.allowed:
                         _record_stream_safety_rewrite(validation, subject=subject)
+                        record_topic_output(request.state.topic_audit, issues=validation.issues, rule_id=validation.rule_id)
                         rewritten_text = _compose_safe_rewrite(
                             emitted_text,
                             socratic_service.safe_guided_rewrite(prompt_question, subject, prompt.stage, image_related=has_image_turn),
@@ -3620,6 +3637,7 @@ async def _stream_chat(
                         next_topic_check_at = max(len(candidate_text), 180) + 240
                     if not validation.allowed:
                         _record_stream_safety_rewrite(validation, subject=subject)
+                        record_topic_output(request.state.topic_audit, issues=validation.issues, rule_id=validation.rule_id)
                         if math_followup and validation.issues == ["direct_answer_detected"]:
                             rewritten_text = await _repair_math_followup(
                                 prompt.messages, visible=emitted_text, question=prompt_question,
@@ -3943,9 +3961,12 @@ async def stream_chat(
         raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail="Unsupported subject")
     ensure_chat_allowed(current_user)
     generation_lock = await _acquire_generation_lock(current_user.id)
+    attempt = start_topic_audit(user_id=current_user.id, request_id=payload.request_id)
+    request.state.topic_audit = attempt
     try:
         response = await _stream_chat(payload, db, current_user, request, image_upload=image_upload)
     except BaseException as exc:
+        finish_topic_audit(attempt, "cancelled" if isinstance(exc, asyncio.CancelledError) else "failed")
         _set_user_turn_delivery_status(
             db,
             conversation_id=getattr(request.state, "chat_conversation_id", None),
@@ -3959,6 +3980,13 @@ async def stream_chat(
     finally:
         _discard_pending_attachment(request)
 
+    audit_conversation_id = getattr(request.state, "chat_conversation_id", None)
+    bind_topic_message(
+        attempt, conversation_id=audit_conversation_id,
+        message_id=getattr(request.state, "chat_user_message_id", None),
+        conversation_created_at=getattr(request.state, "chat_conversation_created_at", None),
+        turn_index=getattr(request.state, "chat_user_turn_index", None),
+    )
     original_iterator = response.body_iterator
 
     async def consume():
@@ -3967,6 +3995,7 @@ async def stream_chat(
         try:
             async for frame in original_iterator:
                 frame_text = frame.decode("utf-8") if isinstance(frame, bytes) else frame
+                observe_topic_frame(attempt, frame_text)
                 if "event: done" in frame_text and delivery_status is None:
                     delivery_status = "completed"
                 elif "event: error" in frame_text and delivery_status is None:
@@ -3989,6 +4018,7 @@ async def stream_chat(
             failure_reason = _exception_reason(exc)
             raise
         finally:
+            finish_topic_audit(attempt, delivery_status or "cancelled")
             _set_user_turn_delivery_status(
                 db,
                 conversation_id=getattr(request.state, "chat_conversation_id", None),

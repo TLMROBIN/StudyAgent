@@ -40,7 +40,7 @@ def classifier_provenance(model_key: str | None) -> dict[str, str]:
     return fields
 
 
-def _redacted_question(text: str, student: User) -> str:
+def _redacted_question(text: str, student: User, *, max_chars: int = 1200) -> str:
     text = unicodedata.normalize("NFKC", text)
     for value in (student.full_name, student.student_no, student.username):
         if value:
@@ -49,7 +49,7 @@ def _redacted_question(text: str, student: User) -> str:
     text = re.sub(r"(?i)(密码|口令|验证码|token|api[_ -]?key)\s*[:=：是为]\s*[^\s，。；]+", r"\1：[已隐去]", text)
     text = re.sub(r"(?i)\b(?:bearer\s+[\w.~+/=-]+|sk-[\w-]{8,})", "[已隐去]", text)
     text = re.sub(r"(?:姓名|我叫|学号|考号)\s*[:：]?\s*[\w·-]+", "[已隐去]", text)
-    return mask_pii(text)[:1200]
+    return mask_pii(text)[:max_chars]
 
 
 def log_first_refusal(db: Session, *, student: User, subject: str, question: str,

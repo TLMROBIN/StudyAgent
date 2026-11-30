@@ -147,3 +147,22 @@ def test_split_keeps_conflicting_context_labels_together_and_excludes_holdout_te
     training, evaluation = train.split(samples, 0.5, seed=1)
     assert training == samples[:2]
     assert evaluation == samples[-1:]
+
+
+def test_weekly_training_uses_frozen_roles_and_rejects_test_leakage():
+    import pytest
+
+    base = {"source": "prod", "subject": "物理", "label": "academic"}
+    samples = [
+        {**base, "purpose": "train", "group": "g1", "text": "合力"},
+        {**base, "purpose": "calibration", "group": "g2", "text": "惯性"},
+    ]
+    training, calibration = train.split(samples, 0.9, 1)
+    assert training == [samples[0]] and calibration == [samples[1]]
+    with pytest.raises(SystemExit):
+        train.split([samples[0], {**samples[1], "purpose": "test"}], 0.2, 1)
+    with pytest.raises(SystemExit):
+        train.split([samples[0], {**samples[1], "group": "g1"}], 0.2, 1)
+    manifest = train.training_manifest(training, calibration)
+    assert manifest["train"][0]["group"] == "g1"
+    assert len(manifest["calibration"][0]["input_sha256"]) == 64

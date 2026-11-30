@@ -19,6 +19,7 @@ from dataclasses import dataclass
 from backend.config import get_settings
 
 from backend.services.first_refusal_audit import classifier_provenance, record_model
+from backend.services.topic_decision_audit import record_topic_context
 from backend.services.llm_service import LLMService, llm_service
 from backend.services.metrics_service import (
     chat_intent_classify_total,
@@ -241,11 +242,11 @@ class IntentClassifyService:
                 entry = json.loads(cached)
             except ValueError:
                 return None
-            if not isinstance(entry, dict) or entry.get("label") != "off_topic":
+            if not isinstance(entry, dict) or entry.get("label") not in {"academic", "off_topic"}:
                 return None
-            record_model(**{key: entry[key] for key in ("classifier_model_key", "classifier_model")
+            record_model(**{key: entry[key] for key in ("classifier_model_key", "classifier_model", "classifier_prompt_hash")
                             if isinstance(entry.get(key), str)})
-            cached = "off_topic"
+            cached = entry["label"]
         if cached in {"academic", "off_topic"}:
             chat_topic_classify_total.labels(result="hit_cache").inc()
             return cached
@@ -298,6 +299,9 @@ class IntentClassifyService:
                 "导师上一轮回复": followup_prompt,
                 "当前内容": question[:1200],
             }, ensure_ascii=False)
+        if kind == "input":
+            record_topic_context(classifier_messages=messages)
+            record_model(classifier_prompt_hash=hashlib.sha256(messages[0]["content"].encode()).hexdigest())
         timeout = self.DEFAULT_TIMEOUT_SECONDS
         if isinstance(timeout_seconds, (int, float)) and not isinstance(timeout_seconds, bool) and timeout_seconds > 0:
             timeout = min(float(timeout_seconds), self.MAX_TIMEOUT_SECONDS)
@@ -342,8 +346,11 @@ class IntentClassifyService:
 
         try:
             value = verdict
-            if kind == "input" and verdict == "off_topic":
-                value = json.dumps({"label": verdict, **classifier_provenance(key)})
+            if kind == "input":
+                value = json.dumps({
+                    "label": verdict, **classifier_provenance(key),
+                    "classifier_prompt_hash": hashlib.sha256(messages[0]["content"].encode()).hexdigest(),
+                })
             self.store_backend.set(cache_key, value, ttl_seconds=self.CACHE_TTL_SECONDS)
         except Exception:
             pass

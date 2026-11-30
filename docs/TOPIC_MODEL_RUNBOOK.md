@@ -302,3 +302,31 @@ TOPIC_CONTEXTUAL_MODEL_ACCEPT_THRESHOLD=0.5848
 这条记录覆盖进入主输入话题过滤的请求。前置鉴权、配额、图片安全短路和直接命中整段重放等分支不属于该分母。文件记录的是输入判定，后续生成失败、停止和输出拦截仍需结合原消息状态分析。首问尚无会话编号时，使用时间、subject 和 `text_key` 在服务器关联原始私有数据，关联不唯一时保留待定。记录写入失败会输出固定错误标记，周检须检查是否存在采集缺口。
 
 2026-11-30 核验的生产配置是普通模型 `ordinary-last-two-v2`、阈值 0.854，上下文模型 `follow-1120`、阈值 0.938。此前历史计数混合输入与输出远程分类，无法从聚合指标还原候选复核率。每周报告应从新记录起算实测来源，历史离线评分单列，并在实际调整前重新检查生产配置。
+
+## 6. 冻结上下文与周样本工具（2026-11-30）
+
+采集格式升级为 schema 2。每次进入答疑生成入口分配独立 attempt_id，同一 request_id 的重试保留相同 event_key。事件阶段为 request_start、input_decision、message_bound、output_rewrite 和 request_end。首问创建会话后补写匿名会话、消息和轮次关联。request_end 记录首个含可见内容的 SSE chunk/done 耗时、最终生成状态及输出改写次数；输入是否放行仍从 input_decision 判断。已完成重放、已有回复及图片前置短路通过 exit_kind 标明。
+
+关联密钥改为私有目录中的 .correlation-key，独立于登录 JWT 密钥。文件须随数据卷保留并纳入受控备份。schema 1 与 schema 2 的匿名哈希不能直接互相匹配。审核元数据文件不含正文；受限的 review 子目录保存脱敏证据，包括原问题、最近上下文、实际截断后的 Laya payload 和远程分类消息。记录保存成功标志、原始证据的带密钥哈希及截断标志。复核证据受同样的 35 天清理策略保护。规则实际快照按版本保存于 rules 子目录，判定中引用规则版本、分类提示词哈希和审核管线指纹。
+
+周任务必须在 backend 容器中读取目录。以下为窗口示例，运行前核验当期日期：
+
+```bash
+docker compose exec -T backend python scripts/topic_model/weekly_review.py \
+  --start 2026-11-30T00:00:00+08:00 --end 2026-12-07T00:00:00+08:00 \
+  --out data/topic-decisions/collections/20261207
+```
+
+工具默认抽取最多 200 条自然流量基准、100 条定向难例和 10 段完整窗口内会话，各自记录抽样单位、概率与分母。三组可能重合；总体比例仅按自然基准样本计算，难例与序列另报。manifest 汇总去重前后轮次、实际复核和 Laya 直放计数、缺失证据、缺失关联及未结束请求。跨窗口结束的请求保留一小时生命周期补齐宽限。manifest 已存在时拒绝覆盖冻结样本。
+
+首次建立数据登记簿时，应把已知训练输入注册进去。--legacy-states 可重复传入 Laya 格式 JSONL，或用 - 从标准输入读取；该操作在容器内使用当前关联密钥生成历史输入指纹，原文不写入登记簿。已知历史输入重复、跨用途重复及会话时间缺失的相关组进入 quarantine。2026-11-30 以前创建的旧会话优先分给 train，新的会话使用固定种子的 70/15/15 划分。未知历史曝露仍需在正式验收前核查。
+
+review.jsonl 保存训练、校准和待定材料，sealed-test-review.jsonl 单独封存最终验收材料。先标注和分析前者，冻结候选模型及阈值之后才打开后者。逐条填写 label（academic/off_topic/skip）、boundary_label（如 none、final_answer_requested）、evidence_sufficient 和 label_reason。错误作答仍保留 academic。已在参数选择时查看的材料不得重新作为该候选的最终验收。
+
+```bash
+docker compose exec -T backend python scripts/topic_model/weekly_review.py \
+  --labels data/topic-decisions/collections/20261207/review-labeled.jsonl \
+  --out data/topic-decisions/collections/20261207/partitions
+```
+
+导出结果保留训练脚本所需的 text/context/subject 和明确标签；上下文候选缺少实际模型输入时保留待补。train 与 calibration 可合并后交给既有训练入口，脚本按预先用途切分，并拒绝 test/quarantine 及跨用途会话、相同模型输入。既有未标用途的数据保持原处理方式。成功训练的模型元数据保存实际训练与校准成员的匿名键、会话组和输入指纹，供下一轮查重。
