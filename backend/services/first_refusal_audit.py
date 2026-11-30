@@ -26,7 +26,7 @@ def trace_first_question(enabled: bool):
         _model_trace.reset(token)
 
 
-def record_model(**fields: str) -> None:
+def record_model(**fields: str | float | bool) -> None:
     trace = _model_trace.get()
     if trace is not None:
         trace.update(fields)

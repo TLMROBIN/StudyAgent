@@ -59,6 +59,7 @@ from backend.services.agent_role_service import (
 )
 from backend.services.chat_attachment_service import StoredChatAttachment, chat_attachment_service
 from backend.services.chat_image_understanding_service import ImageUnderstandingResult, chat_image_understanding_service
+from backend.services.topic_decision_audit import log_topic_decision
 from backend.services.first_refusal_audit import log_first_refusal, trace_first_question
 from backend.services.filter_service import AMBIGUOUS_NUMERIC_RULES, FilterDecision, OutputValidation, filter_service
 from backend.services.llm_quota_service import QuotaDenied, QuotaReservation, llm_quota_service
@@ -2559,7 +2560,8 @@ async def _stream_chat(
         _latest_topic_turn(conversation.messages, before_turn=user_turn_index)
         if contextual_gate and conversation is not None else (None, None)
     )
-    with trace_first_question(conversation is None) as audit_models:
+    topic_started = perf_counter()
+    with trace_first_question(True) as audit_models:
         decision = await _check_chat_question(
             filter_question,
             payload.subject,
@@ -2574,6 +2576,14 @@ async def _stream_chat(
         and practice_review_turn
     ):
         decision = FilterDecision(True, "practice_answer_submission", payload.subject)
+    log_topic_decision(
+        subject=payload.subject, question=filter_question,
+        allowed=decision.allowed, reason=decision.reason or "",
+        models=audit_models, started=topic_started,
+        request_id=payload.request_id, user_id=current_user.id,
+        conversation_id=conversation.id if conversation is not None else None,
+        has_image=has_image_turn,
+    )
     if decision.reason == "topic_classifier_unavailable":
         if payload.request_id:
             request_replay_service.forget(user_id=current_user.id, request_id=payload.request_id)

@@ -133,6 +133,8 @@ class IntentClassifyService:
         contextual_model_eligible: bool = False,
     ) -> TopicVerdict:
         """Return the verdict and whether the existing classifier verified it."""
+        if kind == "input":
+            record_model(input_kind="contextual" if followup_prompt is not None else "ordinary")
         normalized = "".join(question.split()).lower()
         if not normalized:
             return TopicVerdict("off_topic")
@@ -309,6 +311,8 @@ class IntentClassifyService:
         else:
             model_keys = (model_key,)
 
+        if kind == "input":
+            record_model(classifier_called=True)
         for index, key in enumerate(model_keys):
             try:
                 raw = await asyncio.wait_for(

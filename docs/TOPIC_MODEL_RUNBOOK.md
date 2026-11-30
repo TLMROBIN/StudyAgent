@@ -292,3 +292,13 @@ TOPIC_CONTEXTUAL_MODEL_ACCEPT_THRESHOLD=0.5848
 现有硬规则优先，低分、超时和推理错误继续交给原分类器。短答直放计入 `chat_topic_classify_total{result="model_contextual_academic"}`，普通直放计入 `result="model_academic"`。短答的 15.4% 为离线样本点估计，须以新会话抽样复核实际误放及连续漏放情况。
 
 生产宿主机由 `studyagent-topic-model@ordinary.service` 和 `studyagent-topic-model@contextual.service` 两个用户级 systemd 实例托管，运行参数保存在 `~/.config/studyagent-topic-model/`。回退本地判定可将 `TOPIC_MODEL_MODE` 改为 `off` 后重建 backend。若还需撤销短答路由变更，同时关闭 `TOPIC_CONTEXTUAL_FOLLOWUP_ENABLED`。
+
+## 5. 每周判定记录
+
+输入话题判定结束后，后端将匿名记录写入私有目录 `data/topic-decisions/YYYY-MM-DD.jsonl`。目录权限 0700，文件权限 0600，按 UTC 日分文件，写入新日期记录时清理 35 天前的文件。记录包含带密钥的关联哈希、实际来源、是否放行、候选类别、模型版本、分数、当时阈值、远程复核调用标记及判定耗时。正文、账户编号、访问凭据均不写入文件。生产密钥轮换会改变关联哈希，跨轮换统计须按时间区间处理。
+
+统计时以 `event_key` 去重已提供 request_id 的重试，以 `candidate` 为模型候选分母，以 `classifier_called` 为实际远程复核标志。缓存使用 `source=cache` 单列，规则路径按 reason 单列。相同 request_id 若有多次重新判定，可另外报告尝试次数。未提供 request_id 的请求保留独立事件，不凭文本相同认定为重试。`elapsed_ms` 仅覆盖输入判定，不代表检索、生成或首字延迟。`source=smoke` 是部署探针，周检时排除。
+
+这条记录覆盖进入主输入话题过滤的请求。前置鉴权、配额、图片安全短路和直接命中整段重放等分支不属于该分母。文件记录的是输入判定，后续生成失败、停止和输出拦截仍需结合原消息状态分析。首问尚无会话编号时，使用时间、subject 和 `text_key` 在服务器关联原始私有数据，关联不唯一时保留待定。记录写入失败会输出固定错误标记，周检须检查是否存在采集缺口。
+
+2026-11-30 核验的生产配置是普通模型 `ordinary-last-two-v2`、阈值 0.854，上下文模型 `follow-1120`、阈值 0.938。此前历史计数混合输入与输出远程分类，无法从聚合指标还原候选复核率。每周报告应从新记录起算实测来源，历史离线评分单列，并在实际调整前重新检查生产配置。

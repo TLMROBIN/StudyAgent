@@ -15,6 +15,7 @@ from time import perf_counter
 import httpx
 
 from backend.config import get_settings
+from backend.services.first_refusal_audit import record_model
 from backend.services.metrics_service import chat_topic_model_seconds, chat_topic_model_total
 
 logger = logging.getLogger(__name__)
@@ -103,6 +104,9 @@ class TopicModelService:
             "kind": kind,
         }
         started = perf_counter()
+        if kind == "input":
+            record_model(laya_kind=metric_kind or kind, laya_status="pending",
+                         laya_threshold=self.accept_threshold)
         try:
             response = await self._get_client().post(self.url, json=payload)
             response.raise_for_status()
@@ -111,16 +115,25 @@ class TopicModelService:
             if not 0.0 <= p_academic <= 1.0:
                 raise ValueError("p_academic out of range")
         except httpx.TimeoutException:
+            if kind == "input":
+                record_model(laya_status="timeout")
             chat_topic_model_total.labels(mode=self.mode, kind=metric_kind or kind, result="timeout").inc()
             logger.warning("topic_model_timeout subject=%s kind=%s", subject, kind)
             return None
         except Exception as exc:
+            if kind == "input":
+                record_model(laya_status="error")
             chat_topic_model_total.labels(mode=self.mode, kind=metric_kind or kind, result="error").inc()
             logger.warning("topic_model_failed subject=%s kind=%s error_type=%s", subject, kind, type(exc).__name__)
             return None
         finally:
+            if kind == "input":
+                record_model(laya_elapsed_ms=round((perf_counter() - started) * 1000, 3))
             chat_topic_model_seconds.observe(perf_counter() - started)
         chat_topic_model_total.labels(mode=self.mode, kind=metric_kind or kind, result="ok").inc()
+        if kind == "input":
+            record_model(laya_status="ok", laya_score=p_academic,
+                         laya_version=str(body.get("model_version") or "unknown")[:64])
         return TopicModelResult(
             p_academic=p_academic,
             band=self.band_for(p_academic),
