@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { formulaTemplates, formulaExamples, insertFormulaTemplate } from '../src/utils/formulaEditor.ts'
+import { copiedEquationTemplate, formulaTemplates, formulaExamples, insertFormulaTemplate } from '../src/utils/formulaEditor.ts'
 import { renderRichText } from '../src/utils/richText.ts'
 
 const inline = formulaTemplates[0]
@@ -43,3 +43,16 @@ assert.match(renderRichText('$\\frac{a}{b$'), /message-math-fallback/)
 assert.ok(renderRichText('未完成 $\\frac{a}').includes('未完成'))
 assert.doesNotMatch(renderRichText('<img src=x onerror=alert(1)><script>alert(1)</script>'), /<img|<script/)
 assert.doesNotMatch(renderRichText('```text\n$x$\n```'), /class="katex/)
+
+const copied = 'n₁²\n− n₁n₂\u200b ≧1'
+const copiedTemplate = copiedEquationTemplate(copied)
+assert.ok(copiedTemplate)
+const draft = `折射率条件：${copied}，下一步怎么做？`
+const copiedStart = draft.indexOf(copied)
+const formatted = insertFormulaTemplate(draft, copiedStart, copiedStart + copied.length, copiedTemplate)
+assert.equal(formatted.text, String.raw`折射率条件：$n_{1}^{2} - n_{1}n_{2} \ge 1$，下一步怎么做？`)
+assert.match(renderRichText(formatted.text), /class="katex/)
+assert.doesNotMatch(renderRichText(formatted.text), /message-math-fallback|katex-error/)
+assert.equal(copiedEquationTemplate('n\n1 = 2')?.source, '$n 1 = 2$')
+assert.equal(copiedEquationTemplate('保留这个条件 x = 1'), null)
+assert.equal(copiedEquationTemplate('$x = 1$'), null)

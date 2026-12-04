@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, nextTick, ref } from 'vue'
-import { formulaExamples, formulaTemplates, insertFormulaTemplate, type FormulaTemplate } from '../utils/formulaEditor'
+import { copiedEquationTemplate, formulaExamples, formulaTemplates, insertFormulaTemplate, type FormulaTemplate } from '../utils/formulaEditor'
 import { renderRichText } from '../utils/richText'
 
 const props = defineProps<{ modelValue: string; disabled?: boolean }>()
@@ -17,9 +17,13 @@ const structures = [
   { label: '根号', fields: ['根号内的内容'], source: ([value]: string[]) => `\\sqrt{${value}}` },
   { label: '上标', fields: ['底数', '上标'], source: ([base, exponent]: string[]) => `{${base}}^{${exponent}}` },
   { label: '下标', fields: ['主体', '下标'], source: ([base, subscript]: string[]) => `{${base}}_{${subscript}}` },
+  { label: '上下标', fields: ['主体', '下标', '上标'], source: ([base, subscript, exponent]: string[]) => `{${base}}_{${subscript}}^{${exponent}}` },
 ]
 const structure = ref<(typeof structures)[number] | null>(null)
 const structureFields = ref<string[]>([])
+const selectedEquation = computed(() => copiedEquationTemplate(
+  props.modelValue.slice(selection.value.start, selection.value.end),
+))
 const structureSource = computed(() => {
   if (!structure.value) return ''
   const values = structureFields.value.map((value) => value.trim())
@@ -39,6 +43,11 @@ async function insertStructure() {
   const template = { label: structure.value.label, source: structureSource.value }
   structure.value = null
   await insert(template)
+}
+
+async function formatSelectedEquation() {
+  rememberSelection()
+  if (selectedEquation.value) await insert(selectedEquation.value)
 }
 
 function rememberSelection() {
@@ -91,6 +100,7 @@ function updateText(event: Event) {
         <div class="formula-structure">
           <div class="formula-editor-toolbar" aria-label="按结构填写公式">
             <button v-for="item in structures" :key="item.label" type="button" class="ghost-button" :disabled="disabled || composing" @mousedown.prevent @click="openStructure(item)">填写{{ item.label }}</button>
+            <button type="button" class="ghost-button" :disabled="disabled || composing || !selectedEquation" @mousedown.prevent @click="formatSelectedEquation">整理所选公式</button>
           </div>
           <div v-if="structure" class="formula-structure-form">
             <label v-for="(field, index) in structure.fields" :key="field">
@@ -122,6 +132,7 @@ function updateText(event: Event) {
   <el-dialog v-model="helpOpen" title="Markdown 与公式语法说明" width="min(900px, 96vw)" class="formula-help-dialog" append-to-body @closed="editorOpen && focusEditor()">
     <p>文字使用 Markdown，公式内部使用 LaTeX 语法。用 <code>$…$</code> 写行内公式，用 <code>$$…$$</code> 写独立公式；也支持 <code>\(…\)</code> 和 <code>\[…\]</code>。</p>
     <p>在已有公式内插入模板时只插入 LaTeX 内容，不重复添加定界符。嵌套分式时，可选中根号中的 x 再点“分式”，得到 <code>$\sqrt{\frac{a}{b}}$</code>。</p>
+    <p>可以用「填写上下标」输入带编号又带平方的物理量。粘贴含等号或不等号的算式后，可选中算式，点「整理所选公式」，再检查预览。复制时丢失的上下标需要手动补填。</p>
     <p>公式定界符应成对闭合，花括号用于分组，例如 <code>x_{12}</code>。命令前输入一个反斜杠；公式请写在代码块之外，三个反引号包裹的代码块不会渲染公式。未闭合或错误公式会保留可读内容，部分未知命令会标红显示。</p>
     <div class="formula-help-examples">
       <article v-for="item in formulaExamples" :key="item.label" class="formula-help-example">

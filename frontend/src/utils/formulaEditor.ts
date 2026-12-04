@@ -23,6 +23,7 @@ $$` },
 
 export const formulaExamples: FormulaTemplate[] = [
   ...formulaTemplates,
+  { label: '物理量带上下标', source: String.raw`$n_{1}^{2} - n_{1}n_{2} \ge 1$` },
   { label: '兼容行内写法', source: String.raw`\(x + y\)` },
   { label: '兼容独立写法', source: String.raw`\[x + y\]` },
   { label: '单位与间距', source: String.raw`$v = 5\,\mathrm{m/s}$` },
@@ -31,6 +32,25 @@ export const formulaExamples: FormulaTemplate[] = [
   { label: '加粗', source: '**已知条件**' },
   { label: '列表', source: '- 第一个条件\n- 第二个条件' },
 ]
+
+const superscriptDigits = '⁰¹²³⁴⁵⁶⁷⁸⁹'
+const subscriptDigits = '₀₁₂₃₄₅₆₇₈₉'
+
+/** Convert a selected plain-text equation copied from a rendered formula. */
+export function copiedEquationTemplate(selection: string): FormulaTemplate | null {
+  const text = selection.replace(/[\u200B-\u200D\u2060\uFEFF]/g, '').trim()
+  if (!/[=<>≤≥≦≧≠]/.test(text) || !/^[\sA-Za-z0-9⁰¹²³⁴⁵⁶⁷⁸⁹₀-₉=<>≤≥≦≧≠+\-−×÷*/().^_{}]+$/.test(text)) return null
+  const operators: Record<string, string> = {
+    '≤': '\\le ', '≦': '\\le ', '≥': '\\ge ', '≧': '\\ge ',
+    '≠': '\\ne ', '−': '-', '×': '\\times ', '÷': '\\div ',
+  }
+  const source = text
+    .replace(/\s+/g, ' ')
+    .replace(/[⁰¹²³⁴⁵⁶⁷⁸⁹]+/g, (digits) => '^{' + [...digits].map((digit) => superscriptDigits.indexOf(digit)).join('') + '}')
+    .replace(/[₀-₉]+/g, (digits) => '_{' + [...digits].map((digit) => subscriptDigits.indexOf(digit)).join('') + '}')
+    .replace(/[≤≥≦≧≠−×÷]/g, (operator) => operators[operator])
+  return { label: '整理所选公式', source: '$' + source + '$' }
+}
 
 /** Find math content boundaries, skipping Markdown code and escaped delimiters. */
 function mathContentAt(text: string, start: number, end: number): boolean {
