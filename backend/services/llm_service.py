@@ -284,9 +284,7 @@ class LLMService:
         allowed = {item["key"] for item in options}
         candidate = (model_key or "").strip()
         if not candidate:
-            candidate = self.DEFAULT_CHAT_MODEL_KEY
-            if candidate not in allowed and options:
-                candidate = options[0]["key"]
+            candidate = options[0]["key"] if options else self.DEFAULT_CHAT_MODEL_KEY
         if candidate not in allowed:
             raise ValueError(f"Unsupported chat model: {candidate}")
         return candidate
@@ -433,7 +431,7 @@ class LLMService:
                     select(LLMModelConfig)
                     .options(selectinload(LLMModelConfig.quota_policy))
                     .where(LLMModelConfig.is_enabled.is_(True), LLMModelConfig.capability_text.is_(True))
-                    .order_by(LLMModelConfig.sort_order.asc(), LLMModelConfig.id.asc())
+                    .order_by(LLMModelConfig.is_primary.desc(), LLMModelConfig.sort_order.asc(), LLMModelConfig.id.asc())
                 ).all()
                 return [
                     {
@@ -1075,6 +1073,8 @@ class LLMService:
     def _interactive_text_options(provider: ProviderState, *, deep_reasoning: bool = False) -> dict:
         # These deployed models otherwise spend the short answer budget on
         # hidden reasoning before giving the student any visible guidance.
+        if provider.model.lower() == "minimax-m3.1-flash":
+            return {"reasoning_effort": "high" if deep_reasoning else "low"}
         if provider.model.lower() == "deepseek-v4-flash" or (
             provider.name == "302ai" and provider.model.lower() == "glm-5.3-flash"
         ):

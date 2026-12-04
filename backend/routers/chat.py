@@ -1844,7 +1844,7 @@ def list_chat_models(db: DbSession, current_user: CurrentUser) -> list[ChatModel
         select(LLMModelConfig)
         .options(selectinload(LLMModelConfig.quota_policy))
         .where(LLMModelConfig.is_enabled.is_(True), LLMModelConfig.capability_text.is_(True))
-        .order_by(LLMModelConfig.sort_order.asc(), LLMModelConfig.id.asc())
+        .order_by(LLMModelConfig.is_primary.desc(), LLMModelConfig.sort_order.asc(), LLMModelConfig.id.asc())
     ).all()
     if configured:
         return [_chat_model_read_from_config(db, current_user, item) for item in configured]

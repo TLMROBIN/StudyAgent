@@ -405,6 +405,27 @@ def test_unspecified_chat_model_uses_first_enabled_model_when_default_is_unconfi
     assert service.normalize_chat_model_key(None) == "deepseek-v4-flash"
 
 
+def test_unspecified_chat_model_prefers_configured_primary_over_previous_default():
+    session_factory = _build_session_factory()
+    with session_factory() as session:
+        account = _add_account(session, provider_name="minimax")
+        session.add_all([
+            LLMModelConfig(model_key="glm-5.3-flash-chat", display_name="GLM", provider_model="glm-5.3-flash",
+                           provider_account_id=account.id, sort_order=1),
+            LLMModelConfig(model_key="minimax-m3-1-flash", display_name="MiniMax", provider_model="MiniMax-M3.1-Flash",
+                           provider_account_id=account.id, sort_order=100, is_primary=True),
+        ])
+        session.commit()
+
+    service = LLMService()
+    service._session_factory = session_factory
+    assert service.normalize_chat_model_key(None) == "minimax-m3-1-flash"
+    assert service.normalize_chat_model_key("glm-5.3-flash-chat") == "glm-5.3-flash-chat"
+    provider = service._providers_for_chat_model(None)[0]
+    assert service._interactive_text_options(provider) == {"reasoning_effort": "low"}
+    assert service._interactive_text_options(provider, deep_reasoning=True) == {"reasoning_effort": "high"}
+
+
 def test_text_model_uses_enabled_vision_models_as_image_fallback_chain(monkeypatch):
     session_factory = _build_session_factory()
     session = session_factory()

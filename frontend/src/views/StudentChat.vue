@@ -107,7 +107,7 @@ const MODEL_STATUS_REFRESH_MS = 300000
 const form = reactive({
   subject: '物理',
   message: '',
-  llmModel: 'glm-5.3-flash-chat',
+  llmModel: '',
   deepReasoning: false,
   roleId: null as number | null,
 })
