@@ -137,6 +137,10 @@ class CampusRosterStudent(Base):
     school_id: Mapped[str] = mapped_column(String(128), primary_key=True)
     number: Mapped[str] = mapped_column(String(64), primary_key=True)
     full_name: Mapped[str] = mapped_column(String(64))
+    classroom_id: Mapped[int | None] = mapped_column(
+        ForeignKey("classrooms.id", name="fk_campus_roster_students_classroom_id", ondelete="SET NULL")
+    )
+    classroom: Mapped[Classroom | None] = relationship()
 
 
 class CampusRosterTeacher(Base):

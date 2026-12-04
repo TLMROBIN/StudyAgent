@@ -2,6 +2,7 @@
 from argparse import ArgumentParser
 import csv
 from pathlib import Path
+import re
 from unicodedata import normalize
 
 from sqlalchemy import delete, insert, or_, select
@@ -9,7 +10,8 @@ from sqlalchemy.orm import Session
 
 from backend.config import get_settings
 from backend.database import SessionLocal
-from backend.models.user import CampusIdentity, CampusRosterStudent, CampusRosterTeacher, User, UserRole
+from backend.grade_utils import HIGH_SCHOOL_GRADE_LABELS
+from backend.models.user import CampusIdentity, CampusRosterStudent, CampusRosterTeacher, Classroom, User, UserRole
 
 
 def _read_roster(csv_path: Path, *, teacher: bool = False) -> list[dict[str, str]]:
@@ -18,9 +20,14 @@ def _read_roster(csv_path: Path, *, teacher: bool = False) -> list[dict[str, str
     seen_usernames = set()
     with csv_path.open(encoding="utf-8-sig", newline="") as source:
         reader = csv.DictReader(source)
+        headers = set(reader.fieldnames or [])
         required = {"number", "full_name", "username"} if teacher else {"number", "full_name"}
-        if not required.issubset(reader.fieldnames or []):
+        if not required.issubset(headers):
             raise ValueError("开通名册缺少必要列")
+        placement_columns = {"grade", "classroom"}
+        student_placement = not teacher and bool(placement_columns & headers)
+        if student_placement and not placement_columns.issubset(headers):
+            raise ValueError("开通名册需同时提供 grade 和 classroom 两列")
         for row in reader:
             number = (row["number"] or "").strip()
             name = normalize("NFKC", row["full_name"] or "").strip()
@@ -34,19 +41,61 @@ def _read_roster(csv_path: Path, *, teacher: bool = False) -> list[dict[str, str
                     raise ValueError(f"开通名册第 {reader.line_num} 行教师账号无效")
                 seen_usernames.add(username.casefold())
                 entry["username"] = username
+            if student_placement:
+                grade = normalize("NFKC", row["grade"] or "").strip()
+                classroom = normalize("NFKC", row["classroom"] or "").strip()
+                if grade or classroom:
+                    if grade not in {"1", "2", "3"} or not classroom or len(classroom) > 50:
+                        raise ValueError(f"开通名册第 {reader.line_num} 行年级或班级无效")
+                    entry.update(grade=grade, classroom=classroom)
             roster.append(entry)
     if not roster:
         raise ValueError("开通名册为空")
     return roster
 
 
-def load_roster(csv_path: Path) -> dict[str, str]:
-    return {row["number"]: row["full_name"] for row in _read_roster(csv_path)}
+def load_roster(csv_path: Path) -> dict[str, tuple[str, int | None, str]]:
+    return {
+        row["number"]: (row["full_name"], int(row["grade"]) if "grade" in row else None, row.get("classroom", ""))
+        for row in _read_roster(csv_path)
+    }
+
+
+def _replace_student_roster(
+    db: Session, school_id: str, roster: dict[str, tuple[str, int | None, str]],
+) -> None:
+    placements = {
+        (student.number, student.full_name): student.classroom_id
+        for student in db.scalars(select(CampusRosterStudent).where(CampusRosterStudent.school_id == school_id))
+    }
+    classrooms = {(room.grade, room.name): room for room in db.scalars(select(Classroom))}
+    records = []
+    for number, (name, grade, label) in roster.items():
+        classroom_id = placements.get((number, name))
+        if grade in HIGH_SCHOOL_GRADE_LABELS:
+            number_match = re.fullmatch(r"([1-9]\d*)\s*班?", label)
+            classroom = classrooms.get((grade, label))
+            if number_match:
+                class_number = number_match[1]
+                classroom = (
+                    classrooms.get((grade, class_number))
+                    or classrooms.get((grade, f"{class_number}班"))
+                    or classrooms.get((grade, f"{class_number} 班"))
+                )
+            if classroom is None:
+                classroom = Classroom(grade=grade, name=label)
+                db.add(classroom)
+                db.flush()
+                classrooms[grade, label] = classroom
+            classroom_id = classroom.id
+        records.append(dict(school_id=school_id, number=number, full_name=name, classroom_id=classroom_id))
+    db.execute(delete(CampusRosterStudent).where(CampusRosterStudent.school_id == school_id))
+    db.execute(insert(CampusRosterStudent), records)
 
 
 def import_bindings(
     db: Session, csv_path: Path, school_id: str, *, apply: bool,
-    roster: dict[str, str] | None = None, teacher_roster: list[dict[str, str]] | None = None,
+    roster: dict[str, tuple[str, int | None, str]] | None = None, teacher_roster: list[dict[str, str]] | None = None,
 ) -> tuple[int, int]:
     planned = existing = 0
     seen_ids: set[int] = set()
@@ -91,13 +140,9 @@ def import_bindings(
                 else:
                     db.add(CampusIdentity(school_id=school_id, number=number, user_id=uid))
                     planned += 1
+            if roster is not None:
+                _replace_student_roster(db, school_id, roster)
             if apply:
-                if roster is not None:
-                    db.execute(delete(CampusRosterStudent).where(CampusRosterStudent.school_id == school_id))
-                    db.execute(
-                        insert(CampusRosterStudent),
-                        [{"school_id": school_id, "number": number, "full_name": name} for number, name in roster.items()],
-                    )
                 if teacher_roster is not None:
                     db.execute(delete(CampusRosterTeacher).where(CampusRosterTeacher.school_id == school_id))
                     db.execute(
@@ -116,7 +161,7 @@ def import_bindings(
 def main() -> None:
     parser = ArgumentParser(description=__doc__)
     parser.add_argument("csv_file", type=Path)
-    parser.add_argument("--roster-csv", type=Path)
+    parser.add_argument("--roster-csv", type=Path, help="学生名册，可用 grade（1/2/3）和 classroom 两列设置自动分班")
     parser.add_argument("--teacher-roster-csv", type=Path)
     parser.add_argument("--apply", action="store_true")
     args = parser.parse_args()

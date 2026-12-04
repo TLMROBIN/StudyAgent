@@ -14,6 +14,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from backend.config import Settings
+from backend.grade_utils import effective_promotion_year
 from backend.models.user import CampusIdentity, CampusRosterStudent, CampusRosterTeacher, User, UserRole
 
 
@@ -111,6 +112,7 @@ def _provision_roster_user(
 ) -> User:
     name = normalize("NFKC", profile.name).strip()
     key = (profile.school_id, profile.number)
+    student_classroom = None
     if auto_create_students and profile.role == UserRole.STUDENT:
         if profile.number in blocked_student_numbers:
             raise CampusSsoError("当前学生身份未获准自动开通，请联系管理员")
@@ -147,6 +149,9 @@ def _provision_roster_user(
         ).limit(1)
         if allow_unlisted_students and db.scalar(unbound_name) is not None:
             raise CampusSsoError("发现同名学生的已有账号，请联系管理员核对编号")
+        student_classroom = roster_student.classroom if roster_student is not None else None
+        if student_classroom is None:
+            raise CampusSsoError("开通名册缺少年级或班级，请联系管理员")
         identifier = json.dumps([profile.school_id, profile.external_id], ensure_ascii=False)
         username = "campus-" + hashlib.sha256(identifier.encode()).hexdigest()[:48]
     elif auto_create_teachers and profile.role == UserRole.TEACHER:
@@ -180,6 +185,10 @@ def _provision_roster_user(
         role=profile.role,
         password_hash="!campus-sso:" + secrets.token_urlsafe(32),
     )
+    if student_classroom is not None:
+        user.classroom = student_classroom
+        user.grade = student_classroom.grade
+        user.last_grade_promotion_year = effective_promotion_year()
     db.add(user)
     db.flush()
     return user

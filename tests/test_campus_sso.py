@@ -12,7 +12,8 @@ from sqlalchemy.pool import StaticPool
 
 from backend.config import Settings
 from backend.database import Base, get_db
-from backend.models.user import CampusIdentity, CampusRosterStudent, CampusRosterTeacher, User, UserRole
+from backend.grade_utils import effective_promotion_year
+from backend.models.user import CampusIdentity, CampusRosterStudent, CampusRosterTeacher, Classroom, User, UserRole
 from backend.routers import campus_sso as campus_router
 from backend.security import decode_token
 from backend.services import campus_sso
@@ -112,7 +113,10 @@ def test_http_handoff_only_enrolls_after_browser_confirmation(session_factory, m
     monkeypatch.setattr(campus_router, "store", MemoryStore())
     monkeypatch.setattr(campus_router, "verify_campus_token", lambda token, cfg: student_profile())
     with session_factory() as db:
-        db.add(CampusRosterStudent(school_id="school-1", number="S01", full_name="学生甲"))
+        db.add(CampusRosterStudent(
+            school_id="school-1", number="S01", full_name="学生甲",
+            classroom=Classroom(grade=1, name="5班"),
+        ))
         db.commit()
     app = FastAPI()
     app.include_router(campus_router.router, prefix="/studyagent")
@@ -144,6 +148,8 @@ def test_http_handoff_only_enrolls_after_browser_confirmation(session_factory, m
         user = db.scalar(select(User))
         uid = user.id
         assert decode_token(token)["sub"] == user.username
+        assert (user.grade, user.classroom_label) == (1, "高一5班")
+        assert user.last_grade_promotion_year == effective_promotion_year()
         assert campus_sso.resolve_campus_user(db, student_profile(), auto_create_students=True).id == uid
         assert len(db.scalars(select(User)).all()) == 1
     assert client.post(form.url.path, data={"confirmation": nonce}).status_code == 403
@@ -160,11 +166,14 @@ def test_http_handoff_only_enrolls_after_browser_confirmation(session_factory, m
 
 def test_auto_create_requires_matching_roster_number_name_and_school(session_factory, tmp_path):
     roster_csv = tmp_path / "roster.csv"
-    roster_csv.write_text("number,full_name\nS01,学生甲\n", encoding="utf-8")
+    roster_csv.write_text("number,full_name,grade,classroom\nS01,学生甲,2,2班\n", encoding="utf-8")
     bindings = tmp_path / "bindings.csv"
     bindings.write_text("StudyAgent用户ID,StudyAgent账号,确认的中台学号\n", encoding="utf-8")
     roster = load_roster(roster_csv)
     with session_factory() as db:
+        canonical_classroom = Classroom(grade=2, name="2")
+        db.add_all([canonical_classroom, Classroom(grade=2, name="2班")])
+        db.commit()
         assert import_bindings(db, bindings, "school-1", apply=False, roster=roster) == (0, 0)
         assert db.scalar(select(CampusRosterStudent)) is None
         assert import_bindings(db, bindings, "school-1", apply=True, roster=roster) == (0, 0)
@@ -178,6 +187,7 @@ def test_auto_create_requires_matching_roster_number_name_and_school(session_fac
                 campus_sso.resolve_campus_user(db, profile, auto_create_students=True)
         assert db.scalar(select(User)) is None
         user = campus_sso.resolve_campus_user(db, student_profile(), auto_create_students=True)
+        assert user.grade == 2 and user.classroom_id == canonical_classroom.id
         assert campus_sso.resolve_campus_user(db, student_profile(), auto_create_students=True).id == user.id
         assert db.scalars(select(User)).all() == [user]
 
@@ -232,8 +242,10 @@ def test_open_auto_provisioning_reuses_existing_students_and_rejects_conflicts(s
         resumed = campus_sso.resolve_campus_user(db, profile("existing", "S14", "已有学生"), **options)
         assert resumed.id == old.id and resumed.grade == 3 and resumed.password_hash == "old"
         first_login = profile("new", "not-listed", "首次登录学生")
-        new = campus_sso.resolve_campus_user(db, first_login, **options)
-        assert campus_sso.resolve_campus_user(db, first_login, **options).id == new.id
-        assert db.scalar(select(CampusIdentity).where(CampusIdentity.user_id == new.id)).number == "not-listed"
-        with pytest.raises(campus_sso.CampusSsoError):
-            campus_sso.resolve_campus_user(db, profile("other-subject", "not-listed", "首次登录学生"), **options)
+        with pytest.raises(campus_sso.CampusSsoError, match="缺少年级或班级"):
+            campus_sso.resolve_campus_user(db, first_login, **options)
+        db.add(CampusRosterStudent(school_id="school-1", number="not-listed", full_name="首次登录学生"))
+        db.commit()
+        with pytest.raises(campus_sso.CampusSsoError, match="缺少年级或班级"):
+            campus_sso.resolve_campus_user(db, first_login, **options)
+        assert db.scalars(select(User)).all() == [old]
