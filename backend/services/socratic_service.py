@@ -13,7 +13,7 @@ from backend.services.subject_guidance_service import (
     SubjectTeachingMode,
     subject_guidance_service,
 )
-from backend.subjects import SUBJECTS
+from backend.subjects import DIRECT_IMAGE_SUBJECT_GUIDANCE, SUBJECTS
 
 
 @dataclass
@@ -358,11 +358,11 @@ class SocraticService:
         quality_issues: list[str] | None = None,
         uncertainties: list[str] | None = None,
     ) -> str:
-        if subject == "物理":
+        if subject in DIRECT_IMAGE_SUBJECT_GUIDANCE:
             details = " ".join(uncertainties or [])
-            if any(marker in details for marker in ("公式", "符号", "上标", "下标", "角标", "分式", "单位", "不等号")):
+            if any(marker in details for marker in ("公式", "符号", "上标", "下标", "角标", "分式", "单位", "不等号", "化学式", "电荷", "系数", "基因型")):
                 return "题图里的公式或符号还看不清。请补拍公式附近，或只发看不清的那一项。"
-            if any(marker in details for marker in ("图示", "电路", "坐标", "箭头", "图中", "图里")):
+            if any(marker in details for marker in ("图示", "图形", "图表", "电路", "坐标", "箭头", "图中", "图里", "图例", "比例尺", "标注")):
                 return "题图里的图示或标注还看不清。请补拍图示附近，或只说明相关标注。"
         issue_messages = {
             "blur": "照片有些模糊，请对焦后重拍",
@@ -371,7 +371,7 @@ class SocraticService:
             "glare": "照片有反光，请换个角度避开反光后重拍",
         }
         suggestions = [issue_messages[item] for item in quality_issues or [] if item in issue_messages]
-        if subject == "物理":
+        if subject in DIRECT_IMAGE_SUBJECT_GUIDANCE:
             if suggestions:
                 return "；".join(suggestions) + "。也可以只补充看不清的关键条件。"
             return "这张题图里的关键条件暂时没能确认。请重发清晰的题图，或只补充要分析的条件。"

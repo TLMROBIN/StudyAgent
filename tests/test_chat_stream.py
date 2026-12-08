@@ -2199,30 +2199,39 @@ def test_chat_stream_low_confidence_image_uses_quality_specific_retake_advice(mo
     assert llm_called["value"] == 0
 
 
-def test_physics_image_clarification_keeps_verified_first_image_for_followup(monkeypatch):
+@pytest.mark.parametrize(("subject", "question", "correction", "guidance"), [
+    ("物理", "在光滑斜面上，物体受到沿斜面向上的拉力，如何判断加速度方向？",
+     "拉力的下标是 1", "沿斜面方向有哪些力？"),
+    ("数学", "如图所示，二次函数与坐标轴相交，怎样确定交点的坐标？",
+     "函数的上标是 2", "可以先把哪个坐标设为零？"),
+    ("化学", "根据硫酸根的化学式，如何判断离子电荷和原子个数？",
+     "氧原子下标是 4", "式子中的上下标各表示什么？"),
+])
+def test_direct_image_clarification_keeps_verified_first_image_for_followup(
+    monkeypatch, subject, question, correction, guidance,
+):
     session_factory = _build_session_factory()
     current_user = _create_student(session_factory)
-    question = "在光滑斜面上，物体受到沿斜面向上的拉力，如何判断加速度方向？"
     model_prompts = []
 
     async def understand(**kwargs):
         return ImageUnderstandingResult(
             filter_text=question,
-            prompt_summary=f"题干：{question}；图示：斜面；不确定：拉力公式的下标看不清",
+            prompt_summary=f"题干：{question}；不确定：公式的下标看不清",
             ocr_raw_text="",
             confidence_level="low",
             source="multimodal",
             must_short_circuit=True,
             question_text=question,
-            uncertainties=["拉力公式的下标看不清"],
+            uncertainties=["公式的下标看不清"],
         )
 
     async def verify_subject(*args, **kwargs):
-        return chat_router.FilterDecision(True, "topic_verified", "物理")
+        return chat_router.FilterDecision(True, "topic_verified", subject)
 
     async def stream_response(messages, fallback_text):
         model_prompts.append(messages)
-        yield "沿斜面方向有哪些力？"
+        yield guidance
 
     monkeypatch.setattr(chat_router.chat_image_understanding_service, "understand", understand)
     monkeypatch.setattr(chat_router, "_check_chat_question", verify_subject)
@@ -2233,7 +2242,7 @@ def test_physics_image_clarification_keeps_verified_first_image_for_followup(mon
     client = _build_chat_test_client(session_factory, current_user)
     response = client.post(
         "/api/chat/stream",
-        data={"subject": "物理", "message": ""},
+        data={"subject": subject, "message": ""},
         files={"image": ("formula.png", _make_test_image_bytes(), "image/png")},
     )
     assert response.status_code == 200
@@ -2248,10 +2257,10 @@ def test_physics_image_clarification_keeps_verified_first_image_for_followup(mon
 
     following = client.post(
         "/api/chat/stream",
-        json={"subject": "物理", "message": "拉力的下标是 1", "conversation_id": conversation_id},
+        json={"subject": subject, "message": correction, "conversation_id": conversation_id},
     )
     assert following.status_code == 200
-    assert "沿斜面方向有哪些力" in dict(_parse_sse(following.text))["done"]["content"]
+    assert guidance in dict(_parse_sse(following.text))["done"]["content"]
     assert any(question in line["content"] for line in model_prompts[0])
 
 

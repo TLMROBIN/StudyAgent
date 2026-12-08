@@ -20,6 +20,7 @@ from backend.services.metrics_service import (
     chat_image_vision_call_failures_total,
     llm_stream_provider_failure_total,
 )
+from backend.subjects import DIRECT_IMAGE_SUBJECT_GUIDANCE
 
 logger = logging.getLogger(__name__)
 
@@ -776,12 +777,14 @@ class LLMService:
         ocr_text: str,
         model_key: str | None = None,
     ) -> str:
-        physics_instructions = (
+        direct_image_instructions = (
             "直接看原图。逐项保留公式的上下标、正负号、分式、单位和不等号，"
-            "按图记录坐标轴、方向箭头和电路连接。没有题干时只记录能确认的图示。"
+            f"{DIRECT_IMAGE_SUBJECT_GUIDANCE[subject]}"
+            "没有题干时只记录能确认的图示。"
             "仅在解题所需的符号、数值或图示确实看不清时，"
             "在 uncertainties 中指出对应位置和类型；不要补写公式或条件。"
-        ) if subject == "物理" else ""
+            "题目要求求出的量本身不属于识图不确定。"
+        ) if subject in DIRECT_IMAGE_SUBJECT_GUIDANCE else ""
         prompt = (
             f"你在辅助理解一张高中{subject}题目图片。"
             "请只输出 JSON 单对象，UTF-8，无 markdown 围栏。"
@@ -799,7 +802,7 @@ class LLMService:
             '"uncertainties" (string array), '
             '"quality_issues" (array，只能使用 blur/dark/incomplete/glare)。'
             "如果图片不是高中学科题目，is_academic=false，其余字段尽量留空，并在 uncertainties 说明原因。"
-            f"{physics_instructions}"
+            f"{direct_image_instructions}"
             f"学生补充文字：{user_text or '（无）'}。"
             f"OCR 提取：{ocr_text or '（无）'}。"
         )

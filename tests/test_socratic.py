@@ -326,16 +326,16 @@ def test_exercise_question_stays_guided_even_with_answer_language():
 
 
 def test_image_low_confidence_text_asks_user_to_correct_partial_understanding():
-    text = socratic_service.image_low_confidence_text("数学", image_summary="像是一道函数图像题。")
+    text = socratic_service.image_low_confidence_text("英语", image_summary="像是一道阅读理解题。")
 
     assert "看得不太清" in text
     assert "理解可能有误" in text
-    assert "像是一道函数图像题" in text
+    assert "像是一道阅读理解题" in text
     assert "纠正" in text
 
 
 def test_image_extremely_low_confidence_text_reports_recognition_failure():
-    text = socratic_service.image_low_confidence_text("数学")
+    text = socratic_service.image_low_confidence_text("英语")
 
     assert "识别失败" in text
     assert "重新上传" in text

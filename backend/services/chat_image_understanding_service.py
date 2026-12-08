@@ -20,6 +20,7 @@ from typing import Any
 from backend.config import Settings, get_settings
 from backend.services.llm_service import llm_service
 from backend.services.metrics_service import chat_image_understanding_total
+from backend.subjects import DIRECT_IMAGE_SUBJECT_GUIDANCE
 
 logger = logging.getLogger(__name__)
 _OCR_CANCEL: ContextVar[Event | None] = ContextVar("ocr_cancel", default=None)
@@ -80,10 +81,11 @@ class ChatImageUnderstandingService:
         image_path: str | None = None,
         attachment_id: int | None = None,
     ) -> ImageUnderstandingResult:
-        if subject == "物理":
-            result = await self._understand_physics_image(
+        if subject in DIRECT_IMAGE_SUBJECT_GUIDANCE:
+            result = await self._understand_direct_image(
                 image_bytes=image_bytes,
                 mime_type=mime_type,
+                subject=subject,
                 user_text=user_text,
                 model_key=model_key,
             )
@@ -220,11 +222,12 @@ class ChatImageUnderstandingService:
         chat_image_understanding_total.labels(source=result.source, confidence=result.confidence_level).inc()
         return result
 
-    async def _understand_physics_image(
+    async def _understand_direct_image(
         self,
         *,
         image_bytes: bytes,
         mime_type: str,
+        subject: str,
         user_text: str,
         model_key: str | None,
     ) -> ImageUnderstandingResult:
@@ -232,7 +235,7 @@ class ChatImageUnderstandingService:
         summary = await llm_service.summarize_academic_image(
             image_bytes=prepared_bytes,
             mime_type=prepared_mime,
-            subject="物理",
+            subject=subject,
             user_text=user_text,
             ocr_text="",
             model_key=model_key,

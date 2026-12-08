@@ -107,7 +107,7 @@ from backend.services.subject_profile_service import subject_profile_service
 from backend.services.suggested_reply_service import suggested_reply_service
 from backend.services.store_service import BaseStore, store
 from backend.services.subject_availability_service import SUBJECT_DISABLED_MESSAGE, get_enabled_subjects
-from backend.subjects import is_valid_subject
+from backend.subjects import DIRECT_IMAGE_SUBJECT_GUIDANCE, is_valid_subject
 from backend.time_utils import now_utc
 
 from backend.services.conversation_context import image_context_record, stored_image_context
@@ -754,7 +754,7 @@ async def _check_contextual_topic(
     # A Laya-only pass does not renew itself across successive candidate turns.
     must_review = latest_user is not None
     previous_question = latest_user.content if latest_user and not after_block else None
-    if subject == "物理" and latest_user and not after_block and latest_user.attachment:
+    if subject in DIRECT_IMAGE_SUBJECT_GUIDANCE and latest_user and not after_block and latest_user.attachment:
         image_context = stored_image_context(latest_user.attachment.understanding_json)
         if image_context:
             previous_question = f"{previous_question or ''}\n先前题图识别摘要：{image_context[:2000]}"
@@ -2510,13 +2510,13 @@ async def _stream_chat(
         payload_message=payload.message,
         understanding=image_understanding,
     )
-    # Keep a recognizable physics question and its image after topic verification
+    # Keep a recognizable question and its image after topic verification
     # so a clarification can be answered without submitting the whole question again.
-    clarify_physics_image = bool(
-        short_circuit_image and payload.subject == "物理" and image_understanding
+    clarify_direct_image = bool(
+        short_circuit_image and payload.subject in DIRECT_IMAGE_SUBJECT_GUIDANCE and image_understanding
         and image_understanding.is_academic and (image_understanding.question_text or payload.message.strip())
     )
-    if short_circuit_image and not clarify_physics_image:
+    if short_circuit_image and not clarify_direct_image:
         bypassed_role = role_snapshot.bypassed()
         request.state.topic_audit["_exit_kind"] = "image_short_circuit"
         short_circuit_text = _build_short_circuit_reply(payload.subject, image_understanding)
@@ -2731,7 +2731,7 @@ async def _stream_chat(
             logger.warning("topic_followup_verification_cache_unavailable")
 
     subject = decision.subject or payload.subject
-    if clarify_physics_image:
+    if clarify_direct_image:
         request.state.topic_audit["_exit_kind"] = "image_short_circuit"
         return _complete_early_special_response(
             db,

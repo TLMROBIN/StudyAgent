@@ -4,6 +4,7 @@ import json
 import time
 
 from PIL import Image
+import pytest
 
 from backend.config import Settings
 from backend.services import chat_image_understanding_service as image_service_module
@@ -38,7 +39,7 @@ def test_understand_upscales_tiny_images_before_llm_ocr(monkeypatch):
         service.understand(
             image_bytes=_make_png_bytes(),
             mime_type="image/png",
-            subject="数学",
+            subject="英语",
             user_text="",
         )
     )
@@ -68,7 +69,7 @@ def test_understand_records_result_metric(monkeypatch):
         service.understand(
             image_bytes=_make_png_bytes(),
             mime_type="image/png",
-            subject="数学",
+            subject="英语",
             user_text="",
         )
     )
@@ -97,7 +98,7 @@ def test_understand_uses_paddleocr_backend_before_llm(monkeypatch, tmp_path):
         service.understand(
             image_bytes=_make_png_bytes(),
             mime_type="image/png",
-            subject="数学",
+            subject="英语",
             user_text="",
             image_path=str(image_path),
         )
@@ -135,7 +136,7 @@ def test_hybrid_chat_image_understanding_skips_mineru(monkeypatch, tmp_path):
         service.understand(
             image_bytes=_make_png_bytes(),
             mime_type="image/png",
-            subject="数学",
+            subject="英语",
             user_text="",
             image_path=str(image_path),
         )
@@ -168,7 +169,7 @@ def test_vision_priority_summarizes_image_before_ocr_supplement(monkeypatch):
         service.understand(
             image_bytes=_make_png_bytes(),
             mime_type="image/png",
-            subject="数学",
+            subject="英语",
             user_text="",
             model_key="vision-model",
         )
@@ -211,7 +212,7 @@ def test_vision_priority_skips_ocr_for_high_confidence_structured_result_without
         service.understand(
             image_bytes=_make_png_bytes(),
             mime_type="image/png",
-            subject="数学",
+            subject="英语",
             user_text="",
             model_key="vision-model",
         )
@@ -223,16 +224,26 @@ def test_vision_priority_skips_ocr_for_high_confidence_structured_result_without
     assert result.ocr_raw_text == ""
 
 
-def test_physics_images_with_formulas_use_vision_without_ocr(monkeypatch):
+@pytest.mark.parametrize(
+    ("subject", "formula"),
+    [
+        ("物理", r"a=\frac{F}{m}"),
+        ("数学", r"f(x)=\sqrt{x+1}"),
+        ("化学", r"\mathrm{SO}_{4}^{2-}"),
+        ("生物", r"Aa \times Aa"),
+        ("地理", r"\frac{H}{L}"),
+    ],
+)
+def test_formula_and_diagram_subjects_use_vision_without_ocr(monkeypatch, subject, formula):
     service = ChatImageUnderstandingService(settings=Settings(CHAT_IMAGE_OCR_BACKEND="hybrid"))
     payload = {
         "is_academic": True,
-        "subject_guess": "physics",
-        "question_text": "如图所示，物体沿斜面运动，结合公式判断加速度方向。",
-        "known_conditions": ["斜面光滑"],
+        "subject_guess": subject,
+        "question_text": "如图所示，请根据题图的公式和标注分析变量之间的关系。",
+        "known_conditions": [],
         "options": {},
-        "formulas_latex": ["a=\\frac{F}{m}"],
-        "diagrams": [{"type": "force", "description": "斜面受力图"}],
+        "formulas_latex": [formula],
+        "diagrams": [{"type": "plot", "description": "坐标图及图例"}],
         "handwriting": "",
         "printed_answer": "",
         "uncertainties": [],
@@ -241,6 +252,7 @@ def test_physics_images_with_formulas_use_vision_without_ocr(monkeypatch):
     monkeypatch.setattr(image_service_module.llm_service, "prefers_vision_understanding", lambda model_key: False)
 
     async def fake_summarize_academic_image(**kwargs) -> str:
+        assert kwargs["subject"] == subject
         assert kwargs["ocr_text"] == ""
         assert kwargs["image_bytes"]
         return json.dumps(payload, ensure_ascii=False)
@@ -256,7 +268,7 @@ def test_physics_images_with_formulas_use_vision_without_ocr(monkeypatch):
         service.understand(
             image_bytes=_make_png_bytes(),
             mime_type="image/png",
-            subject="物理",
+            subject=subject,
             user_text="",
             model_key="vision-model",
         )
@@ -264,6 +276,7 @@ def test_physics_images_with_formulas_use_vision_without_ocr(monkeypatch):
 
     assert result.confidence_level == "high"
     assert result.formulas_latex == payload["formulas_latex"]
+    assert result.diagrams == payload["diagrams"]
     assert result.ocr_raw_text == ""
 
 
@@ -424,7 +437,7 @@ def test_structured_summary_invalid_json_falls_back_to_free_text(monkeypatch):
         service.understand(
             image_bytes=_make_png_bytes(),
             mime_type="image/png",
-            subject="数学",
+            subject="英语",
             user_text="",
         )
     )
