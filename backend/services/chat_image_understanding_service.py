@@ -80,6 +80,15 @@ class ChatImageUnderstandingService:
         image_path: str | None = None,
         attachment_id: int | None = None,
     ) -> ImageUnderstandingResult:
+        if subject == "物理":
+            result = await self._understand_physics_image(
+                image_bytes=image_bytes,
+                mime_type=mime_type,
+                user_text=user_text,
+                model_key=model_key,
+            )
+            return self._record_understanding_result(result)
+
         llm_image_bytes: bytes | None = None
         llm_mime_type: str | None = None
         if llm_service.prefers_vision_understanding(model_key):
@@ -209,6 +218,45 @@ class ChatImageUnderstandingService:
 
     def _record_understanding_result(self, result: ImageUnderstandingResult) -> ImageUnderstandingResult:
         chat_image_understanding_total.labels(source=result.source, confidence=result.confidence_level).inc()
+        return result
+
+    async def _understand_physics_image(
+        self,
+        *,
+        image_bytes: bytes,
+        mime_type: str,
+        user_text: str,
+        model_key: str | None,
+    ) -> ImageUnderstandingResult:
+        prepared_bytes, prepared_mime = self._prepare_llm_image_payload(image_bytes=image_bytes, mime_type=mime_type)
+        summary = await llm_service.summarize_academic_image(
+            image_bytes=prepared_bytes,
+            mime_type=prepared_mime,
+            subject="物理",
+            user_text=user_text,
+            ocr_text="",
+            model_key=model_key,
+        )
+        result = self._structured_result_from_summary(
+            summary_text=summary,
+            fallback_filter_text="",
+            ocr_raw_text="",
+            source="multimodal",
+        )
+        if result is None:
+            return ImageUnderstandingResult(
+                filter_text="",
+                prompt_summary="",
+                ocr_raw_text="",
+                confidence_level="low",
+                source="failed",
+                must_short_circuit=True,
+            )
+        has_visible_data = bool(result.known_conditions or result.formulas_latex or result.diagrams)
+        has_question = bool(result.question_text or (user_text.strip() and has_visible_data))
+        if result.is_academic and (result.uncertainties or "incomplete" in result.quality_issues or not has_question):
+            result.confidence_level = "low"
+            result.must_short_circuit = True
         return result
 
     async def _understand_vision_first(

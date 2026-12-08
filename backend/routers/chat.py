@@ -754,6 +754,10 @@ async def _check_contextual_topic(
     # A Laya-only pass does not renew itself across successive candidate turns.
     must_review = latest_user is not None
     previous_question = latest_user.content if latest_user and not after_block else None
+    if subject == "物理" and latest_user and not after_block and latest_user.attachment:
+        image_context = stored_image_context(latest_user.attachment.understanding_json)
+        if image_context:
+            previous_question = f"{previous_question or ''}\n先前题图识别摘要：{image_context[:2000]}"
     if after_block and previous_prompt:
         # A block disables the shortcut, but the student can return to the prior exercise.
         previous_question = next((text for role, text in reversed(history_pairs) if role == MessageRole.USER.value), None)
@@ -1794,6 +1798,7 @@ def _build_short_circuit_reply(subject: str, understanding: ImageUnderstandingRe
         subject,
         image_summary=understanding.prompt_summary if understanding else None,
         quality_issues=understanding.quality_issues if understanding else None,
+        uncertainties=understanding.uncertainties if understanding else None,
     )
 
 
@@ -2501,10 +2506,17 @@ async def _stream_chat(
             db.commit()
 
     filter_question = _build_filter_question(payload_message=payload.message, understanding=image_understanding)
-    if has_image_turn and _should_short_circuit_image_turn(
+    short_circuit_image = has_image_turn and _should_short_circuit_image_turn(
         payload_message=payload.message,
         understanding=image_understanding,
-    ):
+    )
+    # Keep a recognizable physics question and its image after topic verification
+    # so a clarification can be answered without submitting the whole question again.
+    clarify_physics_image = bool(
+        short_circuit_image and payload.subject == "物理" and image_understanding
+        and image_understanding.is_academic and (image_understanding.question_text or payload.message.strip())
+    )
+    if short_circuit_image and not clarify_physics_image:
         bypassed_role = role_snapshot.bypassed()
         request.state.topic_audit["_exit_kind"] = "image_short_circuit"
         short_circuit_text = _build_short_circuit_reply(payload.subject, image_understanding)
@@ -2719,6 +2731,23 @@ async def _stream_chat(
             logger.warning("topic_followup_verification_cache_unavailable")
 
     subject = decision.subject or payload.subject
+    if clarify_physics_image:
+        request.state.topic_audit["_exit_kind"] = "image_short_circuit"
+        return _complete_early_special_response(
+            db,
+            conversation=conversation,
+            user_turn_index=user_turn_index,
+            current_user=current_user,
+            payload=payload,
+            request=request,
+            request_fingerprint=request_fingerprint,
+            subject=subject,
+            guidance_stage=conversation.guidance_stage,
+            selected_model_key=selected_model_key,
+            response_text=_build_short_circuit_reply(payload.subject, image_understanding),
+            role_snapshot=role_snapshot,
+            incentive_params={"enabled": False},
+        )
     prompt_question = _build_prompt_question(payload_message=payload.message, subject=subject, understanding=image_understanding)
     followup_context = (
         None

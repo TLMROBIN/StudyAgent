@@ -2199,6 +2199,62 @@ def test_chat_stream_low_confidence_image_uses_quality_specific_retake_advice(mo
     assert llm_called["value"] == 0
 
 
+def test_physics_image_clarification_keeps_verified_first_image_for_followup(monkeypatch):
+    session_factory = _build_session_factory()
+    current_user = _create_student(session_factory)
+    question = "在光滑斜面上，物体受到沿斜面向上的拉力，如何判断加速度方向？"
+    model_prompts = []
+
+    async def understand(**kwargs):
+        return ImageUnderstandingResult(
+            filter_text=question,
+            prompt_summary=f"题干：{question}；图示：斜面；不确定：拉力公式的下标看不清",
+            ocr_raw_text="",
+            confidence_level="low",
+            source="multimodal",
+            must_short_circuit=True,
+            question_text=question,
+            uncertainties=["拉力公式的下标看不清"],
+        )
+
+    async def verify_subject(*args, **kwargs):
+        return chat_router.FilterDecision(True, "topic_verified", "物理")
+
+    async def stream_response(messages, fallback_text):
+        model_prompts.append(messages)
+        yield "沿斜面方向有哪些力？"
+
+    monkeypatch.setattr(chat_router.chat_image_understanding_service, "understand", understand)
+    monkeypatch.setattr(chat_router, "_check_chat_question", verify_subject)
+    monkeypatch.setattr(chat_router.llm_service, "stream_response", stream_response)
+    monkeypatch.setattr(chat_router.rag_service, "retrieve", lambda *a, **kw: RetrievalResult(context="", chunks=[]))
+    monkeypatch.setattr(chat_router.question_cache_service, "is_cacheable", lambda **kwargs: False)
+
+    client = _build_chat_test_client(session_factory, current_user)
+    response = client.post(
+        "/api/chat/stream",
+        data={"subject": "物理", "message": ""},
+        files={"image": ("formula.png", _make_test_image_bytes(), "image/png")},
+    )
+    assert response.status_code == 200
+    events = dict(_parse_sse(response.text))
+    assert "补拍公式附近" in events["done"]["content"]
+    assert model_prompts == []
+    conversation_id = events["meta"]["conversation_id"]
+    with session_factory() as db:
+        attachment = db.scalar(select(ChatMessageAttachment).join(Message).where(Message.conversation_id == conversation_id))
+        assert attachment is not None
+        assert question in attachment.understanding_json
+
+    following = client.post(
+        "/api/chat/stream",
+        json={"subject": "物理", "message": "拉力的下标是 1", "conversation_id": conversation_id},
+    )
+    assert following.status_code == 200
+    assert "沿斜面方向有哪些力" in dict(_parse_sse(following.text))["done"]["content"]
+    assert any(question in line["content"] for line in model_prompts[0])
+
+
 def test_chat_history_includes_attachment_payload_for_image_turn(monkeypatch):
     session_factory = _build_session_factory()
     current_user = _create_student(session_factory)

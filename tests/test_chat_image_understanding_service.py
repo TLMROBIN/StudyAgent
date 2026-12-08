@@ -90,14 +90,14 @@ def test_understand_uses_paddleocr_backend_before_llm(monkeypatch, tmp_path):
     monkeypatch.setattr(
         service,
         "_run_paddleocr",
-        lambda path: "4. 如图，空间存在水平向左的匀强电场和垂直纸面向外的匀强磁场，求正确说法。",
+        lambda path: "4. 如图，函数图像经过两个标记点，求图像的单调区间。",
     )
 
     result = asyncio.run(
         service.understand(
             image_bytes=_make_png_bytes(),
             mime_type="image/png",
-            subject="物理",
+            subject="数学",
             user_text="",
             image_path=str(image_path),
         )
@@ -105,7 +105,7 @@ def test_understand_uses_paddleocr_backend_before_llm(monkeypatch, tmp_path):
 
     assert result.source == "paddleocr"
     assert result.confidence_level == "high"
-    assert "匀强电场" in result.prompt_summary
+    assert "单调区间" in result.prompt_summary
 
 
 def test_hybrid_chat_image_understanding_skips_mineru(monkeypatch, tmp_path):
@@ -223,7 +223,7 @@ def test_vision_priority_skips_ocr_for_high_confidence_structured_result_without
     assert result.ocr_raw_text == ""
 
 
-def test_vision_priority_keeps_ocr_supplement_for_structured_formulas(monkeypatch):
+def test_physics_images_with_formulas_use_vision_without_ocr(monkeypatch):
     service = ChatImageUnderstandingService(settings=Settings(CHAT_IMAGE_OCR_BACKEND="hybrid"))
     payload = {
         "is_academic": True,
@@ -238,19 +238,19 @@ def test_vision_priority_keeps_ocr_supplement_for_structured_formulas(monkeypatc
         "uncertainties": [],
         "quality_issues": [],
     }
-    ocr_calls: list[str] = []
-
-    monkeypatch.setattr(image_service_module.llm_service, "prefers_vision_understanding", lambda model_key: True)
+    monkeypatch.setattr(image_service_module.llm_service, "prefers_vision_understanding", lambda model_key: False)
 
     async def fake_summarize_academic_image(**kwargs) -> str:
+        assert kwargs["ocr_text"] == ""
+        assert kwargs["image_bytes"]
         return json.dumps(payload, ensure_ascii=False)
 
-    async def fake_ocr_supplement(**kwargs) -> str:
-        ocr_calls.append("ocr")
-        return "图中公式 a=F/m"
+    async def unexpected_ocr(**kwargs) -> str:
+        raise AssertionError("physics image understanding must not invoke OCR")
 
     monkeypatch.setattr(image_service_module.llm_service, "summarize_academic_image", fake_summarize_academic_image)
-    monkeypatch.setattr(service, "_extract_ocr_supplement", fake_ocr_supplement)
+    monkeypatch.setattr(image_service_module.llm_service, "extract_image_text", unexpected_ocr)
+    monkeypatch.setattr(service, "_try_paddleocr_ocr", unexpected_ocr)
 
     result = asyncio.run(
         service.understand(
@@ -264,11 +264,10 @@ def test_vision_priority_keeps_ocr_supplement_for_structured_formulas(monkeypatc
 
     assert result.confidence_level == "high"
     assert result.formulas_latex == payload["formulas_latex"]
-    assert result.ocr_raw_text == "图中公式 a=F/m"
-    assert ocr_calls == ["ocr"]
+    assert result.ocr_raw_text == ""
 
 
-def test_low_confidence_partial_understanding_keeps_summary_for_user_correction(monkeypatch):
+def test_unstructured_physics_image_does_not_guess_or_fall_back_to_ocr(monkeypatch):
     settings = Settings(CHAT_IMAGE_OCR_BACKEND="llm")
     service = ChatImageUnderstandingService(settings=settings)
 
@@ -292,7 +291,8 @@ def test_low_confidence_partial_understanding_keeps_summary_for_user_correction(
 
     assert result.confidence_level == "low"
     assert result.must_short_circuit is True
-    assert result.prompt_summary == "像是电路图"
+    assert result.source == "failed"
+    assert result.prompt_summary == ""
 
 
 def test_structured_summary_renders_safe_fields_and_isolates_printed_answer(monkeypatch):
@@ -334,8 +334,8 @@ def test_structured_summary_renders_safe_fields_and_isolates_printed_answer(monk
     assert result.question_text == payload["question_text"]
     assert result.printed_answer == "参考答案：B"
     assert result.understanding_json == payload
-    assert result.confidence_level in {"medium", "high"}
-    assert result.must_short_circuit is False
+    assert result.confidence_level == "low"
+    assert result.must_short_circuit is True
     assert "参考答案" not in result.prompt_summary
     assert "参考答案" not in result.filter_text
     assert "电流表示数变化" in result.prompt_summary
@@ -424,7 +424,7 @@ def test_structured_summary_invalid_json_falls_back_to_free_text(monkeypatch):
         service.understand(
             image_bytes=_make_png_bytes(),
             mime_type="image/png",
-            subject="物理",
+            subject="数学",
             user_text="",
         )
     )
