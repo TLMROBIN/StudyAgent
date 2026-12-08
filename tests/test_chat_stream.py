@@ -2691,7 +2691,56 @@ def test_recommend_questions_returns_assets_and_hides_solutions_for_student(monk
         session.close()
 
 
+@pytest.mark.parametrize(
+    ("push_enabled", "subject", "message", "previous_question"),
+    [
+        (False, "物理", "出一道受力分析巩固题", None),
+        (False, "数学", "再给我一道应用题同类型练习", None),
+        (False, "物理", "对", "声呐和雷达的物理原理及区别"),
+        (True, "物理", "对", "声呐和雷达的物理原理及区别"),
+    ],
+)
+def test_chat_skips_practice_push_and_continues_guidance(
+    monkeypatch, push_enabled, subject, message, previous_question,
+):
+    factory = _build_session_factory()
+    student = _create_student(factory)
+    client = _build_chat_test_client(factory, student)
+    monkeypatch.setattr(chat_router.get_settings(), "chat_practice_push_enabled", push_enabled)
+
+    async def allow_topic(*args, **kwargs):
+        return chat_router.FilterDecision(True, "academic", subject)
+
+    def fail_practice(*args, **kwargs):
+        pytest.fail("The chat should not attempt to push a practice question")
+
+    previous_reply = "潜艇向水中发出一道波。你能用返回的波判断目标离它有多远吗？"
+    next_reply = "想一想，返回的波走的是单程还是往返？"
+
+    async def stream(messages, fallback_text, **kwargs):
+        yield previous_reply if previous_question and len(messages) == 2 else next_reply
+
+    monkeypatch.setattr(chat_router, "_check_chat_question", allow_topic)
+    monkeypatch.setattr(chat_router, "_build_physics_practice_response", fail_practice)
+    monkeypatch.setattr(chat_router, "_build_math_practice_response", fail_practice)
+    monkeypatch.setattr(chat_router.llm_service, "stream_response", stream)
+    monkeypatch.setattr(chat_router.rag_service, "retrieve", lambda *a, **kw: RetrievalResult(context="", chunks=[]))
+    monkeypatch.setattr(chat_router.question_cache_service, "is_cacheable", lambda **kw: False)
+
+    payload = {"subject": subject, "message": message}
+    if previous_question:
+        initial = client.post("/api/chat/stream", json={"subject": subject, "message": previous_question})
+        payload["conversation_id"] = _parse_sse(initial.text)[0][1]["conversation_id"]
+    response = client.post("/api/chat/stream", json=payload)
+    assert response.status_code == 200
+    events = _parse_sse(response.text)
+    done = next(data for event, data in events if event == "done")
+    assert done["content"] == next_reply
+    assert done["assets"] == []
+
+
 def test_physics_practice_request_streams_question_bank_assets(monkeypatch):
+    monkeypatch.setattr(chat_router.get_settings(), "chat_practice_push_enabled", True)
     session_factory = _build_session_factory()
     current_user = _create_user(session_factory, role=UserRole.STUDENT, grade=2)
     session = session_factory()
@@ -2775,6 +2824,7 @@ def test_physics_practice_request_streams_question_bank_assets(monkeypatch):
 
 
 def test_physics_practice_request_generates_text_question_when_bank_is_empty(monkeypatch):
+    monkeypatch.setattr(chat_router.get_settings(), "chat_practice_push_enabled", True)
     session_factory = _build_session_factory()
     current_user = _create_user(session_factory, role=UserRole.STUDENT, grade=2)
     session = session_factory()
@@ -2847,6 +2897,7 @@ def test_physics_error_record_request_persists_profile_with_explicit_consent(mon
 
 
 def test_physics_practice_generation_uses_recorded_error_profile(monkeypatch):
+    monkeypatch.setattr(chat_router.get_settings(), "chat_practice_push_enabled", True)
     session_factory = _build_session_factory()
     current_user = _create_user(session_factory, role=UserRole.STUDENT, grade=2)
     session = session_factory()
@@ -2933,6 +2984,7 @@ def test_math_error_record_request_persists_profile_with_explicit_consent(monkey
 
 
 def test_math_practice_request_generates_text_question_when_bank_is_empty(monkeypatch):
+    monkeypatch.setattr(chat_router.get_settings(), "chat_practice_push_enabled", True)
     session_factory = _build_session_factory()
     current_user = _create_user(session_factory, role=UserRole.STUDENT, grade=2)
     session = session_factory()

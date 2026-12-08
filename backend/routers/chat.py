@@ -2734,6 +2734,17 @@ async def _stream_chat(
         prompt_question = followup_context["prompt_question"]
         retrieval_query = followup_context["retrieval_query"]
 
+    practice_push_enabled = get_settings().chat_practice_push_enabled
+    math_practice_requested = (
+        practice_push_enabled
+        and subject == "数学"
+        and subject_guidance_service.is_math_practice_request(payload.message)
+    )
+    physics_practice_requested = (
+        practice_push_enabled
+        and subject == "物理"
+        and physics_guidance_service.is_practice_request(payload.message)
+    )
     active_config = _get_active_agent_config(db)
     incentive_params = incentive_service.resolve_config(active_config.guidance_params if active_config else None)
     early_stage = socratic_service.infer_stage(len(history_pairs) // 2)
@@ -2766,7 +2777,7 @@ async def _stream_chat(
                 incentive_params=incentive_params,
                 followup_answered=followup_context is not None,
             )
-        if subject == "数学" and subject_guidance_service.is_math_practice_request(prompt_question):
+        if math_practice_requested:
             response_text, response_assets, practice_context_chunks, active_practice = _build_math_practice_response(
                 db,
                 subject=subject,
@@ -2870,7 +2881,7 @@ async def _stream_chat(
                 incentive_params=incentive_params,
                 followup_answered=followup_context is not None,
             )
-        if subject == "物理" and physics_guidance_service.is_practice_request(prompt_question):
+        if physics_practice_requested:
             response_text, response_assets, practice_context_chunks, active_practice = _build_physics_practice_response(
                 db,
                 subject=subject,
@@ -3023,7 +3034,7 @@ async def _stream_chat(
             ),
             media_type="text/event-stream",
         )
-    if subject == "数学" and subject_guidance_service.is_math_practice_request(prompt_question):
+    if math_practice_requested:
         response_text, response_assets, practice_context_chunks, active_practice = _build_math_practice_response(
             db,
             subject=subject,
@@ -3207,7 +3218,7 @@ async def _stream_chat(
             ),
             media_type="text/event-stream",
         )
-    if subject == "物理" and physics_guidance_service.is_practice_request(prompt_question):
+    if physics_practice_requested:
         response_text, response_assets, practice_context_chunks, active_practice = _build_physics_practice_response(
             db,
             subject=subject,
