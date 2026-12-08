@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
+import { computed, inject, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { useRouter } from 'vue-router'
 
@@ -44,6 +44,7 @@ import {
   prepareChatImageUpload,
 } from '../utils/chatImageUpload'
 import { collectInlineAssetIds, renderRichText, type InlineRichTextAsset } from '../utils/richText'
+import { OPEN_QUICK_GUIDE_KEY } from '../utils/quickGuide'
 
 interface ConversationSummary {
   id: number
@@ -202,6 +203,7 @@ let cropPointerStart: {
 const localAttachmentUrls = new Set<string>()
 const { assetUrl, assetFailed, markAssetFailed, openAsset, preloadAssets, ensureAssetUrl } = useAuthorizedAssets()
 const authStore = useAuthStore()
+const openQuickGuide = inject(OPEN_QUICK_GUIDE_KEY, null)
 const accountPath = computed(() => authStore.user?.role === 'teacher' ? '/teacher' : '/student')
 
 const MAX_ACTIVE_CONVERSATIONS = 10
@@ -855,6 +857,10 @@ function applyStarterPrompt(prompt: string) {
 function handleSessionMenuCommand(command: string) {
   if (command === 'settings') {
     settingsOpen.value = !settingsOpen.value
+    return
+  }
+  if (command === 'guide') {
+    openQuickGuide?.()
     return
   }
   if (command === 'resolve' && showCompletionAction.value) {
@@ -2146,6 +2152,9 @@ onMounted(async () => {
               <el-dropdown-menu>
                 <el-dropdown-item command="settings">
                   {{ settingsOpen ? '收起引导设置' : '引导设置' }}
+                </el-dropdown-item>
+                <el-dropdown-item command="guide">
+                  使用指南
                 </el-dropdown-item>
                 <el-dropdown-item v-if="showCompletionAction" command="resolve" divided>
                   {{ currentConversationResolved ? '恢复继续思考' : '完成本次思考' }}

@@ -1,13 +1,15 @@
 <script setup lang="ts">
 import { ElMessage } from 'element-plus'
-import { computed, ref, watch, watchEffect } from 'vue'
+import { computed, provide, ref, watch, watchEffect } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 
+import QuickGuideModal from './components/QuickGuideModal.vue'
 import UserNoticeModal from './components/UserNoticeModal.vue'
 import { useAuthStore } from './stores/auth'
 import { fetchFeedbackUnreadSummary, fetchIncentiveSummary, type FeedbackUnreadSummary } from './utils/api'
 import { isCampusSsoSession } from './utils/authSession'
 import { forceLoginRedirect } from './utils/navigation'
+import { OPEN_QUICK_GUIDE_KEY, type QuickGuideTab } from './utils/quickGuide'
 
 const SIDEBAR_COLLAPSED_STORAGE_KEY = 'studyagent-sidebar-collapsed'
 
@@ -47,6 +49,22 @@ const chatView = ref<{ openHistory: () => void; newQuestion: () => void; openNot
 const routeReady = computed(() => !requiresAuth.value || auth.initialized)
 const userNoticeVisible = computed(() => shellActive.value && Boolean(auth.user?.must_accept_user_notice))
 const userNoticeVersion = computed(() => auth.user?.current_user_notice_version || '2026-11-v1')
+const quickGuideOpen = ref(false)
+const quickGuideTab = ref<QuickGuideTab>('all')
+const quickGuideVisible = computed(() => shellActive.value && quickGuideOpen.value && !userNoticeVisible.value)
+
+function openQuickGuide(tab: QuickGuideTab = 'all') {
+  quickGuideTab.value = tab
+  quickGuideOpen.value = true
+}
+
+provide(OPEN_QUICK_GUIDE_KEY, openQuickGuide)
+
+watch(shellActive, (active) => {
+  if (!active) {
+    quickGuideOpen.value = false
+  }
+})
 const navigationItems = computed<NavigationItem[]>(() => {
   const items: NavigationItem[] = []
 
@@ -223,6 +241,16 @@ async function handleDeclineUserNotice() {
             <span v-else class="nav-link__label">{{ item.label }}</span>
             <span v-if="item.showUnreadDot" class="nav-unread-dot" aria-label="有未读内容"></span>
           </RouterLink>
+          <button
+            type="button"
+            title="使用指南"
+            aria-label="使用指南"
+            aria-haspopup="dialog"
+            :aria-expanded="quickGuideVisible"
+            @click="openQuickGuide()"
+          >
+            {{ sidebarIsCollapsed ? '指南' : '使用指南' }}
+          </button>
 
         </nav>
       </div>
@@ -250,6 +278,11 @@ async function handleDeclineUserNotice() {
       </div>
       <RouterView v-else v-slot="{ Component }"><component :is="Component" ref="chatView" /></RouterView>
     </main>
+    <QuickGuideModal
+      :visible="quickGuideVisible"
+      :initial-tab="quickGuideTab"
+      @update:visible="quickGuideOpen = $event"
+    />
     <UserNoticeModal
       :visible="userNoticeVisible"
       :version="userNoticeVersion"
