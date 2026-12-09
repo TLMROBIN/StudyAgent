@@ -1030,7 +1030,8 @@ def _instant_stream(
     incentive: dict[str, Any] | None = None,
 ):
     async def stream():
-        if not isinstance(request, _BackgroundRequest):
+        counts_sse_connection = not isinstance(request, _BackgroundRequest)
+        if counts_sse_connection:
             sse_active_connections.inc()
         try:
             yield _sse_event(
@@ -1059,7 +1060,8 @@ def _instant_stream(
             ):
                 yield _sse_event("incentive", incentive)
         finally:
-            sse_active_connections.dec()
+            if counts_sse_connection:
+                sse_active_connections.dec()
 
     return stream()
 

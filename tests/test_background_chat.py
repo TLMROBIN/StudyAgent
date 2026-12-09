@@ -12,6 +12,7 @@ from backend.models.schemas import ChatRequest
 from backend.routers import chat
 from backend.services.background_chat_service import BackgroundChatService
 from backend.services.chat_image_understanding_service import ImageUnderstandingResult
+from backend.services.metrics_service import sse_active_connections
 from backend.services.rag_service import RetrievalResult
 from backend.services.store_service import MemoryStore
 from tests.test_chat_stream import (
@@ -106,6 +107,25 @@ def test_generation_conflict_exposes_only_the_current_users_job():
             service.start(1, "second-tab", "different", produce)
         finally:
             await service.shutdown()
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("request_type, increment", [(Request, 1), (chat._BackgroundRequest, 0)])
+def test_instant_stream_counts_only_http_subscribers(request_type, increment):
+    async def scenario():
+        before = sse_active_connections._value.get()
+        stream = chat._instant_stream(
+            conversation_id=None,
+            guidance_stage="initial_guidance",
+            content="请先找出题目中的已知条件。",
+            request=request_type({"type": "http", "state": {}, "headers": []}),
+        )
+        try:
+            assert "event: meta" in await anext(stream)
+            assert sse_active_connections._value.get() == before + increment
+        finally:
+            await stream.aclose()
+        assert sse_active_connections._value.get() == before
     asyncio.run(scenario())
 
 
