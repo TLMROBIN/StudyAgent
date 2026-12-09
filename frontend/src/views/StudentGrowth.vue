@@ -117,7 +117,7 @@ onMounted(load)
       </div>
       <p class="growth-narrative">{{ report?.narrative || '本期还没有足够的学习记录。' }}</p>
       <div class="metric-grid growth-metrics">
-        <article class="metric-tile"><span>引导跟随率</span><strong>{{ ((report?.followup_rate || 0) * 100).toFixed(0) }}%</strong></article>
+        <article class="metric-tile"><span>回应引导次数</span><strong>{{ report?.event_counts?.followup_answered ?? 0 }} 次</strong></article>
         <article class="metric-tile"><span>非兜底解决率</span><strong>{{ ((report?.early_resolve_rate || 0) * 100).toFixed(0) }}%</strong></article>
         <article class="metric-tile"><span>本期新增积分</span><strong>{{ report?.daily_points.reduce((sum, item) => sum + item.points, 0) || 0 }}</strong></article>
       </div>

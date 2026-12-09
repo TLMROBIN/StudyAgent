@@ -24,6 +24,7 @@ export interface InlineRichTextAsset {
 
 export interface RenderRichTextOptions {
   inlineAssets?: InlineRichTextAsset[]
+  scrollTables?: boolean
 }
 
 function escapeHtml(value: string): string {
@@ -501,7 +502,10 @@ function renderMarkdownBlocks(text: string, mathHtml: string[], options: RenderR
           return `<tr>${cells.map((cell) => `<td>${renderInlineMarkdown(cell, mathHtml, options)}</td>`).join('')}</tr>`
         })
         .join('')
-      blocks.push(`<table><thead><tr>${header}</tr></thead><tbody>${body}</tbody></table>`)
+      const table = `<table><thead><tr>${header}</tr></thead><tbody>${body}</tbody></table>`
+      blocks.push(options.scrollTables
+        ? `<div class="chat-table-scroll" tabindex="0" role="region" aria-label="表格，可横向滚动">${table}</div>`
+        : table)
       continue
     }
 

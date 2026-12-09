@@ -1051,7 +1051,7 @@ textarea {
   -webkit-overflow-scrolling: touch;
   overscroll-behavior: contain;
   scrollbar-gutter: stable;
-  touch-action: pan-y;
+  touch-action: pan-y pan-x pinch-zoom;
 }
 
 .chat-empty-state {
@@ -1315,6 +1315,28 @@ textarea {
   border-collapse: collapse;
   overflow-x: auto;
   font-size: 0.95em;
+}
+
+.chat-table-scroll {
+  min-width: 0;
+  max-width: 100%;
+  overflow-x: auto;
+  overscroll-behavior-x: contain;
+}
+
+.message-body .chat-table-scroll > table {
+  display: table;
+  max-width: none;
+}
+
+.chat-table-scroll th,
+.chat-table-scroll td {
+  max-width: min(22rem, 75vw);
+}
+
+.active-reply-preview {
+  max-height: 45vh;
+  overflow: auto;
 }
 
 .message-body th,

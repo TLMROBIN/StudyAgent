@@ -36,6 +36,21 @@ chat_role_request_total = Counter(
     ["status"],
 )
 chat_stream_disconnect_total = Counter("chat_stream_disconnect_total", "Disconnected chat streams")
+db_pool_connections_checked_out = Gauge(
+    "db_pool_connections_checked_out", "Database connections currently checked out", ["scope"],
+)
+db_pool_connection_hold_seconds = Histogram(
+    "db_pool_connection_hold_seconds", "Time between database connection checkout and return",
+    ["scope"], buckets=CHAT_LATENCY_BUCKETS,
+)
+chat_background_ready_wait_seconds = Histogram(
+    "chat_background_ready_wait_seconds", "HTTP wait for background chat to become ready",
+    ["request_transaction_open"], buckets=CHAT_LATENCY_BUCKETS,
+)
+chat_background_generation_conflict_age_seconds = Histogram(
+    "chat_background_generation_conflict_age_seconds",
+    "Age of the existing job when a new chat is rejected", ["phase"], buckets=CHAT_LATENCY_BUCKETS,
+)
 chat_stream_safety_rewrite_total = Counter(
     "chat_stream_safety_rewrite_total",
     "Stream responses rewritten due to unsafe output",

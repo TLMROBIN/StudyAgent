@@ -11,7 +11,11 @@ from time import monotonic
 from fastapi import HTTPException
 from fastapi.responses import StreamingResponse
 from starlette.datastructures import State
-from backend.services.metrics_service import chat_stream_disconnect_total, sse_active_connections
+from backend.services.metrics_service import (
+    chat_background_generation_conflict_age_seconds,
+    chat_stream_disconnect_total,
+    sse_active_connections,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -25,6 +29,7 @@ class BackgroundChat:
     task: asyncio.Task | None = None
     finished_at: float | None = None
     request_state: State | None = None
+    created_at: float = field(default_factory=monotonic)
 
     async def subscribe(self) -> AsyncIterator[str | bytes]:
         # Cancelling a subscriber must never cancel the producer or its ready future.
@@ -50,7 +55,6 @@ class BackgroundChat:
 class BackgroundChatService:
     retention_seconds = 1800
     max_jobs = 1000
-    max_active_per_user = 1
     timeout_seconds = 900
 
     def __init__(self) -> None:
@@ -122,8 +126,18 @@ class BackgroundChatService:
             ):
                 return existing
             del self.jobs[key]
-        if sum(uid == user_id and job.finished_at is None for (uid, _), job in self.jobs.items()) >= self.max_active_per_user:
-            raise HTTPException(429, "已有一个回答正在生成，请等待完成或停止后重试。")
+        if active := next(
+            ((rid, job) for (uid, rid), job in self.jobs.items() if uid == user_id and job.finished_at is None),
+            None,
+        ):
+            active_request_id, active_job = active
+            phase = "streaming" if active_job.ready.done() else "preparing"
+            chat_background_generation_conflict_age_seconds.labels(phase=phase).observe(monotonic() - active_job.created_at)
+            raise HTTPException(429, {
+                "code": "chat_generation_in_progress",
+                "message": "已有一个回答正在生成，请继续查看或停止后重试。",
+                "active_request_id": active_request_id,
+            })
         if len(self.jobs) >= self.max_jobs:
             completed = [key for key, job in self.jobs.items() if job.finished_at is not None]
             if not completed:

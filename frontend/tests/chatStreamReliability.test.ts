@@ -9,7 +9,7 @@ const dir = await mkdtemp(join(tmpdir(), 'studyagent-stream-test-'))
 try {
   await build({ entryPoints: [new URL('../src/utils/api.ts', import.meta.url).pathname], outfile: join(dir, 'api.mjs'), bundle: true, format: 'esm', platform: 'browser', define: { 'import.meta.env': JSON.stringify({ BASE_URL: '/', VITE_API_BASE_URL: '/api' }) } })
   globalThis.window = { setTimeout, clearTimeout, localStorage: { getItem: () => '' }, location: { origin: 'http://test.local' } } as any
-  const { streamChat } = await import(pathToFileURL(join(dir, 'api.mjs')).href)
+  const { ChatGenerationInProgressError, streamChat } = await import(pathToFileURL(join(dir, 'api.mjs')).href)
   const payload = { subject: '数学', message: '函数如何判断' }
   let calls = 0
   const failure = '模型调用失败，请联系管理员老师或稍后再试。'
@@ -49,6 +49,21 @@ try {
   }
   await streamChat(payload, ({ event }) => recovered.push(event), { resumeRequestId: 'saved-request' })
   assert.deepEqual(recovered, ['meta', 'chunk', 'done'])
+
+  calls = 0
+  globalThis.fetch = async () => {
+    calls++
+    return Response.json({
+      detail: { code: 'chat_generation_in_progress', message: '已有一个回答正在生成', active_request_id: 'saved-request' },
+    }, { status: 429 })
+  }
+  await assert.rejects(streamChat(payload, () => {}), (error) =>
+    error instanceof ChatGenerationInProgressError && error.activeRequestId === 'saved-request')
+  assert.equal(calls, 1, 'a conflict must not generate an automatic POST retry')
+
+  globalThis.fetch = async () => Response.json({ detail: 'Too many requests' }, { status: 429 })
+  await assert.rejects(streamChat(payload, () => {}), (error) =>
+    error instanceof Error && !(error instanceof ChatGenerationInProgressError))
   console.log('stream failure / retry cancellation / active cancellation: passed')
 } finally {
   await rm(dir, { recursive: true, force: true })

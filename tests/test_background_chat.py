@@ -85,6 +85,30 @@ def test_stop_before_post_prevents_late_generation():
     asyncio.run(scenario())
 
 
+def test_generation_conflict_exposes_only_the_current_users_job():
+    async def scenario():
+        service = BackgroundChatService()
+
+        async def produce():
+            await asyncio.Event().wait()
+
+        service.start(1, "first-tab", "first", produce)
+        stranger_job = service.start(2, "another-account", "second", produce)
+        try:
+            with pytest.raises(HTTPException) as conflict:
+                service.start(1, "second-tab", "different", produce)
+            assert conflict.value.status_code == 429
+            assert conflict.value.detail["code"] == "chat_generation_in_progress"
+            assert conflict.value.detail["active_request_id"] == "first-tab"
+            assert await service.stop(2, "first-tab") is None
+            assert await service.stop(1, "first-tab") is not None
+            assert not stranger_job.task.done()
+            service.start(1, "second-tab", "different", produce)
+        finally:
+            await service.shutdown()
+    asyncio.run(scenario())
+
+
 def test_disconnect_while_preparing_keeps_producer_and_ready_future_alive():
     async def scenario():
         service = BackgroundChatService()

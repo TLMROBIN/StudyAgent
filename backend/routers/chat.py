@@ -20,7 +20,7 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import Session, selectinload
 
 from backend.config import get_settings
-from backend.database import SessionLocal
+from backend.database import SessionLocal, db_pool_scope
 from backend.dependencies import CurrentUser, DbSession
 from backend.services.math_step_check import confirms_intermediate_step, math_step_evidence
 from backend.services.chat_permission_service import ensure_chat_allowed
@@ -68,6 +68,7 @@ from backend.services.filter_service import AMBIGUOUS_NUMERIC_RULES, FilterDecis
 from backend.services.llm_quota_service import QuotaDenied, QuotaReservation, llm_quota_service
 from backend.services.llm_service import LLMCallError, MODEL_CALL_FAILED_MESSAGE, LeadingModeTagParser, LLMService, LLMStreamEvent, LLMUsage, closing_llm_stream, llm_service
 from backend.services.metrics_service import (
+    chat_background_ready_wait_seconds,
     chat_body_completed_seconds,
     chat_history_load_seconds,
     chat_output_validation_seconds,
@@ -815,11 +816,8 @@ def _user_message_for_turn(db: DbSession, conversation_id: int, turn_index: int)
 
 
 def _retrieve_context_for_chat(subject: str, question: str, *, student_grade: int | None = None) -> RetrievalResult:
-    session = SessionLocal()
-    try:
+    with db_pool_scope("chat_rag"), SessionLocal() as session:
         return rag_service.retrieve(session, subject, question, student_grade=student_grade)
-    finally:
-        session.close()
 
 
 def _get_active_agent_config(db: DbSession) -> AgentConfig | None:
@@ -2132,12 +2130,13 @@ async def stream_chat_endpoint(request: Request, db: DbSession, current_user: Cu
             BytesIO(image_bytes), filename=image_upload.filename, headers=image_upload.headers,
         ) if image_upload is not None else None
         try:
-            user = task_db.get(User, user_id)
-            if user is None:
-                raise HTTPException(401, "用户不存在")
-            response = await stream_chat(
-                payload, task_db, user, background_request, image_upload=task_image,
-            )
+            with db_pool_scope("chat_prepare"):
+                user = task_db.get(User, user_id)
+                if user is None:
+                    raise HTTPException(401, "用户不存在")
+                response = await stream_chat(
+                    payload, task_db, user, background_request, image_upload=task_image,
+                )
         except BaseException:
             task_db.close()
             if task_image:
@@ -2147,13 +2146,20 @@ async def stream_chat_endpoint(request: Request, db: DbSession, current_user: Cu
 
         async def consume():
             try:
-                async for frame in original_iterator:
+                while True:
+                    with db_pool_scope("chat_stream"):
+                        frame = await anext(original_iterator, None)
+                    if frame is None:
+                        break
                     yield frame
             finally:
-                await original_iterator.aclose()
-                task_db.close()
-                if task_image:
-                    await task_image.close()
+                try:
+                    with db_pool_scope("chat_stream"):
+                        await original_iterator.aclose()
+                finally:
+                    task_db.close()
+                    if task_image:
+                        await task_image.close()
 
         response.body_iterator = consume()
         return response
@@ -2161,7 +2167,9 @@ async def stream_chat_endpoint(request: Request, db: DbSession, current_user: Cu
     job = background_chat_service.start(user_id, payload.request_id, fingerprint, produce)
     if job.request_state is None:
         job.request_state = background_request.state
-    await asyncio.shield(job.ready)
+    transaction_open = "yes" if db.in_transaction() else "no"
+    with chat_background_ready_wait_seconds.labels(request_transaction_open=transaction_open).time():
+        await asyncio.shield(job.ready)
     return StreamingResponse(job.subscribe(), media_type="text/event-stream")
 
 
@@ -3463,7 +3471,9 @@ async def _stream_chat(
         assistant_message_id: int | None = None
         practice_review_persisted = False
         incentive_grant: dict[str, Any] | None = None
-        sse_active_connections.inc()
+        counts_sse_connection = not isinstance(request, _BackgroundRequest)
+        if counts_sse_connection:
+            sse_active_connections.inc()
 
         async def release_ticket_once() -> None:
             nonlocal ticket_released
@@ -3911,7 +3921,7 @@ async def _stream_chat(
             finally:
                 if should_send_done:
                     chat_full_response_seconds.observe(perf_counter() - started)
-                if not isinstance(request, _BackgroundRequest):
+                if counts_sse_connection:
                     sse_active_connections.dec()
 
     return StreamingResponse(event_stream(), media_type="text/event-stream")

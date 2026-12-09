@@ -712,6 +712,30 @@ class StreamResponseError extends Error {
   }
 }
 
+export class ChatGenerationInProgressError extends StreamResponseError {
+  constructor(message: string, readonly activeRequestId: string) {
+    super(message, 429)
+    this.name = 'ChatGenerationInProgressError'
+  }
+}
+
+function streamResponseError(payload: string, status: number): StreamResponseError {
+  const message = extractResponseDetail(payload, status)
+  if (status === 429) {
+    try {
+      const detail = JSON.parse(payload)?.detail
+      if (detail?.code === 'chat_generation_in_progress'
+        && typeof detail.active_request_id === 'string'
+        && detail.active_request_id.length > 0 && detail.active_request_id.length <= 64) {
+        return new ChatGenerationInProgressError(message, detail.active_request_id)
+      }
+    } catch {
+      // Proxies can return a plain-text or HTML error.
+    }
+  }
+  return new StreamResponseError(message, status)
+}
+
 export async function streamChat(
   payload: StreamChatRequest,
   onEvent: (event: StreamEvent) => void,
@@ -761,7 +785,7 @@ export async function streamChat(
           }
         }
         const detail = await response.text().catch(() => '')
-        throw new StreamResponseError(extractResponseDetail(detail, response.status), response.status)
+        throw streamResponseError(detail, response.status)
       }
 
       reader = response.body.getReader()

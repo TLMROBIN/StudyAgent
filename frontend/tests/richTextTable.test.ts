@@ -18,3 +18,5 @@ const multilineTable = [
 const renderedMultiline = renderRichText(multilineTable)
 
 assert.match(renderedMultiline, /<table>/, 'standard markdown table should render as an HTML table')
+assert.match(renderRichText(multilineTable, { scrollTables: true }), /class="chat-table-scroll"[^>]*tabindex="0"[^>]*><table>/)
+assert.doesNotMatch(renderedMultiline, /chat-table-scroll/, 'the scroll wrapper is opt-in')

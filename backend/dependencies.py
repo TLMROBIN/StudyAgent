@@ -4,7 +4,7 @@ from fastapi import Depends, HTTPException, status
 from fastapi.security import OAuth2PasswordBearer
 from sqlalchemy.orm import Session
 
-from backend.database import get_db
+from backend.database import db_pool_scope, get_db
 from backend.models.user import User, UserRole
 from backend.security import decode_token
 from backend.services.auth_service import auth_service
@@ -25,7 +25,8 @@ def get_current_user(db: DbSession, token: Annotated[str, Depends(oauth2_scheme)
     if auth_service.is_access_token_revoked(payload.get("jti", "")):
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Token revoked")
 
-    user = auth_service.get_user_by_subject(db, payload.get("sub", ""))
+    with db_pool_scope("request_auth"):
+        user = auth_service.get_user_by_subject(db, payload.get("sub", ""))
     if user and not auth_service.is_current_family(user.id, payload.get("family_id", "")):
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Session superseded by another login")
     if not user or not user.is_active:

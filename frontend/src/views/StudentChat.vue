@@ -11,6 +11,7 @@ import { useAuthorizedAssets } from '../composables/useAuthorizedAssets'
 import { useAuthStore } from '../stores/auth'
 import {
   api,
+  ChatGenerationInProgressError,
   type AgentRolePublic,
   type ChatModelOption,
   type ChatModelStatus,
@@ -132,6 +133,17 @@ const incentiveSummary = ref<IncentiveSummary>({
 const currentConversationId = ref<number | null>(null)
 const sending = ref(false)
 const stopping = ref(false)
+const activeReplyDialog = ref(false)
+const activeReplyConflict = ref<{ requestId: string; resend: () => Promise<void> } | null>(null)
+const activeReply = reactive({
+  content: '',
+  assets: [] as KnowledgeAsset[],
+  error: '',
+  viewing: false,
+  finished: false,
+  stopping: false,
+})
+let activeReplyController: AbortController | null = null
 const historyOpen = ref(false)
 const noticesOpen = ref(false)
 const chatBanDialogVisible = ref(false)
@@ -1003,6 +1015,7 @@ interface StoppedQuestion {
   bubble: ChatMessageRead
   messageId: number | null
   image: File | null
+  draftText?: string
 }
 const stoppedQuestion = ref<StoppedQuestion | null>(null)
 const editQuestionOpen = ref(false)
@@ -1016,7 +1029,7 @@ const canResendEditedQuestion = computed(() => (
 
 function editStoppedQuestion(item: ChatMessageRead) {
   if (sending.value || composerLocked.value || stoppedQuestion.value?.bubble !== item) return
-  editedQuestionText.value = item.content === IMAGE_ONLY_PLACEHOLDER ? '' : item.content
+  editedQuestionText.value = stoppedQuestion.value.draftText ?? (item.content === IMAGE_ONLY_PLACEHOLDER ? '' : item.content)
   editQuestionOpen.value = true
 }
 
@@ -1516,7 +1529,7 @@ function buildInlineAssets(assets: KnowledgeAsset[]): InlineRichTextAsset[] {
 }
 
 function renderMessageBody(content: string, assets: KnowledgeAsset[] = []): string {
-  return renderRichText(content, { inlineAssets: buildInlineAssets(assets) })
+  return renderRichText(content, { inlineAssets: buildInlineAssets(assets), scrollTables: true })
 }
 
 function imageAssets(item: QuestionRecommendation): KnowledgeAsset[] {
@@ -1794,6 +1807,68 @@ async function sendMessage() {
   await runMessage()
 }
 
+function closeActiveReplyPreview() {
+  activeReplyController?.abort()
+  activeReplyController = null
+  activeReplyConflict.value = null
+}
+
+async function viewActiveReply() {
+  const requestId = activeReplyConflict.value?.requestId
+  if (!requestId || activeReplyController || activeReply.stopping) return
+  const controller = new AbortController()
+  activeReplyController = controller
+  Object.assign(activeReply, { content: '', assets: [], error: '', viewing: true, finished: false })
+  try {
+    await streamChat({ subject: form.subject, message: '' }, ({ event, data }) => {
+      if (activeReplyController !== controller) return
+      if (event === 'restart') activeReply.content = ''
+      if (event === 'chunk' && typeof data.content === 'string') activeReply.content += data.content
+      if (event === 'done') {
+        if (typeof data.content === 'string') activeReply.content = data.content
+        if (Array.isArray(data.assets)) {
+          activeReply.assets = data.assets as KnowledgeAsset[]
+          void preloadAssets(activeReply.assets)
+        }
+      }
+    }, { signal: controller.signal, resumeRequestId: requestId })
+    if (activeReplyController === controller) activeReply.finished = true
+  } catch (error) {
+    if (!controller.signal.aborted) {
+      activeReply.error = requestStatus(error) === 404
+        ? '上一条回答已无法续接。你可以到学习记录查看，或返回草稿重新发送。'
+        : '暂时无法继续查看上一条回答。草稿已保留。'
+    }
+  } finally {
+    if (activeReplyController === controller) activeReplyController = null
+  }
+}
+
+async function stopActiveReplyAndSend() {
+  const conflict = activeReplyConflict.value
+  if (!conflict || activeReply.stopping) return
+  activeReply.stopping = true
+  activeReply.error = ''
+  try {
+    if (!activeReply.finished) {
+      const { data } = await api.delete<{ stopped: boolean }>(
+        `/chat/requests/${encodeURIComponent(conflict.requestId)}`,
+      )
+      if (!data.stopped) throw new Error('Stop was not confirmed')
+    }
+  } catch {
+    activeReply.error = '暂时无法确认上一条回答已停止。草稿已保留，请稍后重试。'
+    return
+  } finally {
+    activeReply.stopping = false
+  }
+  if (activeReplyConflict.value !== conflict) return
+  closeActiveReplyPreview()
+  activeReplyDialog.value = false
+  await nextTick()
+  await conflict.resend()
+}
+
 async function runMessage(
   recovery?: PendingChat,
   recoveredAttachment: ChatMessageAttachment | null = null,
@@ -2011,11 +2086,27 @@ async function runMessage(
     if (requestErrorMessage(error) === '该学科已停用，请选择其他已启用学科。') {
       void loadChatSubjects()
     }
-    if (!revision || !form.message.trim()) {
+    const generationConflict = error instanceof ChatGenerationInProgressError
+    if (!revision || (!generationConflict && !form.message.trim())) {
       restoreSubmittedDraft(submissionDraftKey, revision?.text ?? recovery?.message ?? draftText)
     }
-    if (image && !pendingImageFile.value && (!revision || !draftText.trim())) {
+    if (image && !pendingImageFile.value && (!revision || (!generationConflict && !draftText.trim()))) {
       updatePendingImage(image)
+    }
+    if (generationConflict) {
+      messages.value.splice(pending.historyLength)
+      if (revision) {
+        messages.value.push(revision.bubble)
+        stoppedQuestion.value = { ...revision, draftText: revision.text }
+      }
+      activeReplyConflict.value = {
+        requestId: error.activeRequestId,
+        resend: () => runMessage(undefined, null, revision),
+      }
+      Object.assign(activeReply, { content: '', assets: [], error: '', viewing: false, finished: false })
+      activeReplyDialog.value = true
+      screenReaderAnnouncement.value = '上一条回答仍在生成。草稿已保留。'
+      return
     }
     const banMessage = chatBanFailureMessage(error)
     if (banMessage) {
@@ -2051,6 +2142,7 @@ async function runMessage(
 }
 
 onBeforeUnmount(() => {
+  closeActiveReplyPreview()
   document.removeEventListener('visibilitychange', refreshSubjectsOnFocus)
   if (modelStatusTimer) {
     window.clearInterval(modelStatusTimer)
@@ -2741,6 +2833,34 @@ onMounted(async () => {
           <button class="ghost-button" :disabled="cropApplying" @click="useOriginalCropSource">上传原图</button>
           <button class="primary-button" :disabled="cropApplying" @click="applyImageCrop">
             {{ cropApplying ? '裁剪中...' : '使用裁剪区域' }}
+          </button>
+        </div>
+      </template>
+    </el-dialog>
+
+    <el-dialog
+      v-model="activeReplyDialog"
+      title="上一条回答仍在生成"
+      width="min(620px, 94vw)"
+      :close-on-click-modal="false"
+      :close-on-press-escape="!activeReply.stopping"
+      :show-close="!activeReply.stopping"
+      @close="closeActiveReplyPreview"
+    >
+      <p>这次的问题已保留为草稿。</p>
+      <p v-if="activeReply.error" role="alert">{{ activeReply.error }}</p>
+      <div
+        v-if="activeReply.content"
+        class="message-body active-reply-preview"
+        v-html="renderMessageBody(activeReply.content, activeReply.assets)"
+      ></div>
+      <p v-else-if="activeReply.viewing && !activeReply.error" role="status">正在续接上一条回答…</p>
+      <template #footer>
+        <div class="row-actions">
+          <button type="button" class="ghost-button" :disabled="activeReply.stopping" @click="activeReplyDialog = false">返回草稿</button>
+          <button v-if="!activeReply.finished" type="button" class="ghost-button" :disabled="activeReply.stopping || (activeReply.viewing && !activeReply.error)" @click="viewActiveReply">继续查看</button>
+          <button type="button" class="primary-button" :disabled="activeReply.stopping" @click="stopActiveReplyAndSend">
+            {{ activeReply.stopping ? '正在停止…' : activeReply.finished ? '发送草稿' : '停止后发送' }}
           </button>
         </div>
       </template>

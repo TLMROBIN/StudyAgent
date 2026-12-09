@@ -1,11 +1,15 @@
 import logging
 import sqlite3
 from collections.abc import Generator
+from contextlib import contextmanager
+from contextvars import ContextVar
+from time import monotonic
 
 from sqlalchemy import create_engine, event, inspect, text
 from sqlalchemy.orm import DeclarativeBase, Session, sessionmaker
 
 from backend.config import get_settings
+from backend.services.metrics_service import db_pool_connection_hold_seconds, db_pool_connections_checked_out
 
 
 class Base(DeclarativeBase):
@@ -35,6 +39,33 @@ engine = create_engine(
 )
 
 SQLITE_BUSY_TIMEOUT_MS = 5000
+_pool_scope = ContextVar("db_pool_scope", default="other")
+
+
+@contextmanager
+def db_pool_scope(scope: str) -> Generator[None, None, None]:
+    token = _pool_scope.set(scope)
+    try:
+        yield
+    finally:
+        _pool_scope.reset(token)
+
+
+@event.listens_for(engine.pool, "checkout")
+def _observe_pool_checkout(_connection, record, _proxy) -> None:
+    scope = _pool_scope.get()
+    record.record_info["studyagent_checkout"] = (scope, monotonic())
+    db_pool_connections_checked_out.labels(scope=scope).inc()
+
+
+@event.listens_for(engine.pool, "checkin")
+@event.listens_for(engine.pool, "detach")
+def _observe_pool_return(_connection, record) -> None:
+    checkout = record.record_info.pop("studyagent_checkout", None)
+    if checkout is not None:
+        scope, started = checkout
+        db_pool_connections_checked_out.labels(scope=scope).dec()
+        db_pool_connection_hold_seconds.labels(scope=scope).observe(monotonic() - started)
 
 
 def _configure_sqlite_connection(dbapi_connection, _connection_record) -> None:

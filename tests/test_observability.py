@@ -2,9 +2,10 @@ import asyncio
 import json
 import logging
 
+from backend.database import db_pool_scope, engine
 from backend.middleware.auth import RequestContextMiddleware
 from backend.observability import JsonFormatter
-from backend.services.metrics_service import render_metrics
+from backend.services.metrics_service import db_pool_connection_hold_seconds, db_pool_connections_checked_out, render_metrics
 from starlette.requests import Request
 from starlette.responses import JSONResponse
 
@@ -67,3 +68,16 @@ def test_chat_phase_latency_histograms_are_exported():
         "chat_suggested_replies_seconds",
     ):
         assert f"{metric_name}_count" in metrics_text
+
+
+def test_pool_observation_tracks_the_checkout_scope_through_invalidation():
+    scope = "test_pool"
+    gauge = db_pool_connections_checked_out.labels(scope=scope)
+    hold = db_pool_connection_hold_seconds.labels(scope=scope)
+    before = gauge._value.get()
+    observations = hold._sum.get()
+    with db_pool_scope(scope), engine.connect() as connection:
+        assert gauge._value.get() == before + 1
+        connection.invalidate()
+    assert gauge._value.get() == before
+    assert hold._sum.get() > observations
