@@ -10,7 +10,7 @@ import shutil
 import time
 from typing import Any, Callable
 
-from sqlalchemy import delete, select
+from sqlalchemy import case, delete, select
 from sqlalchemy.orm import Session, selectinload
 
 from backend.config import Settings, get_settings
@@ -235,7 +235,16 @@ class RagService(DocxChunkBuilderMixin, PdfChunkBuilderMixin, QuestionChunkBuild
         # auto 模式本地健康探测缓存（60s TTL；health_snapshot 含子进程探测，不宜每次解析都跑）。
         self._auto_local_health_cache: tuple[float, dict] | None = None
 
-    def retrieve(self, db: Session, subject: str, question: str, *, student_grade: int | None = None) -> RetrievalResult:
+    def retrieve(
+        self, db: Session, subject: str, question: str, *,
+        student_grade: int | None = None, close_read_session: bool = False,
+    ) -> RetrievalResult:
+        """Retrieve context. A dedicated read session can be released between stages."""
+        has_chunks = db.scalar(select(KnowledgeChunk.id).where(KnowledgeChunk.subject == subject).limit(1))
+        if close_read_session:
+            db.close()
+        if has_chunks is None:
+            return RetrievalResult(context="", chunks=[])
         profile = self._infer_question_profile(question)
         effective_top_k = self._effective_top_k(subject)
         try:
@@ -247,6 +256,8 @@ class RagService(DocxChunkBuilderMixin, PdfChunkBuilderMixin, QuestionChunkBuild
                     .options(selectinload(KnowledgeChunk.document))
                     .where(KnowledgeChunk.id.in_(chunk_ids))
                 ).all()
+                if close_read_session:
+                    db.close()
                 row_map = {row.id: row for row in rows}
                 scored_rows = []
                 for index, match in enumerate(matches):
@@ -270,7 +281,10 @@ class RagService(DocxChunkBuilderMixin, PdfChunkBuilderMixin, QuestionChunkBuild
             logger.exception("Vector retrieval failed for subject=%s; using database fallback", subject)
 
         chat_rag_fallback_total.inc()
-        return self._fallback_retrieve(db, subject, question, profile=profile, student_grade=student_grade)
+        return self._fallback_retrieve(
+            db, subject, question, profile=profile, student_grade=student_grade,
+            close_read_session=close_read_session,
+        )
 
     def recommend_questions(
         self,
@@ -335,23 +349,26 @@ class RagService(DocxChunkBuilderMixin, PdfChunkBuilderMixin, QuestionChunkBuild
         *,
         profile: QuestionProfile | None = None,
         student_grade: int | None = None,
+        close_read_session: bool = False,
     ) -> RetrievalResult:
-        rows = db.scalars(
-            select(KnowledgeChunk)
-            .options(selectinload(KnowledgeChunk.document))
-            .where(KnowledgeChunk.subject == subject)
-        ).all()
-        if not rows:
+        # Keep online fallback bounded even when the vector index is unavailable.
+        terms = set()
+        for word in re.findall(r"[\w]+", question[:96].lower()):
+            terms.update(word[index:index + 2] for index in range(len(word) - 1))
+        if not terms:
             return RetrievalResult(context="", chunks=[])
 
-        query_embedding = self.embedder.embed_text(question)
-        contents = [row.content for row in rows]
-        content_embeddings = self.embedder.embed_texts(contents)
-        scored_rows = []
-        for row, content_embedding in zip(rows, content_embeddings, strict=False):
-            score = self.embedder.cosine_similarity(query_embedding, content_embedding)
-            keyword_bonus = sum(1 for char in question[:12] if char and char in row.content) / 20.0
-            scored_rows.append((score + keyword_bonus, row))
+        score = sum(case((KnowledgeChunk.content.icontains(term, autoescape=True), 1), else_=0) for term in sorted(terms))
+        rows = db.execute(
+            select(KnowledgeChunk, score.label("keyword_score"))
+            .options(selectinload(KnowledgeChunk.document))
+            .where(KnowledgeChunk.subject == subject, KnowledgeChunk.is_disabled.is_(False), score > 0)
+            .order_by(score.desc(), KnowledgeChunk.id)
+            .limit(self._effective_top_k(subject) * 4)
+        ).all()
+        if close_read_session:
+            db.close()
+        scored_rows = [(score / len(terms), row) for row, score in rows]
         best = self._rerank_rows(
             question=question,
             profile=profile or self._infer_question_profile(question),

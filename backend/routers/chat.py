@@ -9,6 +9,7 @@ import json
 import logging
 import mimetypes
 import re
+from threading import BoundedSemaphore
 from time import perf_counter
 from typing import Any
 
@@ -815,9 +816,21 @@ def _user_message_for_turn(db: DbSession, conversation_id: int, turn_index: int)
     )
 
 
+_chat_retrieval_slots = BoundedSemaphore(4)
+CHAT_RAG_TIMEOUT_SECONDS = 3.0
+
+
 def _retrieve_context_for_chat(subject: str, question: str, *, student_grade: int | None = None) -> RetrievalResult:
-    with db_pool_scope("chat_rag"), SessionLocal() as session:
-        return rag_service.retrieve(session, subject, question, student_grade=student_grade)
+    if not _chat_retrieval_slots.acquire(blocking=False):
+        logger.warning("chat_rag_capacity_exhausted subject=%s", subject)
+        return RetrievalResult(context="", chunks=[])
+    try:
+        with db_pool_scope("chat_rag"), SessionLocal() as session:
+            return rag_service.retrieve(
+                session, subject, question, student_grade=student_grade, close_read_session=True,
+            )
+    finally:
+        _chat_retrieval_slots.release()
 
 
 def _get_active_agent_config(db: DbSession) -> AgentConfig | None:
@@ -2123,6 +2136,7 @@ async def stream_chat_endpoint(request: Request, db: DbSession, current_user: Cu
     fingerprint = sha256((payload.model_dump_json() + (sha256(image_bytes).hexdigest() if image_bytes is not None else "")).encode()).hexdigest()
     bind = db.get_bind()
     user_id = current_user.id
+    db.commit()  # The subscriber does not use this session after starting the job.
     background_request = _BackgroundRequest({**request.scope, "state": {}})
 
     async def produce():
@@ -2969,12 +2983,15 @@ async def _stream_chat(
         chat_rag_session_cache_total.labels(result="bypass" if has_image_turn else "miss").inc()
         rag_started = perf_counter()
         try:
-            retrieval = await asyncio.to_thread(
-                _retrieve_context_for_chat,
-                subject,
-                retrieval_query,
-                student_grade=current_user.grade,
+            student_grade = current_user.grade
+            db.commit()  # Release the chat transaction before waiting for a separate retrieval session.
+            retrieval = await asyncio.wait_for(
+                asyncio.to_thread(_retrieve_context_for_chat, subject, retrieval_query, student_grade=student_grade),
+                timeout=CHAT_RAG_TIMEOUT_SECONDS,
             )
+        except TimeoutError:
+            logger.warning("chat_rag_timeout subject=%s", subject)
+            retrieval = RetrievalResult(context="", chunks=[])
         finally:
             chat_rag_retrieval_seconds.observe(perf_counter() - rag_started)
         if not has_image_turn:

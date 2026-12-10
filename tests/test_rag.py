@@ -42,31 +42,26 @@ def build_rag_service(tmp_path: Path) -> RagService:
     return RagService(settings=settings, embedder=embedder, vector_store=vector_store)
 
 
-def test_retrieve_logs_vector_failure_and_batches_fallback_embeddings(tmp_path, monkeypatch):
+def test_retrieve_uses_keyword_fallback_without_holding_db_or_embedding(tmp_path, monkeypatch):
     rag_service = build_rag_service(tmp_path)
 
-    class TrackingEmbedder:
-        def __init__(self) -> None:
-            self.embed_text_calls: list[str] = []
-            self.embed_texts_calls: list[list[str]] = []
+    def fail_embedding(*args, **kwargs):
+        pytest.fail("The database fallback must not run embedding")
 
-        def embed_text(self, text: str) -> list[float]:
-            self.embed_text_calls.append(text)
-            return [1.0, 0.0]
-
-        def embed_texts(self, texts: list[str]) -> list[list[float]]:
-            self.embed_texts_calls.append(list(texts))
-            return [[1.0, 0.0] for _ in texts]
-
-        @staticmethod
-        def cosine_similarity(left: list[float], right: list[float]) -> float:
-            return sum(a * b for a, b in zip(left, right, strict=False))
-
-    tracker = TrackingEmbedder()
-    rag_service.embedder = tracker
+    monkeypatch.setattr(rag_service.embedder, "embed_text", fail_embedding)
+    monkeypatch.setattr(rag_service.embedder, "embed_texts", fail_embedding)
 
     def fail_vector_query(*args, **kwargs):
+        assert not session.in_transaction()
         raise RuntimeError("chroma unavailable")
+
+    original_rerank = rag_service._rerank_rows
+
+    def rerank_after_release(**kwargs):
+        assert not session.in_transaction()
+        return original_rerank(**kwargs)
+
+    monkeypatch.setattr(rag_service, "_rerank_rows", rerank_after_release)
 
     logged_exceptions: list[str] = []
 
@@ -99,11 +94,10 @@ def test_retrieve_logs_vector_failure_and_batches_fallback_embeddings(tmp_path, 
         )
         session.commit()
 
-        result = rag_service.retrieve(session, "物理", "牛顿第二定律")
+        result = rag_service.retrieve(session, "物理", "牛顿第二定律", close_read_session=True)
 
         assert result.chunks
-        assert tracker.embed_text_calls == ["牛顿第二定律"]
-        assert tracker.embed_texts_calls == [contents]
+        assert [row.content for row in result.chunks] == contents[:1]
         assert logged_exceptions == ["Vector retrieval failed for subject=物理; using database fallback"]
     finally:
         session.close()
@@ -124,6 +118,13 @@ def test_retrieve_oversamples_twice_the_effective_top_k(tmp_path, monkeypatch):
     Base.metadata.create_all(bind=engine)
     session = TestingSession()
     try:
+        assert not rag_service.retrieve(session, "物理", "牛顿第二定律").chunks
+        assert requested_top_k == []
+        document = KnowledgeDocument(subject="物理", filename="a.txt", file_path="a.txt", mime_type="text/plain", size_bytes=1)
+        session.add(document)
+        session.flush()
+        session.add(KnowledgeChunk(document_id=document.id, subject="物理", chunk_index=0, content="牛顿第二定律"))
+        session.commit()
         rag_service.retrieve(session, "物理", "牛顿第二定律")
         assert requested_top_k == [rag_service._effective_top_k("物理") * 2]
     finally:

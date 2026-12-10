@@ -321,7 +321,9 @@ class IntentClassifyService:
             try:
                 raw = await asyncio.wait_for(
                     self.llm.complete_response(
-                        messages, "", model_key=key, max_completion_tokens=8, temperature=0.0,
+                        messages, "", model_key=key,
+                        max_completion_tokens=96 if kind == "input" and key == "minimax-m3-1-flash" else 8,
+                        temperature=0.0,
                         use_fallback_providers=kind != "input",
                     ),
                     timeout=timeout,
