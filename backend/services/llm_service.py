@@ -776,6 +776,8 @@ class LLMService:
         user_text: str,
         ocr_text: str,
         model_key: str | None = None,
+        detail_image: tuple[bytes, str] | None = None,
+        task_context: str = "",
     ) -> str:
         direct_image_instructions = (
             "直接看原图。逐项保留公式的上下标、正负号、分式、单位和不等号，"
@@ -783,7 +785,24 @@ class LLMService:
             "没有题干时只记录能确认的图示。"
             "仅在解题所需的符号、数值或图示确实看不清时，"
             "在 uncertainties 中指出对应位置和类型；不要补写公式或条件。"
-            "题目要求求出的量本身不属于识图不确定。"
+            "题目要求求出的量、答题空格、无关手写批注或相邻题裁边都不属于当前题缺项。"
+            "优先依据学生指定的题号、小问、选项或图中对象确定目标。"
+            "detected_subject 仅在明确属于某一高中学科时填学科标准名，如数学、物理、语文、政治；不确定留空。"
+            "同页有多题且目标无法唯一确定时，不要替学生选。"
+            "学生明确问教材材料、表格或手绘图时，只要可见材料足够，就属于学科问题。"
+            '直接读图还须输出 task_assessment 对象，包含 status、target、question_choices、missing_kind、focus_box 和 rotation。'
+            'status 只用 ready（当前问可以依据清晰证据开始引导）、'
+            'target_unclear（需确认想问哪题或哪个小问）、missing（缺当前问必要证据）。'
+            'target 写明确目标题号或对象；不明确时留空。question_choices 只列清楚可见的阿拉伯数字题号。'
+            '地理题若引用甲地、乙地等地点，必须有图、材料或学生文字说明该地点是什么。'
+            '用 reference_evidence 对象记录地点标签到支持它的可见原句或地图标注的映射。'
+            '“甲地岩溶发育程度低”之类的设问描述不能作为甲地位置证据。只有小问、失去材料时必须标 missing。'
+            'missing_kind 仅可用 prompt、formula、value、scale、direction、diagram、answer 或空字符串。'
+            'focus_box 是原始图上待核对区域的 [左,上,右,下]，各数在 0 到 1 之间；不能定位则为 null。'
+            'rotation 是把图转正需要顺时针旋转的角度，只允许 0、90、180、270。'
+            'ready 时 question_text 和其他识别字段只列能确认的题目内容及相关材料；'
+            '如果确实有不能确认的必要条件，使用 missing，不得猜测公式、数字、方向。'
+            '如果有第二张图，它是同一张原图的局部放大或方向校正，结合第一张完整图核对，不要当作另一道题。'
         ) if subject in DIRECT_IMAGE_SUBJECT_GUIDANCE else ""
         prompt = (
             f"你在辅助理解一张高中{subject}题目图片。"
@@ -806,11 +825,18 @@ class LLMService:
             f"学生补充文字：{user_text or '（无）'}。"
             f"OCR 提取：{ocr_text or '（无）'}。"
         )
+        if task_context and subject in DIRECT_IMAGE_SUBJECT_GUIDANCE:
+            prompt += (
+                "以下是上一轮对话的一小段，只用于理解学生这次为何发图；"
+                "不能把上轮内容当作图中已核实的条件，也不能自行选择新图中的题号。"
+                f"上一轮：{task_context[:600]}"
+            )
         return await self._generate_image_completion(
             prompt=prompt,
             image_bytes=image_bytes,
             mime_type=mime_type,
             model_key=model_key,
+            **({"detail_image": detail_image} if detail_image else {}),
         )
 
     def _reset_provider(self, provider: ProviderState) -> None:
@@ -968,6 +994,7 @@ class LLMService:
         image_bytes: bytes,
         mime_type: str,
         model_key: str | None = None,
+        detail_image: tuple[bytes, str] | None = None,
     ) -> str:
         messages = [
             {
@@ -981,6 +1008,12 @@ class LLMService:
                 ],
             }
         ]
+        if detail_image is not None:
+            detail_bytes, detail_mime = detail_image
+            messages[0]["content"].append({
+                "type": "image_url",
+                "image_url": {"url": self._image_data_url(image_bytes=detail_bytes, mime_type=detail_mime)},
+            })
         for provider in self._image_completion_providers(model_key):
             if not provider.available or not provider.base_url or not provider.api_key:
                 continue

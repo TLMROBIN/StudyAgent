@@ -4619,3 +4619,54 @@ def test_topic_audit_binds_new_conversation_and_records_visible_reply(tmp_path, 
     assert end["outcome"] == "completed" and end["first_visible_ms"] is not None
     assert end["input_decision_recorded"]
     assert decision["snapshot_saved"]
+
+
+def test_direct_image_question_choice_reopens_original_without_upload(monkeypatch):
+    factory = _build_session_factory()
+    student = _create_student(factory)
+    image_reads = []
+    prompts = []
+
+    async def understand(**kwargs):
+        image_reads.append((kwargs["image_bytes"], kwargs["user_text"]))
+        ready = bool(kwargs["user_text"])
+        return ImageUnderstandingResult(
+            filter_text="第11题：圆锥曲线的交点如何判断？",
+            prompt_summary="第11题：圆锥曲线的交点如何判断？",
+            question_text="圆锥曲线的交点如何判断？",
+            ocr_raw_text="", confidence_level="high" if ready else "low",
+            source="multimodal", must_short_circuit=not ready,
+            task_status="ready" if ready else "target_unclear",
+            target_choices=(10, 11),
+        )
+
+    async def verify(*args, **kwargs):
+        return chat_router.FilterDecision(True, "topic_verified", "数学")
+
+    async def stream(messages, fallback_text):
+        prompts.append(messages)
+        yield "你能先从图中找出两条曲线的公共点吗？"
+
+    monkeypatch.setattr(chat_router.chat_image_understanding_service, "understand", understand)
+    monkeypatch.setattr(chat_router, "_check_chat_question", verify)
+    monkeypatch.setattr(chat_router.llm_service, "stream_response", stream)
+    monkeypatch.setattr(chat_router.rag_service, "retrieve", lambda *a, **kw: RetrievalResult(context="", chunks=[]))
+    monkeypatch.setattr(chat_router.question_cache_service, "is_cacheable", lambda **kwargs: False)
+
+    client = _build_chat_test_client(factory, student)
+    picture = _make_test_image_bytes()
+    first = client.post(
+        "/api/chat/stream", data={"subject": "数学", "message": ""},
+        files={"image": ("questions.png", picture, "image/png")},
+    )
+    events = dict(_parse_sse(first.text))
+    assert "第10题、第11题" in events["done"]["content"]
+    assert prompts == []
+    second = client.post("/api/chat/stream", json={
+        "subject": "数学", "message": "第11题", "conversation_id": events["meta"]["conversation_id"],
+    })
+    assert second.status_code == 200
+    assert "公共点" in dict(_parse_sse(second.text))["done"]["content"]
+    assert image_reads == [(picture, ""), (picture, "第11题")]
+    with factory() as db:
+        assert len(db.scalars(select(ChatMessageAttachment)).all()) == 1

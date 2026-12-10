@@ -20,7 +20,7 @@ from typing import Any
 from backend.config import Settings, get_settings
 from backend.services.llm_service import llm_service
 from backend.services.metrics_service import chat_image_understanding_total
-from backend.subjects import DIRECT_IMAGE_SUBJECT_GUIDANCE
+from backend.subjects import DIRECT_IMAGE_SUBJECT_GUIDANCE, SUBJECT_SET
 
 logger = logging.getLogger(__name__)
 _OCR_CANCEL: ContextVar[Event | None] = ContextVar("ocr_cancel", default=None)
@@ -54,6 +54,11 @@ class ImageUnderstandingResult:
     printed_answer: str = ""
     uncertainties: list[str] = field(default_factory=list)
     quality_issues: list[str] = field(default_factory=list)
+    task_status: str | None = None
+    target_label: str | None = None
+    target_choices: tuple[int, ...] = ()
+    missing_kind: str | None = None
+    suggested_subject: str | None = None
 
     @property
     def ocr_confidence_value(self) -> float:
@@ -80,6 +85,7 @@ class ChatImageUnderstandingService:
         model_key: str | None = None,
         image_path: str | None = None,
         attachment_id: int | None = None,
+        task_context: str = "",
     ) -> ImageUnderstandingResult:
         if subject in DIRECT_IMAGE_SUBJECT_GUIDANCE:
             result = await self._understand_direct_image(
@@ -88,6 +94,7 @@ class ChatImageUnderstandingService:
                 subject=subject,
                 user_text=user_text,
                 model_key=model_key,
+                task_context=task_context,
             )
             return self._record_understanding_result(result)
 
@@ -230,8 +237,11 @@ class ChatImageUnderstandingService:
         subject: str,
         user_text: str,
         model_key: str | None,
+        task_context: str,
     ) -> ImageUnderstandingResult:
-        prepared_bytes, prepared_mime = self._prepare_llm_image_payload(image_bytes=image_bytes, mime_type=mime_type)
+        prepared_bytes, prepared_mime = await asyncio.to_thread(
+            self._prepare_llm_image_payload, image_bytes=image_bytes, mime_type=mime_type,
+        )
         summary = await llm_service.summarize_academic_image(
             image_bytes=prepared_bytes,
             mime_type=prepared_mime,
@@ -239,6 +249,7 @@ class ChatImageUnderstandingService:
             user_text=user_text,
             ocr_text="",
             model_key=model_key,
+            task_context=task_context,
         )
         result = self._structured_result_from_summary(
             summary_text=summary,
@@ -255,12 +266,125 @@ class ChatImageUnderstandingService:
                 source="failed",
                 must_short_circuit=True,
             )
-        has_visible_data = bool(result.known_conditions or result.formulas_latex or result.diagrams)
-        has_question = bool(result.question_text or (user_text.strip() and has_visible_data))
-        if result.is_academic and (result.uncertainties or "incomplete" in result.quality_issues or not has_question):
-            result.confidence_level = "low"
-            result.must_short_circuit = True
+        assessment = self._assess_direct_image_task(result, subject=subject, user_text=user_text or task_context)
+        if result.task_status != "missing" or not assessment.get("target"):
+            return result
+        detail = await asyncio.to_thread(self._direct_image_detail, image_bytes, assessment)
+        if detail is None:
+            return result
+        try:
+            reviewed = await asyncio.wait_for(
+                llm_service.summarize_academic_image(
+                    image_bytes=prepared_bytes, mime_type=prepared_mime, subject=subject,
+                    user_text=user_text, ocr_text="", model_key=model_key, detail_image=detail, task_context=task_context,
+                ),
+                timeout=10.0,
+            )
+        except TimeoutError:
+            logger.info("chat_image_detail_review_timeout subject=%s", subject)
+            return result
+        candidate = self._structured_result_from_summary(
+            summary_text=reviewed, fallback_filter_text="", ocr_raw_text="", source="multimodal",
+        )
+        if candidate is not None:
+            updated = self._assess_direct_image_task(candidate, subject=subject, user_text=user_text or task_context)
+            if (
+                candidate.task_status == "ready"
+                and self.normalize_text(str(updated.get("target") or "")) == self.normalize_text(str(assessment.get("target") or ""))
+            ):
+                return candidate
         return result
+
+    def _assess_direct_image_task(
+        self, result: ImageUnderstandingResult, *, subject: str, user_text: str,
+    ) -> dict[str, Any]:
+        if not result.is_academic:
+            return {}
+        visible = result.known_conditions or result.formulas_latex or result.diagrams or result.options
+        has_question = bool(result.question_text or (user_text.strip() and visible))
+        raw = (result.understanding_json or {}).get("task_assessment")
+        if not isinstance(raw, dict):
+            # Providers with the earlier schema do not distinguish critical from incidental issues.
+            if result.uncertainties or "incomplete" in result.quality_issues or not has_question:
+                result.confidence_level = "low"
+                result.must_short_circuit = True
+            return {}
+        choices = raw.get("question_choices")
+        if isinstance(choices, list):
+            result.target_choices = tuple(dict.fromkeys(n for n in choices if type(n) is int and 1 <= n <= 200))[:4]
+        kind = raw.get("missing_kind")
+        if isinstance(kind, str) and kind in ("prompt", "formula", "value", "scale", "direction", "diagram", "answer"):
+            result.missing_kind = kind
+        status = raw.get("status")
+        target = raw.get("target")
+        if isinstance(target, str):
+            label = re.match(r"^第[0-9]{1,3}题(?:第[0-9]{1,2}问|第?[（(][0-9]{1,2}[）)]问?)?", self.normalize_text(target))
+            if label:
+                result.target_label = label.group()
+        exact_subject = (result.understanding_json or {}).get("detected_subject")
+        if isinstance(exact_subject, str) and exact_subject in SUBJECT_SET and exact_subject != subject:
+            result.suggested_subject = exact_subject
+            status = "target_unclear"
+        if status == "ready" and subject == "地理":
+            locations = set(re.findall(r"[甲乙丙丁]地", result.question_text))
+            references = raw.get("reference_evidence")
+            if locations and not isinstance(references, dict):
+                references = {}
+            if any(not isinstance(references.get(place), str) or not references[place].strip() for place in locations):
+                status = "missing"
+                result.missing_kind = "prompt"
+        if status == "ready" and has_question and isinstance(target, str) and target.strip() and not result.missing_kind:
+            result.task_status = "ready"
+            result.must_short_circuit = False
+            if result.confidence_level == "low":
+                result.confidence_level = "medium"
+            # Retain raw recognition notes for review. The answer prompt only needs grounded material.
+            result.prompt_summary = self._render_structured_prompt_summary(
+                question_text=result.question_text, known_conditions=result.known_conditions,
+                options=result.options, formulas_latex=result.formulas_latex, diagrams=result.diagrams,
+                handwriting=result.handwriting, uncertainties=[],
+            )
+            if not result.filter_text:
+                result.filter_text = result.prompt_summary
+        else:
+            result.task_status = "target_unclear" if status == "target_unclear" else "missing"
+            result.must_short_circuit = True
+            result.confidence_level = "low"
+            if not result.filter_text and visible:
+                result.filter_text = result.prompt_summary
+        return raw
+
+    def _direct_image_detail(self, image_bytes: bytes, assessment: dict[str, Any]) -> tuple[bytes, str] | None:
+        from PIL import Image, ImageOps
+
+        box = assessment.get("focus_box")
+        rotation = assessment.get("rotation")
+        valid_rotation = type(rotation) is int and rotation in (90, 180, 270)
+        valid_box = (
+            isinstance(box, list) and len(box) == 4
+            and all(type(value) in (float, int) and 0 <= value <= 1 for value in box)
+            and box[2] - box[0] >= 0.02 and box[3] - box[1] >= 0.02
+            and (box[2] - box[0]) * (box[3] - box[1]) <= 0.75
+        )
+        if not valid_rotation and not valid_box:
+            return None
+        try:
+            with Image.open(BytesIO(image_bytes)) as source:
+                image = ImageOps.exif_transpose(source)
+                if valid_box:
+                    left, top, right, bottom = box
+                    image = image.crop((
+                        int(max(0, left - 0.05) * image.width), int(max(0, top - 0.05) * image.height),
+                        int(min(1, right + 0.05) * image.width), int(min(1, bottom + 0.05) * image.height),
+                    ))
+                if valid_rotation:
+                    image = image.rotate(-rotation, expand=True)
+                image = self._resize_for_ocr(image.convert("RGB"))
+                output = BytesIO()
+                image.save(output, format="JPEG", quality=92)
+                return output.getvalue(), "image/jpeg"
+        except (OSError, ValueError):
+            return None
 
     async def _understand_vision_first(
         self,

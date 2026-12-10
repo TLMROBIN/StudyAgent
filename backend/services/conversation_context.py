@@ -41,6 +41,8 @@ def image_context_record(result) -> str:
     data["_chat_context"] = {
         "summary": result.prompt_summary[:6000],
         "confidence": result.confidence_level,
-        "uncertainties": result.uncertainties,
+        "uncertainties": [] if result.task_status == "ready" else result.uncertainties,
+        "task_status": result.task_status,
+        "target_choices": result.target_choices,
     }
     return json.dumps(data, ensure_ascii=False)

@@ -1807,6 +1807,23 @@ def _build_prompt_question(*, payload_message: str, subject: str, understanding:
 def _build_short_circuit_reply(subject: str, understanding: ImageUnderstandingResult | None = None) -> str:
     if understanding and not understanding.is_academic:
         return socratic_service.image_off_topic_text()
+    if understanding and understanding.suggested_subject:
+        return f"这张图看起来是{understanding.suggested_subject}。你想按{understanding.suggested_subject}讨论哪一道题或哪一步？"
+    if understanding and understanding.task_status == "target_unclear":
+        choices = understanding.target_choices
+        if len(choices) >= 2:
+            labels = "、".join(f"第{number}题" for number in choices)
+            return f"图上有{labels}。你想先看哪一道题、哪一小问？告诉我题号就可以。"
+        return "你想问图里的哪一道题或哪一步？告诉我题号、小问，或你卡住的地方就可以。"
+    if understanding and understanding.task_status == "missing":
+        missing = {
+            "prompt": "题干或它引用的材料", "formula": "公式或符号",
+            "value": "所需的数值和单位", "scale": "所需的刻度读数",
+            "direction": "图中所需的箭头方向", "diagram": "用到的图示或标注",
+            "answer": "你想核对的手写作答",
+        }.get(understanding.missing_kind, "所需的关键条件")
+        target = understanding.target_label or "当前小问"
+        return f"{target}里，我还没能确认{missing}。可以直接补充这一项，或只拍它所在的局部。"
     return socratic_service.image_low_confidence_text(
         subject,
         image_summary=understanding.prompt_summary if understanding else None,
@@ -2495,6 +2512,10 @@ async def _stream_chat(
     if has_image_turn and image_content and (stored_attachment or attachment_record):
         image_storage_key = stored_attachment.storage_key if stored_attachment else attachment_record.storage_key
         image_mime_type = stored_attachment.mime_type if stored_attachment else attachment_record.mime_type
+        task_context = ""
+        if payload.subject in DIRECT_IMAGE_SUBJECT_GUIDANCE and len(payload.message.strip()) < 12:
+            task_context = "\n".join(f"{role}: {text[:300]}" for role, text in history_pairs[-2:])
+        db.commit()  # Avoid holding a connection across the vision provider call.
         image_understanding_started = perf_counter()
         try:
             with trace_first_question(conversation is None) as image_models:
@@ -2507,6 +2528,7 @@ async def _stream_chat(
                     model_key=selected_model_key,
                     image_path=str(chat_attachment_service.resolve_path(image_storage_key)),
                     attachment_id=attachment_record.id if attachment_record else None,
+                    **({"task_context": task_context} if task_context else {}),
                 )
         finally:
             chat_image_understanding_seconds.observe(perf_counter() - image_understanding_started)
@@ -2529,8 +2551,36 @@ async def _stream_chat(
             db.add(attachment_record)
             db.commit()
 
+    if not has_image_turn and conversation is not None:
+        previous_user, previous_reply = _latest_topic_turn(conversation.messages, before_turn=user_turn_index)
+        previous_attachment = previous_user.attachment if previous_user is not None and previous_reply is not None else None
+        if previous_attachment is not None and payload.subject in DIRECT_IMAGE_SUBJECT_GUIDANCE:
+            try:
+                record = json.loads(previous_attachment.understanding_json or "{}")
+                context = record.get("_chat_context", {}) if isinstance(record, dict) else {}
+            except (TypeError, ValueError):
+                context = {}
+            requested = re.match(r"^\s*第?([0-9]{1,3})(?:\s*题|\s*$)", payload.message)
+            choices = context.get("target_choices") if isinstance(context, dict) else None
+            if (
+                isinstance(context, dict) and context.get("task_status") == "target_unclear"
+                and isinstance(choices, list) and requested and (not choices or int(requested[1]) in choices)
+            ):
+                try:
+                    path = chat_attachment_service.resolve_path(previous_attachment.storage_key)
+                    recovered = await _await_image_understanding(
+                        request, image_bytes=path.read_bytes(), mime_type=previous_attachment.mime_type,
+                        subject=payload.subject, user_text=payload.message, model_key=selected_model_key,
+                        image_path=str(path), attachment_id=previous_attachment.id,
+                    )
+                    if recovered.source == "failed":
+                        raise HTTPException(502, "暂时无法重新读取原图，请重试这条消息。")
+                    image_understanding = recovered
+                except OSError:
+                    logger.warning("Clarification image no longer available for attachment %s", previous_attachment.id)
+
     filter_question = _build_filter_question(payload_message=payload.message, understanding=image_understanding)
-    short_circuit_image = has_image_turn and _should_short_circuit_image_turn(
+    short_circuit_image = _should_short_circuit_image_turn(
         payload_message=payload.message,
         understanding=image_understanding,
     )
@@ -2538,7 +2588,7 @@ async def _stream_chat(
     # so a clarification can be answered without submitting the whole question again.
     clarify_direct_image = bool(
         short_circuit_image and payload.subject in DIRECT_IMAGE_SUBJECT_GUIDANCE and image_understanding
-        and image_understanding.is_academic and (image_understanding.question_text or payload.message.strip())
+        and image_understanding.is_academic and (image_understanding.filter_text or payload.message.strip())
     )
     if short_circuit_image and not clarify_direct_image:
         bypassed_role = role_snapshot.bypassed()
@@ -2611,9 +2661,10 @@ async def _stream_chat(
     with capture_topic_context() as audit_context, trace_first_question(True) as audit_models:
         decision = await _check_chat_question(
             filter_question,
-            payload.subject,
+            (image_understanding.suggested_subject if clarify_direct_image and image_understanding else None)
+            or payload.subject,
             history_pairs=history_pairs,
-            has_image_turn=has_image_turn,
+            has_image_turn=has_image_turn or image_understanding is not None,
             model_key=selected_model_key,
             latest_topic_turn=latest_topic_turn if contextual_gate else None,
         )
@@ -3032,8 +3083,11 @@ async def _stream_chat(
         image_summary=image_understanding.prompt_summary if image_understanding else None,
         historical_image_context=historical_images,
         image_confidence=image_understanding.confidence_level if image_understanding else None,
-        image_uncertainties=image_understanding.uncertainties if image_understanding else None,
-        image_related=has_image_turn,
+        image_task_ready=bool(image_understanding and image_understanding.task_status == "ready"),
+        image_uncertainties=(
+            image_understanding.uncertainties if image_understanding and image_understanding.task_status != "ready" else None
+        ),
+        image_related=has_image_turn or image_understanding is not None,
         guidance_params=active_config.guidance_params if active_config else None,
         practice_context=conversation.active_practice if practice_review_turn else None,
         subject_supplement=subject_supplement,

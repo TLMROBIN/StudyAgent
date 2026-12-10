@@ -659,3 +659,82 @@ def test_paddleocr_cancellation_stops_only_owned_worker(monkeypatch):
     finally:
         worker._request_lock.release()
     assert stopped == []
+
+
+@pytest.mark.parametrize(
+    ("status", "target", "missing_kind", "expected"),
+    [
+        ("ready", "第44题第3问", "", "ready"),
+        ("target_unclear", "", "", "target_unclear"),
+        ("missing", "第44题第3问", "direction", "missing"),
+        ("ready", "第44题第3问", "direction", "missing"),
+        ("ready", "", "", "missing"),
+    ],
+)
+def test_direct_image_uses_task_readiness_not_full_page_quality(monkeypatch, status, target, missing_kind, expected):
+    service = ChatImageUnderstandingService(Settings())
+    data = {
+        "is_academic": True,
+        "question_text": "第44题第3问：如何分析物块与弹簧分离时的运动？",
+        "known_conditions": ["水平面光滑"],
+        "uncertainties": ["上一题手写批注被裁掉"],
+        "quality_issues": ["incomplete"],
+        "task_assessment": {"status": status, "target": target, "missing_kind": missing_kind, "question_choices": [43, 44]},
+    }
+
+    async def summarize(**kwargs):
+        return json.dumps(data)
+
+    monkeypatch.setattr(image_service_module.llm_service, "summarize_academic_image", summarize)
+    result = asyncio.run(service.understand(
+        image_bytes=_make_png_bytes(), mime_type="image/png", subject="物理", user_text="",
+    ))
+    assert result.task_status == expected
+    assert result.must_short_circuit is (expected != "ready")
+    assert result.target_choices == (43, 44)
+    assert result.understanding_json["uncertainties"] == data["uncertainties"]
+    if expected == "ready":
+        assert "上一题手写批注" not in result.prompt_summary
+
+
+@pytest.mark.parametrize("confirm_same_target", [True, False])
+def test_direct_image_reviews_one_missing_region_without_replacing_target(monkeypatch, confirm_same_target):
+    service = ChatImageUnderstandingService(Settings())
+    calls = []
+
+    async def summarize(**kwargs):
+        calls.append(kwargs)
+        if len(calls) == 1:
+            assessment = {"status": "missing", "target": "第8题", "missing_kind": "direction",
+                          "focus_box": [0.2, 0.2, 0.8, 0.7], "rotation": 90}
+        else:
+            assert kwargs["detail_image"][1] == "image/jpeg"
+            assert kwargs["image_bytes"] == calls[0]["image_bytes"]
+            assessment = {"status": "ready", "target": "第8题" if confirm_same_target else "第9题"}
+        return json.dumps({
+            "is_academic": True, "question_text": "请分析导体在电场中的受力方向。",
+            "known_conditions": ["已观察到电场线方向"],
+            "task_assessment": assessment,
+        })
+
+    monkeypatch.setattr(image_service_module.llm_service, "summarize_academic_image", summarize)
+    result = asyncio.run(service.understand(
+        image_bytes=_make_png_bytes((840, 620)), mime_type="image/png", subject="物理", user_text="第8题",
+    ))
+    assert len(calls) == 2
+    assert result.task_status == ("ready" if confirm_same_target else "missing")
+
+
+def test_direct_geography_requires_material_for_referenced_location():
+    service = ChatImageUnderstandingService(Settings())
+    data = {
+        "is_academic": True,
+        "question_text": "甲地的地表岩溶地貌发育程度较低，其原因是什么？",
+        "task_assessment": {"status": "ready", "target": "第2问"},
+    }
+    result = service._structured_result_from_summary(
+        summary_text=json.dumps(data), fallback_filter_text="", ocr_raw_text="", source="multimodal",
+    )
+    service._assess_direct_image_task(result, subject="地理", user_text="")
+    assert result.task_status == "missing"
+    assert result.must_short_circuit

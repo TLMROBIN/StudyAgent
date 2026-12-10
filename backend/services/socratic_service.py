@@ -118,6 +118,7 @@ class SocraticService:
         student_grade: int | None = None,
         image_summary: str | None = None,
         image_confidence: str | None = None,
+        image_task_ready: bool = False,
         image_related: bool = False,
         image_uncertainties: list[str] | None = None,
         guidance_params: dict | None = None,
@@ -198,7 +199,9 @@ class SocraticService:
                     "不要代写题目最终答案；如果问题其实是具体习题，转为引导式提问。"
                 )
         if image_related:
-            if image_confidence == "low":
+            if image_task_ready:
+                system_sections.append("题图已提供当前问题所需的可确认信息。直接围绕学生所问开始引导，勿推测其他题或未读清的批注。")
+            elif image_confidence == "low":
                 system_sections.append(
                     "本轮图片理解置信度较低。回复时先说明图片看得不太清、理解可能有误，"
                     "再说出你当前对图片的理解，并请学生纠正或补充。"
