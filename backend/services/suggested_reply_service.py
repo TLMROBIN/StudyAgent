@@ -35,11 +35,7 @@ GENERIC_FALLBACK_REPLIES = (
     "我不确定下一步该看哪个条件。",
     "能不能给我一个更小的提示？",
 )
-COULOMB_FALLBACK_REPLIES = (
-    "两个带电物体之间吗？",
-    "是不是还要看能不能近似成点电荷？",
-    "我不确定距离这个条件要怎么说。",
-)
+PHYSICS_HELP = ("换个问法", "给一点提示", "我想核对这一步")
 
 
 class SuggestedReplyService:
@@ -59,6 +55,12 @@ class SuggestedReplyService:
         if not self._should_offer(assistant_response):
             return []
 
+        if subject == "物理":
+            # Never supply the hypothesis that the student is being asked to produce.
+            if not any(mark in assistant_response for mark in ("？", "?", "请你", "试着")):
+                return []
+            return self._filter_options(list(PHYSICS_HELP), subject=subject)
+
         messages = self._build_messages(
             subject=subject,
             guidance_stage=guidance_stage,
@@ -76,11 +78,7 @@ class SuggestedReplyService:
         replies = self._normalize_options(raw_text, subject=subject)
         if len(replies) < MIN_REPLY_COUNT:
             replies = self._supplement_options(
-                replies,
-                subject=subject,
-                current_question=current_question,
-                assistant_response=assistant_response,
-                history=history,
+                replies, subject=subject,
             )
         return replies[:MAX_REPLY_COUNT] if len(replies) >= MIN_REPLY_COUNT else []
 
@@ -153,25 +151,10 @@ class SuggestedReplyService:
         replies: list[str],
         *,
         subject: str,
-        current_question: str,
-        assistant_response: str,
-        history: list[tuple[str, str]],
     ) -> list[str]:
-        context_text = "\n".join(
-            [
-                current_question or "",
-                assistant_response or "",
-                self._format_history(history),
-            ]
-        )
-        fallback_candidates: list[str] = []
-        if subject == "物理" and any(keyword in context_text for keyword in ("库仑定律", "库仑力", "点电荷")):
-            fallback_candidates.extend(COULOMB_FALLBACK_REPLIES)
-        fallback_candidates.extend(GENERIC_FALLBACK_REPLIES)
-
         combined = list(replies)
         seen = set(combined)
-        for candidate in fallback_candidates:
+        for candidate in GENERIC_FALLBACK_REPLIES:
             normalized = self._clean_reply(candidate)
             if not normalized or normalized in seen:
                 continue

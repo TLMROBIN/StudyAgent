@@ -342,7 +342,7 @@ def test_image_extremely_low_confidence_text_reports_recognition_failure():
 
 
 def test_prompt_limits_questions_per_turn_default():
-    package = socratic_service.build_prompt("什么是加速度", "物理", [], "", "")
+    package = socratic_service.build_prompt("什么是函数", "数学", [], "", "")
 
     assert "最多提出 2 个引导问题" in package.messages[0]["content"]
 
@@ -699,3 +699,33 @@ def test_historical_image_context_keeps_confidence_and_excludes_printed_answers(
     restored = stored_image_context(image_context_record(result))
     assert '图片原始材料' in restored and 'medium' in restored and '小字看不清' in restored
     assert stored_image_context('not-json') == ''
+
+
+@pytest.mark.parametrize("subject,task,last,reply,expected", [
+    ("物理", "两个电阻串联，怎么比较电压？", "电流有什么关系？", "相等", "等效电路图"),
+    ("地理", "分析这个工业区的区位条件", "厂区靠近港口，有何优势？", "交通便利", "区位"),
+    ("英语", "这道阅读理解的推断题怎么做", "哪个段落能支持判断？", "第二段", "英语阅读理解模式"),
+    ("英语", "这道阅读理解的推断题怎么做", "哪一段能支持判断？", "第二段", "英语阅读理解模式"),
+])
+def test_student_reply_keeps_task_and_raw_text(subject, task, last, reply, expected):
+    history = [("user", task), ("assistant", last)]
+    package = socratic_service.build_prompt(
+        reply, subject, history, "", "", task_question=socratic_service.task_question(reply, history, True),
+    )
+    assert expected in package.messages[0]["content"]
+    assert package.messages[-1]["content"] == reply
+    assert package.messages[-2]["content"] == last
+    assert not package.fact_mode_offered
+
+
+def test_physics_adaptive_help_and_stage_limits():
+    history = [("user", "分析串联电路"), ("assistant", "电流怎样？"), ("user", "不知道"), ("assistant", "有没有分岔？")]
+    params = {"fallback_after_turns": 2, "by_subject": {"物理": {"fallback_after_turns": 5}}}
+    package = socratic_service.build_prompt("还是不知道", "物理", history, "", "", guidance_params=params)
+    assert package.stage == GuidanceStage.HINT
+    assert "学生再次求助" in package.messages[0]["content"]
+    assert "最多提出 1 个引导问题" in package.messages[0]["content"]
+    assert socratic_service.infer_stage(2, params, "数学") == GuidanceStage.FALLBACK
+    assert socratic_service.infer_stage(3, {"fallback_after_turns": 6, "max_guidance_turns": 3}) == GuidanceStage.FALLBACK
+    assert socratic_service.starts_new_task("换个题，物块沿斜面下滑")
+    assert not socratic_service.starts_new_task("换个问法")

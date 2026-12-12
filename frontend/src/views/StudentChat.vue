@@ -1789,12 +1789,13 @@ function canShowSuggestedReplies(index: number, item: ChatMessageRead): boolean 
     && index === messages.value.length - 1
     && !sending.value
     && Boolean(selectedSubject.value)
+    && !form.message.trim() && !pendingImageFile.value && !composerLocked.value
     && normalizeSuggestedReplies(item.suggested_replies).length > 0
 }
 
 async function sendSuggestedReply(reply: string) {
   const message = reply.trim()
-  if (!message || sending.value) {
+  if (!message || sending.value || composerLocked.value || form.message.trim() || pendingImageFile.value) {
     return
   }
   clearActiveSuggestedReplies()

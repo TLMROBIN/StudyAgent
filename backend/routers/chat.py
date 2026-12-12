@@ -196,11 +196,11 @@ def _previous_user_topic(history_pairs: list[tuple[str, str]]) -> str:
 
 async def _historical_image_context(
     db: DbSession, conversation: Conversation, before_turn: int, request: Request, model_key: str,
-    *, recover_missing: bool = True,
+    *, recover_missing: bool = True, first_turn: int = 0,
 ) -> str:
     previous = [message for message in conversation.messages
                 if message.role == MessageRole.USER and message.delivery_status == "completed"
-                and message.turn_index < before_turn and message.attachment]
+                and first_turn <= message.turn_index < before_turn and message.attachment]
     if not previous:
         return ""
     selected = [previous[0]]
@@ -268,36 +268,7 @@ def _short_followup_context(
         return None
 
     topic = _previous_user_topic(history_pairs)
-    topic_line = f"上一轮学习主题：{_clip_followup_context(topic, 140)}\n" if topic else ""
-    clipped_prompt = _clip_followup_context(previous_prompt, 360)
     clipped_answer = _clip_followup_context(answer, 80)
-    writing_followup = subject == "语文" and any(
-        word in topic for word in ("作文", "写作", "议论文", "记叙文")
-    )
-    message_label = "学生回答"
-    if writing_followup:
-        task_label = "学生正在继续上一轮语文作文评析与修改任务。"
-        next_step = (
-            "先回应学生表达与作文原文、整体修改目标的联系。开放表达不要机械判为部分正确，"
-            "不要把局部句子润色改成仿写题；局部已完成时回到整篇评析。"
-            "必要时只提出 1 个关键问题，不代写正文。"
-        )
-    elif subject == "数学":
-        task_label = "学生在继续上一轮数学讨论。"
-        message_label = "学生本轮消息"
-        next_step = "结合原题和上一轮对话回应这条消息。"
-    else:
-        task_label = f"学生正在回答上一轮{subject}概念问题。"
-        next_step = (
-            "请先判断学生回答是否完全或部分正确；如果不完整，用一句话补足关键条件；"
-            "然后继续提出 1 个聚焦的引导问题。"
-        )
-    prompt_question = (
-        f"{task_label}\n{topic_line}"
-        f"上一轮导师问题：{clipped_prompt}\n"
-        f"{message_label}：{clipped_answer}\n"
-        f"{next_step}不要把它当成新的题目重新开始，也不要要求学生画无关图景。"
-    )
     retrieval_query = " ".join(
         part
         for part in (
@@ -307,7 +278,7 @@ def _short_followup_context(
         )
         if part
     )
-    return {"prompt_question": prompt_question, "retrieval_query": retrieval_query or clipped_answer}
+    return {"retrieval_query": retrieval_query or clipped_answer}
 
 
 def _chat_model_key_or_422(model_key: str | None) -> str:
@@ -412,7 +383,7 @@ async def _classify_subject_mode(
     allowed_subjects = intent_cfg.get("subjects")
     if isinstance(allowed_subjects, list) and subject not in allowed_subjects:
         return None
-    stage_estimate = socratic_service.infer_stage(len(history_pairs) // 2)
+    stage_estimate = socratic_service.infer_stage(len(history_pairs) // 2, guidance_params, subject)
     rule_result = subject_guidance_service.analyze(question, subject, stage_estimate)
     if rule_result is None or rule_result.matched_by_trigger:
         return None
@@ -676,15 +647,20 @@ async def _check_chat_question(
         has_image_turn and latest_topic_turn is not None
         and decision.reason == "subject_not_recognized" and is_valid_subject(subject)
     )
-    if image_needs_review or (decision.allowed and decision.reason.endswith("_candidate")):
+    reply_needs_review = (
+        not has_image_turn and decision.reason == "subject_not_recognized"
+        and bool(_previous_assistant_prompt(history_pairs)) and _has_academic_history(history_pairs, subject)
+    )
+    if reply_needs_review or image_needs_review or (decision.allowed and decision.reason.endswith("_candidate")):
         topic = await intent_classify_service.classify_topic(
             question=question, subject=subject, model_key=model_key,
-            context=next((text for role, text in reversed(history_pairs) if role == MessageRole.USER.value), None),
-            allow_fast_accept=allow_fast_accept and not has_image_turn,
+            context=(_previous_user_topic(history_pairs)[:500] + "\n导师上一问：" + history_pairs[-1][1][-360:])
+            if reply_needs_review else next((text for role, text in reversed(history_pairs) if role == MessageRole.USER.value), None),
+            allow_fast_accept=allow_fast_accept and not has_image_turn and not reply_needs_review,
         )
         if topic != "academic":
             return FilterDecision(False, "topic_classifier_rejected" if topic == "off_topic" else "topic_classifier_unavailable")
-        if image_needs_review:
+        if image_needs_review or reply_needs_review:
             return FilterDecision(True, "topic_verified", subject)
     return decision
 
@@ -2824,6 +2800,22 @@ async def _stream_chat(
             incentive_params={"enabled": False},
         )
     prompt_question = _build_prompt_question(payload_message=payload.message, subject=subject, understanding=image_understanding)
+    # Only explicit task changes reset teaching history. Moderation still sees the full conversation.
+    first_turn = 0
+    if socratic_service.starts_new_task(prompt_question):
+        history_pairs = []
+        first_turn = user_turn_index
+    elif conversation is not None:
+        first_turn = max((
+            m.turn_index for m in conversation.messages
+            if m.role == MessageRole.USER and m.delivery_status == "completed"
+            and m.turn_index < user_turn_index and socratic_service.starts_new_task(m.content)
+        ), default=0)
+        if first_turn:
+            history_pairs = [
+                (m.role.value, m.content) for m in conversation.messages
+                if first_turn <= m.turn_index < user_turn_index and m.delivery_status == "completed"
+            ]
     followup_context = (
         None
         if has_image_turn or practice_review_turn or (contextual_gate and not latest_topic_turn[1])
@@ -2835,7 +2827,6 @@ async def _stream_chat(
     )
     retrieval_query = filter_question or prompt_question
     if followup_context:
-        prompt_question = followup_context["prompt_question"]
         retrieval_query = followup_context["retrieval_query"]
 
     practice_push_enabled = get_settings().chat_practice_push_enabled
@@ -2851,7 +2842,13 @@ async def _stream_chat(
     )
     active_config = _get_active_agent_config(db)
     incentive_params = incentive_service.resolve_config(active_config.guidance_params if active_config else None)
-    early_stage = socratic_service.infer_stage(len(history_pairs) // 2)
+    params = active_config.guidance_params if active_config else None
+    early_stage = socratic_service.infer_stage(len(history_pairs) // 2, params, subject)
+    task_question = socratic_service.task_question(
+        prompt_question, history_pairs, followup_context is not None,
+    ) if not has_image_turn and not practice_review_turn else prompt_question
+    if task_question != prompt_question and not followup_context:
+        retrieval_query = task_question[:500] + " " + prompt_question
     if not has_image_turn and not practice_review_turn:
         if subject == "数学" and subject_profile_service.is_record_request(prompt_question, subject=subject):
             user_message = _user_message_for_turn(db, conversation.id, user_turn_index)
@@ -3060,8 +3057,8 @@ async def _stream_chat(
     intent_started = perf_counter()
     try:
         subject_mode_override = await _classify_subject_mode(
-            guidance_params=active_config.guidance_params if active_config else None,
-            question=prompt_question,
+            guidance_params=params,
+            question=task_question,
             subject=subject,
             history_pairs=history_pairs,
             has_image_turn=has_image_turn,
@@ -3071,10 +3068,11 @@ async def _stream_chat(
     finally:
         chat_intent_classify_seconds.observe(perf_counter() - intent_started)
     historical_images = await _historical_image_context(
-        db, conversation, user_turn_index, request, selected_model_key, recover_missing=not has_image_turn,
+        db, conversation, user_turn_index, request, selected_model_key, recover_missing=not has_image_turn, first_turn=first_turn,
     )
     prompt = socratic_service.build_prompt(
         question=prompt_question,
+        task_question=task_question,
         subject=subject,
         history=history_pairs,
         retrieved_context=retrieval.context,
@@ -3382,6 +3380,7 @@ async def _stream_chat(
         subject=subject,
         understanding=image_understanding if has_image_turn else None,
     )
+    safe_rewrite = prompt.fallback_text if history_pairs and not has_image_turn else None
     cache_lookup = QuestionCacheLookup(cache_key=None, answer=None)
     if not payload.deep_reasoning and not practice_review_turn and question_cache_service.is_cacheable(
         history_pairs=history_pairs,
@@ -3397,6 +3396,7 @@ async def _stream_chat(
             llm_model=selected_model_key,
             teaching_mode=subject_mode_override.value if subject_mode_override else None,
             role_revision_hash=role_snapshot.content_hash if role_snapshot.applied else None,
+            student_grade=current_user.grade,
         )
         if cache_lookup.answer:
             response_text = cache_lookup.answer
@@ -3693,7 +3693,7 @@ async def _stream_chat(
                         record_topic_output(request.state.topic_audit, issues=validation.issues, rule_id=validation.rule_id)
                         rewritten_text = _compose_safe_rewrite(
                             emitted_text,
-                            socratic_service.safe_guided_rewrite(prompt_question, subject, prompt.stage, image_related=has_image_turn),
+                            safe_rewrite or socratic_service.safe_guided_rewrite(prompt_question, subject, prompt.stage, image_related=has_image_turn),
                         )
                         delta = rewritten_text[len(emitted_text) :]
                         emitted_text = rewritten_text
@@ -3769,7 +3769,7 @@ async def _stream_chat(
                         else:
                             rewritten_text = _compose_safe_rewrite(
                                 emitted_text,
-                                socratic_service.safe_guided_rewrite(prompt_question, subject, prompt.stage, image_related=has_image_turn),
+                                safe_rewrite or socratic_service.safe_guided_rewrite(prompt_question, subject, prompt.stage, image_related=has_image_turn),
                             )
                         delta = rewritten_text[len(emitted_text) :]
                         emitted_text = rewritten_text

@@ -41,8 +41,28 @@ class SocraticService:
         f"只回答高中{'、'.join(SUBJECTS)}。"
     )
 
-    def infer_stage(self, turn_count: int) -> GuidanceStage:
-        if turn_count >= 3:
+    @staticmethod
+    def starts_new_task(text: str) -> bool:
+        return bool(re.match(r"^\s*(?:换(?:一)?(?:个|道)题|换题|下一题|新问题[：:]|另一个问题[：:])", text))
+
+    @staticmethod
+    def task_question(question: str, history: list[tuple[str, str]], short_reply: bool) -> str:
+        # Never route by words written by the tutor or by the prompt template.
+        if history and (short_reply or re.search(
+            r"不知道|没懂|不明白|没看懂|换个问法|给一点提示|核对这一步|为什么要先|我刚才说|^是不是还要|^不会[。！]?$", question
+        )):
+            return next((s for role, s in history if role == "user" and s.strip()), question)
+        return question
+
+    def infer_stage(self, turn_count: int, guidance_params: dict | None = None, subject: str = "") -> GuidanceStage:
+        params = self._effective_guidance_params(guidance_params, subject)
+        threshold = params.get("fallback_after_turns", 3)
+        if type(threshold) is not int or threshold < 1:
+            threshold = 3
+        limit = params.get("max_guidance_turns")
+        if type(limit) is int and limit > 0:
+            threshold = min(limit, threshold)
+        if turn_count >= threshold:
             return GuidanceStage.FALLBACK
         if turn_count >= 1:
             return GuidanceStage.HINT
@@ -51,6 +71,8 @@ class SocraticService:
     def infer_question_type(self, question: str) -> str:
         lowered = question.strip()
         concept_signals = ["什么是", "是什么意思", "区别", "概念", "定义", "原理", "为什么"]
+        if "作文" in lowered and any(k in lowered for k in ("批改", "修改", "评析", "结构")):
+            return "analysis"
         if any(keyword in lowered for keyword in self.EXERCISE_SIGNALS):
             return "calculation"
         if any(keyword in lowered for keyword in ["分析", "评价", "说明原因", "材料"]):
@@ -127,19 +149,24 @@ class SocraticService:
         subject_mode_override: SubjectTeachingMode | None = None,
         role_prompt: str | None = None,
         historical_image_context: str | None = None,
+        task_question: str | None = None,
     ) -> PromptPackage:
         turn_count = len(history) // 2
-        stage = self.infer_stage(turn_count)
-        question_type = self.infer_question_type(question)
-        physics_strategy = self.physics_strategy(question, subject, stage, image_summary=image_summary)
-        subject_strategy = self.subject_strategy(question, subject, stage, mode_override=subject_mode_override)
-        fact_mode_offered = self.fact_mode_eligible(question, image_related=image_related)
+        stage = self.infer_stage(turn_count, guidance_params, subject)
+        task = task_question or question
+        question_type = self.infer_question_type(task)
+        physics_strategy = self.physics_strategy(task, subject, stage, image_summary=image_summary)
+        subject_strategy = self.subject_strategy(task, subject, stage, mode_override=subject_mode_override)
+        fact_mode_offered = not history and self.fact_mode_eligible(question, image_related=image_related)
         effective_params = self._effective_guidance_params(guidance_params, subject)
         max_questions = 2
         if effective_params:
             raw_max_questions = effective_params.get("max_questions_per_turn")
             if isinstance(raw_max_questions, int) and 1 <= raw_max_questions <= 3:
                 max_questions = raw_max_questions
+        adaptive = subject == "物理" and not practice_context and effective_params.get("adaptive_guidance_enabled", True)
+        if adaptive:
+            max_questions = 1
         system_sections = [self.base_prompt]
         normalized_system_prompt = (system_prompt or "").strip()
         if normalized_system_prompt and normalized_system_prompt != self.base_prompt:
@@ -179,19 +206,42 @@ class SocraticService:
                 "[[sig:answer_quality=high]]、[[sig:answer_quality=medium]] 或 "
                 "[[sig:answer_quality=low]]。该标记不得出现在正文其他位置。"
             )
+        if history and not practice_context:
+            system_sections.append(
+                "先看导师最后问的是什么，再理解学生原话。简短回答也可能已经答全，不按字数判对错。"
+                "只确认独立核实的中间步骤，理由不成立时只追问第一个疑点。证据不足先澄清，不猜错因。"
+                "学生纠正你时先核对并修正，局部问题讲清后回到原任务。"
+            )
+            if subject == "语文" and "作文" in task:
+                system_sections.append("延续作文评析与修改任务，开放表达不要机械判为部分正确。")
+        if adaptive:
+            system_sections.append(
+                "引导阶段只限制最多给多少帮助。具体习题首轮只问一个诊断问题，不给提示。"
+                "紧扣学生已写的式子、画好的图和他选的可行解法，不重走已完成步骤。"
+                "问某步有什么用时先说明它和目标量的联系。第一次求助缩小问题；同一处仍卡住，"
+                "补一条前置知识或换用图、异例，再让学生回到原题做一步。"
+                "能自行推进就撤去提示，能解释理由就简短收束，不强行反问。"
+                "只输出自然接话，不展示诊断标签，不用暗示性问句泄露最后一步。"
+            )
+            if history:
+                help_pattern = r"^(?:我)?(?:还是|仍然|还)?(?:不知道|不会|不懂|没懂|没看懂|给一点提示|换个问法)[。！？?]*$"
+                previous = next((s for role, s in reversed(history) if role == "user"), "")
+                if re.fullmatch(help_pattern, question.strip()):
+                    if re.fullmatch(help_pattern, previous.strip()):
+                        system_sections.append("学生再次求助。若仍是同一卡点，不重复刚才的问题，先教一个必要前提再让他试一步。")
+                    else:
+                        system_sections.append("学生请求帮助，先把当前问题缩成一个具体可做的动作，不推断学习态度。")
+                elif "我想核对这一步" == question.strip():
+                    system_sections.append("请学生写出想核对的那一步，尚未看到时不要判对错。")
         if physics_strategy:
             system_sections.append(physics_strategy.prompt_section)
-            if physics_strategy.teaching_mode.value == "concept_intuition":
-                system_sections.append(
-                    "物理概念直觉模式：回答顺序必须是生活经验、实验想象、公式或定义意义；"
-                    "每一步都用一个问题让学生参与。"
-                )
+
         if subject_strategy:
             system_sections.append(subject_strategy.prompt_section)
         if question_type == "concept_explanation":
             if subject == "物理":
                 system_sections.append(
-                    "物理概念题不要直接给课本式定义；先建立直觉，再检查学生能否迁移到新情境。"
+                    "物理概念题不要直接给课本式定义；学生缺少直觉时再举例，迁移检查按需进行。"
                 )
             else:
                 system_sections.append(

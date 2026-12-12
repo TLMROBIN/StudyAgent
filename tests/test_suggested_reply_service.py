@@ -49,7 +49,7 @@ def test_suggested_reply_service_filters_direct_answers_and_generic_replies():
     ]
 
 
-def test_suggested_reply_service_supplements_partial_concept_replies():
+def test_physics_help_does_not_supply_the_hypothesis():
     service = SuggestedReplyService(llm=PartialPhysicsLLM())
 
     replies = asyncio.run(
@@ -63,9 +63,7 @@ def test_suggested_reply_service_supplements_partial_concept_replies():
         )
     )
 
-    assert len(replies) >= 3
-    assert "两个带电物体之间吗？" in replies
-    assert "是不是还要看能不能近似成点电荷？" in replies
+    assert replies == ["换个问法", "给一点提示", "我想核对这一步"]
     assert all("最终答案" not in reply and "答案选" not in reply for reply in replies)
 
 
@@ -88,3 +86,11 @@ def test_suggested_reply_service_generates_safe_fallback_when_model_returns_empt
         "是不是还需要补充一个适用条件？",
         "我不确定下一步该看哪个条件。",
     ]
+
+
+def test_physics_can_finish_without_suggested_replies():
+    replies = asyncio.run(SuggestedReplyService(llm=EmptyLLM()).generate(
+        subject="物理", guidance_stage=GuidanceStage.HINT, current_question="我知道理由了",
+        assistant_response="你已经说清了电流和电荷量的关系。", history=[],
+    ))
+    assert replies == []

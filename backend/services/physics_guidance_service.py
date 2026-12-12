@@ -108,11 +108,11 @@ class PhysicsGuidanceService:
             return ModelType.ENERGY_CONSERVATION
         if any(keyword in text for keyword in ("碰撞", "撞击", "动量")):
             return ModelType.COLLISION_MOMENTUM
-        if any(keyword in text for keyword in ("静止", "匀速", "平衡", "合力为零")):
-            return ModelType.MECHANICAL_EQUILIBRIUM
-        if diagram_type == DiagramType.MOTION_PROCESS:
+        if "匀加速直线" in text or "匀减速直线" in text:
             return ModelType.UNIFORM_ACCELERATION
-        if diagram_type == DiagramType.FORCE:
+        if any(word in text for word in ("加速", "减速", "变速", "圆周", "转弯", "最高点", "瞬时", "由静止")):
+            return ModelType.UNKNOWN
+        if any(keyword in text for keyword in ("保持静止", "静止在", "匀速直线", "水平面上匀速运动", "匀速下滑", "处于平衡", "合力为零")):
             return ModelType.MECHANICAL_EQUILIBRIUM
         return ModelType.UNKNOWN
 
@@ -120,7 +120,7 @@ class PhysicsGuidanceService:
         if stage == GuidanceStage.INITIAL:
             fallback = "先别急着背定义。你先想一个生活经验：类似现象你在哪里见过？我们再只改变一个条件，看看结果会怎样。"
         elif stage == GuidanceStage.HINT:
-            fallback = "把刚才的生活经验变成一个小实验：只改变一个量，观察另一个量怎么变。你先说出变化方向，再把它对应到物理概念。"
+            fallback = "你能指出这个概念里最难理解的那个条件吗？"
         else:
             fallback = "我们按“生活经验→实验想象→公式意义”收束：先说经验，再说变量关系，最后把公式里的每个字母对应回真实情境。"
         return PhysicsGuidanceStrategy(
@@ -128,8 +128,8 @@ class PhysicsGuidanceService:
             model_type=ModelType.UNKNOWN,
             teaching_mode=TeachingMode.CONCEPT_INTUITION,
             prompt_section=(
-                "物理概念直觉模式：先从学生熟悉的生活经验切入，再设计只改变一个变量的实验想象，"
-                "最后才引出公式或定义；不要用物理术语解释物理术语。"
+                "物理概念直觉模式：可从生活经验或只改变一个变量的实验想象切入，"
+                "结合学生已有理解解释公式或定义，避免术语循环。"
             ),
             fallback_text=fallback,
         )
@@ -151,25 +151,28 @@ class PhysicsGuidanceService:
             ModelType.COLLISION_MOMENTUM: "碰撞动量模型",
             ModelType.UNKNOWN: "待学生识别的模型",
         }[model_type]
+        condition = ""
+        if diagram_type in {DiagramType.FORCE, DiagramType.MOTION_PROCESS}:
+            condition = "先分清对象、过程和方向，只有该方向加速度为零才能列该方向的平衡关系。"
         return (
-            "物理专项引导策略：必须图景优先。先要求学生画出"
-            f"{diagram_label}，再追问“你看到了什么物理现象”，随后让学生判断是否属于{model_label}。"
-            "不要一上来列公式；公式只能在图景和模型确认后出现。"
+            "物理专项引导策略：需要建立图景时可用"
+            f"{diagram_label}。候选为{model_label}，须依据题意核对适用条件。"
+            f"{condition}可沿用学生已有图或算式。"
         )
 
     def _fallback_text(self, diagram_type: DiagramType, model_type: ModelType, stage: GuidanceStage) -> str:
         if diagram_type == DiagramType.EQUIVALENT_CIRCUIT:
             if stage == GuidanceStage.INITIAL:
-                return "先别急着套欧姆定律。你先把电压表当断路、电流表当导线，画出等效电路图；从电源正极出发，电流有几条路径？"
+                return "画等效电路图时，沿导线从电源正极出发，哪里有分支？"
             if stage == GuidanceStage.HINT:
-                return "把每个开关闭合/断开的状态分别画一张等效电路图，再判断串并联关系。你先完成其中一个状态。"
+                return "对照电路的连接方式，你刚才比较的是哪两个位置的量？"
             return "我们按电路分析走：画等效电路图，标电流方向，判断串并联，再列关系式。最后一个数值结果请你自己算并检查单位。"
         if diagram_type == DiagramType.FORCE:
             if stage == GuidanceStage.INITIAL:
                 return "先不要急着列公式。请先画受力分析图：选研究对象，标出重力、接触力、摩擦力或拉力分别在哪里。"
             if stage == GuidanceStage.HINT:
-                return "检查你的受力图：物体和哪些面或绳子接触？如果是静止或匀速，水平方向和竖直方向分别应该怎样平衡？"
-            return "我们把过程拆开：先画完整受力分析图，再判断合力是否为零，接着列平衡关系。最后一步代数计算和单位检查留给你完成。"
+                return "对照受力图，你选的方向上速度有没有发生变化？"
+            return "先选定一个方向，沿这个方向的速度有没有变化？据此判断该方向的合力能否看作零。"
         if diagram_type == DiagramType.MOTION_PROCESS:
             return "先画运动过程图，标出初态、末态、速度方向和可能的加速度方向。你先判断这是不是匀变速直线运动。"
         if diagram_type == DiagramType.ENERGY_FLOW:

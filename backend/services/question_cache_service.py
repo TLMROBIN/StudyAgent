@@ -3,15 +3,12 @@ from __future__ import annotations
 from dataclasses import dataclass
 from hashlib import sha256
 import json
-import re
 
 from backend.config import get_settings
 from backend.models.conversation import GuidanceStage
 from backend.models.knowledge import KnowledgeChunk
 from backend.services.metrics_service import record_chat_cache_lookup
 from backend.services.store_service import BaseStore, store
-
-_QUESTION_NORMALIZE_PATTERN = re.compile(r"[^\w\u4e00-\u9fff]+", re.UNICODE)
 
 
 @dataclass
@@ -36,6 +33,7 @@ class QuestionCacheService:
         llm_model: str | None = None,
         teaching_mode: str | None = None,
         role_revision_hash: str | None = None,
+        student_grade: int | None = None,
     ) -> QuestionCacheLookup:
         cache_key = self._build_key(
             subject=subject,
@@ -46,6 +44,7 @@ class QuestionCacheService:
             llm_model=llm_model,
             teaching_mode=teaching_mode,
             role_revision_hash=role_revision_hash,
+            student_grade=student_grade,
         )
         if not cache_key:
             return QuestionCacheLookup(cache_key=None, answer=None)
@@ -68,9 +67,8 @@ class QuestionCacheService:
 
     @staticmethod
     def normalize_question(question: str) -> str:
-        lowered = question.strip().lower()
-        normalized = _QUESTION_NORMALIZE_PATTERN.sub("", lowered)
-        return normalized
+        # Signs, case and internal whitespace can change a formula or a passage.
+        return question.strip()
 
     def _build_key(
         self,
@@ -83,6 +81,7 @@ class QuestionCacheService:
         llm_model: str | None = None,
         teaching_mode: str | None = None,
         role_revision_hash: str | None = None,
+        student_grade: int | None = None,
     ) -> str | None:
         normalized_question = self.normalize_question(question)
         if not normalized_question:
@@ -90,6 +89,7 @@ class QuestionCacheService:
 
         payload = {
             "subject": subject.strip(),
+            "grade": student_grade,
             "question": normalized_question,
             "guidance_stage": guidance_stage.value,
             "agent_version": agent_version,
@@ -102,7 +102,7 @@ class QuestionCacheService:
         if role_revision_hash:
             payload["role_revision_hash"] = role_revision_hash
         digest = sha256(json.dumps(payload, ensure_ascii=False, sort_keys=True).encode("utf-8")).hexdigest()
-        return f"question_cache:v2:{digest}"
+        return f"question_cache:v3:{digest}"
 
 
 question_cache_service = QuestionCacheService()

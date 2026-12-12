@@ -708,9 +708,9 @@ def test_short_reply_to_previous_guiding_question_is_reviewed_in_context(monkeyp
     assert [event for event, _ in events][-1] == "done"
     assert "chunk" in [event for event, _ in events]
     messages = seen["messages"]
-    assert messages[-1]["content"].startswith("学生正在回答上一轮物理概念问题。")
-    assert "上一轮导师问题：库仑定律描述的是哪两个物体之间的相互作用" in messages[-1]["content"]
-    assert "学生回答：带电" in messages[-1]["content"]
+    assert messages[-1] == {"role": "user", "content": "带电"}
+    assert messages[-2]["content"].startswith("库仑定律描述的是哪两个物体")
+    assert "问题类型：calculation" not in messages[0]["content"]
     assert seen["retrieval_query"] != "带电"
     assert "讲解下库仑定律" in seen["retrieval_query"]
     assert "带电" in seen["retrieval_query"]
@@ -3750,9 +3750,13 @@ def test_short_writing_reply_keeps_whole_essay_task_instead_of_concept_grading()
             ('assistant', '先看转折？'), ('user', '一同出发'), ('assistant', '你希望这里表达共鸣还是召唤？')],
     )
     assert context is not None
-    assert '作文评析与修改任务' in context['prompt_question']
-    assert '开放表达不要机械判为部分正确' in context['prompt_question']
-    assert '概念问题' not in context['prompt_question']
+    assert "prompt_question" not in context
+    prompt = chat_router.socratic_service.build_prompt(
+        "召唤", "语文", [("user", "请评析作文"), ("assistant", "你希望这里表达共鸣还是召唤？")],
+        "", "", task_question="请评析作文",
+    )
+    assert "作文评析与修改任务" in prompt.messages[0]["content"]
+    assert "开放表达不要机械判为部分正确" in prompt.messages[0]["content"]
     assert '请评析关于校园声音' in context['retrieval_query']
 
 
@@ -4544,7 +4548,8 @@ def test_math_followup_repairs_blocked_reply_in_context(monkeypatch, question, p
         assert any(item["content"] == question for item in attempts[0])
         if student_reply == "f(3)等于2":
             assert "不一致" in attempts[0][0]["content"]
-        assert previous in attempts[0][-1]["content"]
+        assert previous in attempts[0][-2]["content"]
+        assert attempts[0][-1]["content"] == student_reply
         assert "学生正在回答上一轮数学概念问题" not in attempts[0][-1]["content"]
     with factory() as db:
         assert db.scalar(select(Message.content).where(Message.conversation_id == cid).order_by(Message.id.desc())) == expected
@@ -4670,3 +4675,20 @@ def test_direct_image_question_choice_reopens_original_without_upload(monkeypatc
     assert image_reads == [(picture, ""), (picture, "第11题")]
     with factory() as db:
         assert len(db.scalars(select(ChatMessageAttachment)).all()) == 1
+
+
+def test_unrecognized_physics_explanation_requires_context_review(monkeypatch):
+    history = [("user", "两个电阻串联，怎么比较电压？"), ("assistant", "流过两个电阻的电流有什么关系？")]
+    seen = []
+
+    async def review(**kwargs):
+        seen.append(kwargs)
+        return "off_topic"
+
+    monkeypatch.setattr(chat_router.intent_classify_service, "classify_topic", review)
+    decision = asyncio.run(chat_router._check_chat_question(
+        "相等，因为它们两端的电压相等", "物理", history_pairs=history, model_key=None,
+    ))
+    assert not decision.allowed
+    assert history[-1][1] in seen[0]["context"]
+    assert seen[0]["allow_fast_accept"] is False
