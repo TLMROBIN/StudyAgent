@@ -729,3 +729,14 @@ def test_physics_adaptive_help_and_stage_limits():
     assert socratic_service.infer_stage(3, {"fallback_after_turns": 6, "max_guidance_turns": 3}) == GuidanceStage.FALLBACK
     assert socratic_service.starts_new_task("换个题，物块沿斜面下滑")
     assert not socratic_service.starts_new_task("换个问法")
+
+
+def test_physics_followup_stops_before_giving_comparison():
+    history = [("user", "串联电阻怎样比较电压？"), ("assistant", "两处电流有什么关系？")]
+    for enabled in (True, False):
+        prompt = socratic_service.build_prompt(
+            "相等", "物理", history, "", "", task_question=history[0][1],
+            guidance_params={"by_subject": {"物理": {"adaptive_guidance_enabled": enabled}}},
+        )
+        assert ("不要把待比较的大小" in prompt.messages[0]["content"]) is enabled
+        assert prompt.messages[-1]["content"] == "相等"
