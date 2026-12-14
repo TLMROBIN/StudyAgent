@@ -2250,7 +2250,10 @@ onMounted(async () => {
                   使用指南
                 </el-dropdown-item>
                 <el-dropdown-item v-if="showCompletionAction" command="resolve" divided>
-                  {{ currentConversationResolved ? '恢复继续思考' : '完成本次思考' }}
+                  <span class="resolve-menu-item">
+                    <span>{{ currentConversationResolved ? '恢复继续思考' : '完成本次思考' }}</span>
+                    <small>{{ currentConversationResolved ? '重新开启这段对话，可以继续追问' : '标记为已解决，可选写下关键思路' }}</small>
+                  </span>
                 </el-dropdown-item>
               </el-dropdown-menu>
             </template>
@@ -2742,7 +2745,7 @@ onMounted(async () => {
       @closed="resetResolveDialog"
     >
       <div class="resolve-dialog__content">
-        <p>如果愿意，可以用自己的话写下关键思路；也可以明确跳过反思，不会影响完成本次对话。</p>
+        <p>完成后，这段对话会标记为已解决，仍可在学习记录中查看。想继续追问时，从「更多」选择「恢复继续思考」。</p>
         <label for="resolve-reflection">关键思路（可选）</label>
         <el-input
           id="resolve-reflection"

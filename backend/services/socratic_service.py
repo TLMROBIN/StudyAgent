@@ -27,6 +27,12 @@ class PromptPackage:
 
 class SocraticService:
     EXERCISE_SIGNALS = ["求", "计算", "证明", "推导", "答案", "选项", "如图", "第", "解方程", "解不等式"]
+    HELP_REQUEST = re.compile(
+        r"(?:我)?(?:还是|仍然|还)?(?:完全)?(?:"
+        r"不知道(?:怎么下手|怎么开始|第一步怎么做)?|不会|不懂|没懂|没看懂|"
+        r"没(?:有)?(?:头绪|思路)|一点头绪都没有|卡在这一步(?:了)?|给一点提示|换个问法"
+        r")[。！？!?]*"
+    )
     FACT_MODE_BLOCK_PATTERNS = [
         re.compile(r"[=≈≠≤≥<>]"),
         re.compile(r"\d+\s*[+\-×*/÷^]\s*\d+"),
@@ -46,11 +52,15 @@ class SocraticService:
         return bool(re.match(r"^\s*(?:换(?:一)?(?:个|道)题|换题|下一题|新问题[：:]|另一个问题[：:])", text))
 
     @staticmethod
-    def task_question(question: str, history: list[tuple[str, str]], short_reply: bool) -> str:
+    def task_question(
+        question: str, history: list[tuple[str, str]], short_reply: bool, *, subject: str = "",
+    ) -> str:
         # Never route by words written by the tutor or by the prompt template.
-        if history and (short_reply or re.search(
-            r"不知道|没懂|不明白|没看懂|换个问法|给一点提示|核对这一步|为什么要先|我刚才说|^是不是还要|^不会[。！]?$", question
-        )):
+        if history and (
+            short_reply
+            or (subject == "物理" and SocraticService.HELP_REQUEST.fullmatch(question.strip()))
+            or re.search(r"不知道|没懂|不明白|没看懂|换个问法|给一点提示|核对这一步|为什么要先|我刚才说|^是不是还要|^不会[。！]?$", question)
+        ):
             return next((s for role, s in history if role == "user" and s.strip()), question)
         return question
 
@@ -224,13 +234,16 @@ class SocraticService:
                 "只输出自然接话，不展示诊断标签，不用暗示性问句泄露最后一步。"
             )
             if history:
-                help_pattern = r"^(?:我)?(?:还是|仍然|还)?(?:不知道|不会|不懂|没懂|没看懂|给一点提示|换个问法)[。！？?]*$"
                 previous = next((s for role, s in reversed(history) if role == "user"), "")
-                if re.fullmatch(help_pattern, question.strip()):
-                    if re.fullmatch(help_pattern, previous.strip()):
+                if self.HELP_REQUEST.fullmatch(question.strip()):
+                    if self.HELP_REQUEST.fullmatch(previous.strip()):
                         system_sections.append("学生再次求助。若仍是同一卡点，不重复刚才的问题，先教一个必要前提再让他试一步。")
                     else:
-                        system_sections.append("学生请求帮助，先把当前问题缩成一个具体可做的动作，不推断学习态度。")
+                        system_sections.append(
+                            "学生请求帮助，先把当前问题缩成一个具体可做的动作，不推断学习态度。"
+                            "用一句话说明这个动作从题目哪条已知条件出发，再请学生完成这一步。"
+                            "若缺关键条件，只请学生补这一项。不要代做关键判断或给出最终答案。"
+                        )
                 elif "我想核对这一步" == question.strip():
                     system_sections.append("请学生写出想核对的那一步，尚未看到时不要判对错。")
         if physics_strategy:

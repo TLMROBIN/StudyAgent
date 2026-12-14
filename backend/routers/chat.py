@@ -2845,7 +2845,7 @@ async def _stream_chat(
     params = active_config.guidance_params if active_config else None
     early_stage = socratic_service.infer_stage(len(history_pairs) // 2, params, subject)
     task_question = socratic_service.task_question(
-        prompt_question, history_pairs, followup_context is not None,
+        prompt_question, history_pairs, followup_context is not None, subject=subject,
     ) if not has_image_turn and not practice_review_turn else prompt_question
     if task_question != prompt_question and not followup_context:
         retrieval_query = task_question[:500] + " " + prompt_question

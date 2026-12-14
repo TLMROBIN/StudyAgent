@@ -37,6 +37,8 @@ assert.match(
   /currentConversationResolved \? '恢复继续思考' : '完成本次思考'/,
   'the session action should communicate the reversible state directly',
 )
+assert.match(studentChatSource, /重新开启这段对话，可以继续追问.*标记为已解决，可选写下关键思路/)
+assert.match(studentChatSource, /仍可在学习记录中查看。想继续追问时，从「更多」选择「恢复继续思考」/)
 assert.match(
   studentChatSource,
   /:close-on-click-modal="false"[\s\S]*?:close-on-press-escape="!resolveSubmitting"[\s\S]*?@closed="resetResolveDialog"/,

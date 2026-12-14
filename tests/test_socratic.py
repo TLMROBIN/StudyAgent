@@ -731,6 +731,31 @@ def test_physics_adaptive_help_and_stage_limits():
     assert not socratic_service.starts_new_task("换个问法")
 
 
+def test_physics_stuck_followup_keeps_the_problem_and_changes_the_scaffold():
+    task = "比较两个串联电阻的电压"
+    history = [("user", task), ("assistant", "两处电流有什么关系？")]
+    first = "完全没头绪！"
+    task_question = socratic_service.task_question(first, history, False, subject="物理")
+    assert task_question == task
+    package = socratic_service.build_prompt(first, "物理", history, "", "", task_question=task_question)
+    assert package.stage == GuidanceStage.HINT
+    assert "从题目哪条已知条件出发" in package.messages[0]["content"]
+    assert "不要代做关键判断或给出最终答案" in package.messages[0]["content"]
+    assert package.messages[-1]["content"] == first
+
+    history += [("user", first), ("assistant", "先画出两只电阻之间的连线。")]
+    repeated = socratic_service.build_prompt("还是没思路", "物理", history, "", "", task_question=task)
+    assert "先教一个必要前提" in repeated.messages[0]["content"]
+    assert "从题目哪条已知条件出发" not in repeated.messages[0]["content"]
+    assert socratic_service.task_question(first, history, False, subject="数学") == first
+
+    new_task = "换个题，我完全没头绪，求斜面上物块的加速度"
+    assert socratic_service.task_question(new_task, [], False, subject="物理") == new_task
+    opening = socratic_service.build_prompt(new_task, "物理", [], "", "")
+    assert opening.stage == GuidanceStage.INITIAL
+    assert "从题目哪条已知条件出发" not in opening.messages[0]["content"]
+
+
 def test_physics_followup_stops_before_giving_comparison():
     history = [("user", "串联电阻怎样比较电压？"), ("assistant", "两处电流有什么关系？")]
     for enabled in (True, False):

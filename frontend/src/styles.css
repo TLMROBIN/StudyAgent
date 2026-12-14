@@ -2068,6 +2068,16 @@ textarea {
   padding-top: 8px;
 }
 
+.resolve-menu-item {
+  display: grid;
+}
+
+.resolve-menu-item small {
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 1.4;
+}
+
 .resolve-dialog__content {
   display: grid;
   gap: 12px;
