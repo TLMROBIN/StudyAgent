@@ -11,7 +11,7 @@ from fastapi.testclient import TestClient
 from PIL import Image
 from prometheus_client import REGISTRY
 import pytest
-from sqlalchemy import create_engine, select
+from sqlalchemy import create_engine, event, select
 from sqlalchemy.orm import Session, sessionmaker
 from sqlalchemy.pool import StaticPool
 from starlette.datastructures import Headers
@@ -2411,8 +2411,28 @@ def test_chat_attachment_route_is_private_to_owner(monkeypatch):
     )
     assert response.status_code == 200
 
-    history = owner_client.get("/api/chat/history")
-    attachment_url = history.json()[0]["messages"][0]["attachment"]["url"]
+    queries = []
+
+    def capture_select(_conn, _cursor, statement, _params, _context, _executemany):
+        if statement.lstrip().startswith("SELECT"):
+            queries.append(statement)
+
+    engine = session_factory.kw["bind"]
+    event.listen(engine, "before_cursor_execute", capture_select)
+    try:
+        history = owner_client.get("/api/chat/history").json()[0]
+        assert len(queries) == 2
+        assert all("understanding_json" not in query for query in queries)
+        queries.clear()
+        detail = owner_client.get(f'/api/chat/history/{history["id"]}').json()
+        assert len(queries) == 2
+        assert all("understanding_json" not in query for query in queries)
+    finally:
+        event.remove(engine, "before_cursor_execute", capture_select)
+
+    assert detail == history
+    assert history["messages"][1]["attachment"] is None
+    attachment_url = history["messages"][0]["attachment"]["url"]
     assert owner_client.get(attachment_url).status_code == 200
 
     intruder_client = _build_chat_test_client(session_factory, intruder)

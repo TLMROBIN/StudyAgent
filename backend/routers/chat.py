@@ -493,6 +493,14 @@ def _message_load_option():
     return selectinload(Conversation.messages).selectinload(Message.attachment)
 
 
+def _history_message_load_option():
+    return selectinload(Conversation.messages).joinedload(Message.attachment).load_only(
+        ChatMessageAttachment.original_filename,
+        ChatMessageAttachment.mime_type,
+        ChatMessageAttachment.ocr_status,
+    )
+
+
 def _student_conversation_read(conversation: Conversation) -> ConversationRead:
     """学生视角的对话视图：被话题过滤拦下的回合整轮不出现在历史里。
 
@@ -1923,7 +1931,7 @@ def list_chat_subjects(db: DbSession, current_user: CurrentUser) -> list[ChatSub
 def list_conversations(db: DbSession, current_user: CurrentUser, include_archived: bool = False) -> list[ConversationRead]:
     query = (
         select(Conversation)
-        .options(_message_load_option())
+        .options(_history_message_load_option())
         .where(Conversation.student_id == current_user.id, Conversation.deleted_by_student_at.is_(None))
         .order_by(Conversation.is_pinned.desc(), func.coalesce(Conversation.last_message_at, Conversation.created_at).desc(), Conversation.id.desc())
     )
@@ -1969,7 +1977,7 @@ def pin_conversation(conversation_id: int, payload: PinConversationRequest, db: 
 def get_conversation(conversation_id: int, db: DbSession, current_user: CurrentUser) -> ConversationRead:
     conversation = db.scalar(
         select(Conversation)
-        .options(_message_load_option())
+        .options(_history_message_load_option())
         .where(
             Conversation.id == conversation_id,
             Conversation.student_id == current_user.id,
