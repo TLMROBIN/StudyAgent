@@ -47,6 +47,7 @@ from backend.models.schemas import (
     ChatModelStatusRead,
     ChatSubjectOptionRead,
     ChatRequest,
+    ChatRetryCheck,
     ConversationRead,
     PinConversationRequest,
     ArchiveConversationRequest,
@@ -1757,6 +1758,7 @@ async def _parse_stream_request_payload(request: Request) -> tuple[ChatRequest, 
                     "edit_message_id": str(form.get("edit_message_id") or "").strip() or None,
                     "request_id": request_id_raw or None,
                     "retry_of": str(form.get("retry_of") or "").strip() or None,
+                    "retry_image_message_id": str(form.get("retry_image_message_id") or "").strip() or None,
                     "llm_model": str(form.get("llm_model") or "").strip() or None,
                     "deep_reasoning": str(form.get("deep_reasoning") or "false"),
                     "role_id": role_id_raw or None,
@@ -2161,19 +2163,54 @@ def _replay_persisted_chat(db: DbSession, request: Request, attempt: ChatRequest
     ), media_type="text/event-stream")
 
 
-def _retry_chat_parent(db: DbSession, user_id: int, payload: ChatRequest) -> ChatRequestAttempt:
-    parent = _chat_attempt(db, user_id, payload.retry_of)
+def _retry_chat_parent(
+    db: DbSession, user_id: int, request_id: str, draft: ChatRetryCheck,
+) -> ChatRequestAttempt:
+    parent = _chat_attempt(db, user_id, request_id)
     if parent is None:
         raise HTTPException(404, "原请求不存在")
     original = db.get(Message, parent.user_message_id) if parent.user_message_id else None
+    conversation = db.get(Conversation, draft.conversation_id)
+    # SQLite returns naive UTC timestamps.
+    expires_at = parent.updated_at.replace(tzinfo=UTC) + timedelta(
+        seconds=get_settings().chat_request_replay_ttl_seconds,
+    )
     if (
-        parent.status != "retryable" or original is None
+        parent.status != "retryable" or parent.assistant_message_id is not None
+        or datetime.now(UTC) >= expires_at
+        or conversation is None or conversation.student_id != user_id
+        or conversation.deleted_by_student_at is not None or conversation.is_archived or conversation.resolved
+        or original is None
         or original.role != MessageRole.USER or original.delivery_status != "failed"
-        or payload.conversation_id != original.conversation_id
-        or payload.message.strip() != ("" if original.content == IMAGE_ONLY_MESSAGE_PLACEHOLDER else original.content.strip())
+        or draft.conversation_id != original.conversation_id
+        or draft.message.strip() != ("" if original.content == IMAGE_ONLY_MESSAGE_PLACEHOLDER else original.content.strip())
+        or draft.image_message_id != (original.id if original.attachment is not None else None)
+        or db.scalar(select(Message.id).where(
+            Message.conversation_id == original.conversation_id, Message.id > original.id,
+        ).limit(1)) is not None
+        or _assistant_message_for_turn(db, original.conversation_id, original.turn_index) is not None
+        or db.scalar(select(ChatRequestAttempt.id).where(
+            ChatRequestAttempt.previous_attempt_id == parent.id,
+        ).limit(1)) is not None
+        or db.scalar(select(LLMUsageEvent.id).where(
+            LLMUsageEvent.user_id == user_id, LLMUsageEvent.request_id == request_id,
+        ).limit(1)) is not None
     ):
         raise HTTPException(409, "原问题当前不能重试，请查看学习记录。")
+    if original.attachment is not None and not chat_attachment_service.resolve_path(
+        original.attachment.storage_key,
+    ).is_file():
+        raise HTTPException(409, "原题图当前不可用，请查看学习记录。")
     return parent
+
+
+@router.post("/requests/{request_id}/retry-check")
+def check_chat_retry(request_id: str, draft: ChatRetryCheck, db: DbSession, current_user: CurrentUser):
+    ensure_chat_allowed(current_user)
+    if len(request_id) > 64:
+        raise HTTPException(422, "Invalid chat request id")
+    parent = _retry_chat_parent(db, current_user.id, request_id, draft)
+    return {"user_message_id": parent.user_message_id}
 
 
 @router.post("/stream")
@@ -2181,14 +2218,20 @@ async def stream_chat_endpoint(request: Request, db: DbSession, current_user: Cu
     ensure_chat_allowed(current_user)
     payload, image_upload = await _parse_stream_request_payload(request)
     if payload.retry_of and (
-        not payload.request_id or payload.request_id == payload.retry_of or payload.edit_message_id or image_upload
+        not payload.request_id or payload.request_id == payload.retry_of or not payload.conversation_id
+        or payload.conversation_id < 1 or payload.edit_message_id or image_upload
     ):
         raise HTTPException(422, "重试需要新请求 ID，并使用原问题和题图。")
+    if not payload.retry_of and payload.retry_image_message_id is not None:
+        raise HTTPException(422, "原题图引用仅可用于重试。")
     if not payload.request_id:
         return await stream_chat(payload, db, current_user, request, image_upload=image_upload)
     image_bytes = await image_upload.read() if image_upload else None
     # Keep ordinary request fingerprints stable across the retry feature rollout and rollback.
-    serialized = payload.model_dump_json(exclude={"retry_of"} if payload.retry_of is None else None)
+    excluded = {"retry_image_message_id"} if payload.retry_image_message_id is None else set()
+    if payload.retry_of is None:
+        excluded.add("retry_of")
+    serialized = payload.model_dump_json(exclude=excluded)
     fingerprint = sha256((serialized + (sha256(image_bytes).hexdigest() if image_bytes is not None else "")).encode()).hexdigest()
     bind = db.get_bind()
     user_id = current_user.id
@@ -2210,7 +2253,11 @@ async def stream_chat_endpoint(request: Request, db: DbSession, current_user: Cu
                 attempt = None
                 parent = None
                 if existing is None:
-                    parent = _retry_chat_parent(task_db, user_id, payload) if payload.retry_of else None
+                    if payload.retry_of:
+                        parent = _retry_chat_parent(task_db, user_id, payload.retry_of, ChatRetryCheck(
+                            conversation_id=payload.conversation_id, message=payload.message,
+                            image_message_id=payload.retry_image_message_id,
+                        ))
                     attempt = ChatRequestAttempt(
                         user_id=user_id,
                         request_id_hash=sha256(payload.request_id.encode()).hexdigest(),
@@ -2432,6 +2479,8 @@ async def _stream_chat(
     if edited_message is not None and edited_message.attachment is not None:
         image_content = chat_attachment_service.resolve_path(edited_message.attachment.storage_key).read_bytes()
         image_sha256 = edited_message.attachment.sha256
+        if payload.retry_of and sha256(image_content).hexdigest() != image_sha256:
+            raise HTTPException(409, "原题图当前不可用，请查看学习记录。")
     elif image_upload is not None:
         image_content = await image_upload.read()
         image_sha256 = sha256(image_content or b"").hexdigest()
@@ -4025,7 +4074,9 @@ async def _stream_chat(
                     yield _sse_event("incentive", incentive_grant)
         except LLMCallError as exc:
             should_send_done = False
-            request.state.chat_retryable_rejection = exc.rejected_before_output and not provider_stream_started
+            request.state.chat_retryable_rejection = (
+                exc.code == "upstream_busy" and exc.rejected_before_output and not provider_stream_started
+            )
             # Do not persist, reward, cache or replay incomplete/fabricated answers.
             emitted_text = ""
             yield _sse_event("error", {

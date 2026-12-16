@@ -269,9 +269,16 @@ class ChatRequest(BaseModel):
     # 额度预留 key 由 user_id + request_id 组成，落库列宽 128，这里限制长度防止溢出
     request_id: str | None = Field(default=None, max_length=64)
     retry_of: str | None = Field(default=None, min_length=1, max_length=64)
+    retry_image_message_id: int | None = Field(default=None, gt=0)
     llm_model: str | None = Field(default=None, max_length=64)
     deep_reasoning: bool = False
     role_id: int | None = Field(default=None, gt=0)
+
+
+class ChatRetryCheck(BaseModel):
+    conversation_id: int = Field(gt=0)
+    message: str = Field(default="", max_length=CHAT_MESSAGE_MAX_LENGTH)
+    image_message_id: int | None = Field(default=None, gt=0)
 
 
 class ChatModelQuotaRead(BaseModel):

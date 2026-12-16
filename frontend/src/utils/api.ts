@@ -108,6 +108,7 @@ export interface StreamChatRequest {
   edit_message_id?: number | null
   request_id?: string | null
   retry_of?: string | null
+  retry_image_message_id?: number
   llm_model?: string | null
   deep_reasoning?: boolean
   role_id?: number | null
@@ -896,6 +897,7 @@ function buildStreamChatFormData(payload: StreamChatRequest): FormData {
     formData.append('request_id', payload.request_id)
   }
   if (payload.retry_of) formData.append('retry_of', payload.retry_of)
+  if (payload.retry_image_message_id) formData.append('retry_image_message_id', String(payload.retry_image_message_id))
 
   if (typeof payload.llm_model === 'string' && payload.llm_model) {
     formData.append('llm_model', payload.llm_model)

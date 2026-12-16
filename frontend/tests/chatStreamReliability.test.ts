@@ -22,11 +22,13 @@ try {
 
   globalThis.fetch = async (_url, options) => {
     assert.equal((options?.body as FormData).get('retry_of'), 'previous-request')
+    assert.equal((options?.body as FormData).get('retry_image_message_id'), '42')
+    assert.equal((options?.body as FormData).get('image'), null)
     return new Response(
       'event: error\ndata: {"code":"upstream_busy","message":"答疑服务暂时繁忙，请稍后重试。","retry_allowed":true}\n\n',
     )
   }
-  await assert.rejects(streamChat({ ...payload, retry_of: 'previous-request' }, () => {}), (error) =>
+  await assert.rejects(streamChat({ ...payload, retry_of: 'previous-request', retry_image_message_id: 42 }, () => {}), (error) =>
     error instanceof StreamResponseError && error.code === 'upstream_busy' && error.retryAllowed)
 
   globalThis.fetch = async () => new Response(

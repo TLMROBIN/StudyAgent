@@ -1,4 +1,5 @@
 import asyncio
+from datetime import UTC, datetime, timedelta
 from io import BytesIO
 
 from fastapi import HTTPException, Request, UploadFile
@@ -11,7 +12,7 @@ from backend.models.conversation import ChatMessageAttachment, Conversation, Mes
 from backend.models.chat_request_attempt import ChatRequestAttempt
 from backend.models.llm_model import LLMModelConfig
 from backend.models.llm_usage import LLMUsageEvent
-from backend.models.schemas import ChatRequest
+from backend.models.schemas import ChatRequest, ChatRetryCheck
 from backend.routers import chat
 from backend.services.background_chat_service import BackgroundChatService
 from backend.services.chat_image_understanding_service import ImageUnderstandingResult
@@ -401,9 +402,10 @@ def test_unconfirmed_persisted_attempt_is_not_restarted(monkeypatch):
 
     async def scenario():
         with factory() as db:
+            legacy_json = payload.model_dump_json(exclude={"retry_of", "retry_image_message_id"})
             db.add(ChatRequestAttempt(
                 user_id=student.id, request_id_hash=sha256(payload.request_id.encode()).hexdigest(),
-                fingerprint=sha256(payload.model_dump_json(exclude={"retry_of"}).encode()).hexdigest(), status="running",
+                fingerprint=sha256(legacy_json.encode()).hexdigest(), status="running",
             ))
             db.commit()
             request = Request({"type": "http", "headers": []})
@@ -481,25 +483,98 @@ def test_explicit_retry_requires_confirmed_rejection_and_reuses_question(monkeyp
 
         first = _parse_sse(await _read_streaming_response(await post(student, "original")))
         original_message_id = first[0][1]["user_message_id"]
-        params = dict(conversation_id=first[0][1]["conversation_id"], retry_of="original")
+        image_message_id = original_message_id if with_image else None
+        params = dict(
+            conversation_id=first[0][1]["conversation_id"],
+            retry_of="original",
+            retry_image_message_id=image_message_id,
+        )
+        draft = ChatRetryCheck(
+            conversation_id=params["conversation_id"], message=base["message"], image_message_id=image_message_id,
+        )
+
+        def check(user=student, candidate=draft, request_id="original"):
+            with factory() as db:
+                return chat.check_chat_retry(request_id, candidate, db, user)
+
         assert bool(first[-1][1].get("retry_allowed")) is not partial
 
+        # A fresh worker has neither the active stream nor the replay cache.
         chat.background_chat_service.jobs.clear()
         chat.request_replay_service.store_backend = MemoryStore()
+        with pytest.raises(HTTPException) as foreign_check:
+            check(user=other_student)
+        assert foreign_check.value.status_code == 404
         with pytest.raises(HTTPException) as foreign:
             await post(other_student, "foreign-retry", **params)
         assert foreign.value.status_code == 404
         if partial:
+            with pytest.raises(HTTPException) as unsafe:
+                check()
+            assert unsafe.value.status_code == 409
             with pytest.raises(HTTPException) as denied:
                 await post(student, "partial-retry", **params)
             assert denied.value.status_code == 409
             assert len(calls) == 1
             return
 
+        assert check() == {"user_message_id": original_message_id}
+        assert len(calls) == 1
+        for update in (
+            {"message": "不同的问题"},
+            {"conversation_id": draft.conversation_id + 1},
+            {"image_message_id": None if with_image else original_message_id},
+        ):
+            with pytest.raises(HTTPException) as mismatched:
+                check(candidate=draft.model_copy(update=update))
+            assert mismatched.value.status_code == 409
+        with pytest.raises(HTTPException) as unknown:
+            check(request_id="old-no-receipt")
+        assert unknown.value.status_code == 404
+
+        with factory() as db:
+            parent = chat._chat_attempt(db, student.id, "original")
+            parent.updated_at = datetime.now(UTC) - timedelta(days=1)
+            db.commit()
+        with pytest.raises(HTTPException) as expired:
+            check()
+        assert expired.value.status_code == 409
+        with factory() as db:
+            parent = chat._chat_attempt(db, student.id, "original")
+            parent.updated_at = datetime.now(UTC)
+            parent.status = "failed"
+            db.commit()
+        with pytest.raises(HTTPException) as timeout:
+            check()
+        assert timeout.value.status_code == 409
+        with factory() as db:
+            parent = chat._chat_attempt(db, student.id, "original")
+            parent.status = "retryable"
+            newer = Message(
+                conversation_id=draft.conversation_id, role=MessageRole.USER,
+                content="下一条问题", turn_index=99, delivery_status="failed",
+            )
+            db.add(newer)
+            db.commit()
+            newer_id = newer.id
+        with pytest.raises(HTTPException) as superseded:
+            check()
+        assert superseded.value.status_code == 409
+        with factory() as db:
+            db.delete(db.get(Message, newer_id))
+            db.commit()
+
         with pytest.raises(HTTPException) as changed:
             await post(student, "changed", **(params | {"message": "不同的问题"}))
         assert changed.value.status_code == 409
-        retry = await post(student, "confirmed-retry", **params)
+        retries = await asyncio.gather(
+            post(student, "confirmed-retry", **params),
+            post(student, "racing-retry", **params),
+            return_exceptions=True,
+        )
+        assert isinstance(retries[0], StreamingResponse)
+        assert isinstance(retries[1], HTTPException) and retries[1].status_code in {409, 429}
+        retry = retries[0]
         duplicate = await post(student, "confirmed-retry", **params)
         retry_sse = await _read_streaming_response(retry)
         assert await _read_streaming_response(duplicate) == retry_sse
@@ -507,6 +582,9 @@ def test_explicit_retry_requires_confirmed_rejection_and_reuses_question(monkeyp
         assert result[0][1]["user_message_id"] == original_message_id
         assert result[-1][0] == ("error" if retry_fails else "done")
         chat.background_chat_service.jobs.clear()
+        with pytest.raises(HTTPException) as already_retried:
+            check()
+        assert already_retried.value.status_code == 409
         with pytest.raises(HTTPException) as consumed:
             await post(student, "duplicate-with-new-id", **params)
         assert consumed.value.status_code == 409

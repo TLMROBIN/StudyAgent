@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, inject, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
+import { computed, inject, nextTick, onBeforeUnmount, onMounted, reactive, ref, shallowRef, watch } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { useRouter } from 'vue-router'
 
@@ -187,6 +187,7 @@ const cropImageRef = ref<HTMLImageElement | null>(null)
 const cropStageRef = ref<HTMLElement | null>(null)
 const pendingImageFile = ref<File | null>(null)
 const pendingImagePreviewUrl = ref('')
+const draftImageMessageId = ref<number | null>(null)
 const draftImageStatus = ref<'loading' | 'missing' | null>(null)
 let draftImageLoad = 0
 const cropDialogVisible = ref(false)
@@ -341,21 +342,39 @@ const canSend = computed(() => (
   && !draftImageStatus.value
   && canSendToSelectedModel.value
 ))
-interface RetryableQuestion {
+interface SubmittedDraft {
   requestId: string
-  storageKey: string
+  conversationId: number | null
   text: string
-  image: File | null
-  user: ChatMessageRead
-  answer: ChatMessageRead
+  imageMessageId: number | null
+  userMessageId?: number
 }
-const retryableQuestion = ref<RetryableQuestion | null>(null)
-const canRetryQuestion = computed(() => {
-  const retry = retryableQuestion.value
-  return Boolean(retry && canSend.value && retry.storageKey === buildDraftStorageKey()
-    && retry.text === form.message.trim() && retry.image === pendingImageFile.value
-    && messages.value[messages.value.length - 2] === retry.user && messages.value[messages.value.length - 1] === retry.answer)
+const submittedDraft = shallowRef<SubmittedDraft | null>(null)
+const retryMessageId = ref<number | null>(null)
+const latestFailedQuestion = computed(() => {
+  const last = latestMessage.value
+  const question = last?.role === 'assistant' && last.error ? messages.value[messages.value.length - 2] : last
+  return question?.role === 'user' && question.delivery_status === 'failed' ? question : null
 })
+const matchesSubmittedDraft = computed(() => {
+  const draft = submittedDraft.value
+  if (draft && activeDraftStorageKey.value === buildDraftStorageKey()) {
+    return draft.text === form.message.trim() && draft.imageMessageId === draftImageMessageId.value
+      && Boolean(pendingImageFile.value) === (draft.imageMessageId !== null)
+  }
+  // An older image draft can still point to a submitted turn, even after newer messages.
+  const imageMessageId = draftImageMessageId.value
+  const question = imageMessageId
+    ? messages.value.find(item => item.role === 'user' && item.id === imageMessageId)
+    : latestFailedQuestion.value
+  return Boolean(question && (question.content === IMAGE_ONLY_PLACEHOLDER ? '' : question.content) === form.message.trim()
+    && Boolean(question.attachment) === Boolean(pendingImageFile.value)
+    && (!question.attachment || draftImageMessageId.value === question.id))
+})
+const canRetryQuestion = computed(() => Boolean(
+  submittedDraft.value && retryMessageId.value && latestFailedQuestion.value?.id === retryMessageId.value
+  && canSend.value && matchesSubmittedDraft.value,
+))
 const canSendToSelectedModel = computed(() => (
   !composerLocked.value
   && selectedModelStatus.value !== 'unavailable'
@@ -482,6 +501,7 @@ function removeDraft(storageKey: string) {
   }
   removeDraftStorageValue(storageKey)
   removeDraftStorageValue(`${storageKey}:image`)
+  removeDraftStorageValue(`${storageKey}:submission`)
   if (readDraftPointer()?.storage_key === storageKey) {
     removeDraftStorageValue(buildDraftPointerKey())
   }
@@ -519,7 +539,48 @@ function loadDraftForCurrentContext() {
   if (storedDraft.trim() || readDraftStorageValue(`${storageKey}:image`)) {
     writeDraftPointer(storageKey)
   }
-  void restoreDraftImage(storageKey)
+  restoreDraftSubmission(storageKey)
+}
+
+function restoreDraftSubmission(storageKey: string) {
+  retryMessageId.value = null
+  let draft: SubmittedDraft | null = null
+  try {
+    const stored = JSON.parse(readDraftStorageValue(`${storageKey}:submission`) || 'null')
+    if (typeof stored?.requestId === 'string' && stored.requestId.length > 0
+      && stored.requestId.length <= 64 && typeof stored.text === 'string'
+      && (stored.imageMessageId === null || (Number.isInteger(stored.imageMessageId) && stored.imageMessageId >= 0))) {
+      draft = stored
+    }
+  } catch { /* Older or invalid storage. */ }
+  submittedDraft.value = draft
+  void restoreDraftImage(storageKey).then(async () => {
+    if (!draft?.requestId || submittedDraft.value !== draft || !matchesSubmittedDraft.value
+      || !draft.conversationId || draft.conversationId !== currentConversationId.value
+      || storageKey !== buildDraftStorageKey()) return
+    try {
+      const { data } = await api.post<{ user_message_id: number }>(
+        `/chat/requests/${encodeURIComponent(draft.requestId)}/retry-check`,
+        { conversation_id: draft.conversationId, message: draft.text, image_message_id: draft.imageMessageId },
+      )
+      if (submittedDraft.value === draft && storageKey === buildDraftStorageKey()) {
+        retryMessageId.value = data.user_message_id
+      }
+    } catch { /* Keep the original draft and require an edit for a new question. */ }
+  })
+}
+
+function rememberDraftSubmission(storageKey: string, pending: PendingChat) {
+  const draft = {
+    requestId: pending.requestId,
+    conversationId: pending.conversationId,
+    text: pending.message,
+    imageMessageId: pending.hadImage ? pending.userMessageId ?? 0 : null,
+    userMessageId: pending.userMessageId,
+  }
+  retryMessageId.value = null
+  submittedDraft.value = draft
+  writeDraftStorageValue(`${storageKey}:submission`, JSON.stringify(draft))
 }
 
 function rememberDraftImage(storageKey: string, messageId?: number) {
@@ -549,7 +610,7 @@ async function restoreDraftImage(storageKey: string) {
       draftImageStatus.value = 'missing'
       return
     }
-    updatePendingImage(new File([data], attachment.filename, { type: data.type }), false)
+    updatePendingImage(new File([data], attachment.filename, { type: data.type }), false, Number(savedImage))
   } catch {
     if (isCurrent()) draftImageStatus.value = 'missing'
   }
@@ -562,6 +623,7 @@ async function restoreLatestDraftContext(): Promise<boolean> {
   }
   const draft = readDraftStorageValue(pointer.storage_key)
   const hasImage = Boolean(readDraftStorageValue(`${pointer.storage_key}:image`))
+  const submission = readDraftStorageValue(`${pointer.storage_key}:submission`)
   if (!draft.trim() && !hasImage) {
     removeDraft(pointer.storage_key)
     return false
@@ -579,15 +641,18 @@ async function restoreLatestDraftContext(): Promise<boolean> {
     removeDraft(pointer.storage_key)
     if (draft) writeDraftStorageValue(nextStorageKey, draft)
     if (hasImage) rememberDraftImage(nextStorageKey)
+    if (submission) writeDraftStorageValue(`${nextStorageKey}:submission`, submission)
   }
   activeDraftStorageKey.value = nextStorageKey
   setDraftInput(draft)
   writeDraftPointer(nextStorageKey)
-  void restoreDraftImage(nextStorageKey)
+  restoreDraftSubmission(nextStorageKey)
   return true
 }
 
 function clearSubmittedDraft(storageKey: string) {
+  submittedDraft.value = null
+  retryMessageId.value = null
   removeDraft(storageKey)
   activeDraftStorageKey.value = buildDraftStorageKey()
   removeDraft(activeDraftStorageKey.value)
@@ -1247,7 +1312,7 @@ async function stopStreaming() {
 
 function messageDeliveryLabel(item: ChatMessageRead): string {
   if (item.role !== 'user') return ''
-  if (item.delivery_status === 'failed') return '发送失败，可重试'
+  if (item.delivery_status === 'failed') return '本次答疑未完成'
   if (item.delivery_status === 'cancelled') return '已停止'
   if (item.delivery_status === 'pending') return '发送中…'
   return ''
@@ -1300,6 +1365,7 @@ function resetPendingImage(options: { preservePreview?: boolean } = {}) {
     revokeLocalAttachmentUrl(currentPreviewUrl)
   }
   pendingImageFile.value = null
+  draftImageMessageId.value = null
   pendingImagePreviewUrl.value = ''
   if (cameraInputRef.value) {
     cameraInputRef.value.value = ''
@@ -1319,9 +1385,10 @@ function resetCropDialog() {
   cropPointerStart = null
 }
 
-function updatePendingImage(file: File, remember = true) {
+function updatePendingImage(file: File, remember = true, messageId: number | null = null) {
   resetPendingImage()
   pendingImageFile.value = file
+  draftImageMessageId.value = messageId
   pendingImagePreviewUrl.value = URL.createObjectURL(file)
   if (remember) rememberDraftImage(buildDraftStorageKey())
 }
@@ -1940,14 +2007,16 @@ async function sendSuggestedReply(reply: string) {
 }
 
 async function sendMessage() {
+  if (matchesSubmittedDraft.value) return
   await runMessage()
 }
 
 async function retryFailedQuestion() {
-  const retry = retryableQuestion.value
-  if (!retry || !canRetryQuestion.value) return
-  messages.value.splice(-2)
-  await runMessage(undefined, retry.user.attachment ?? null, undefined, retry.requestId)
+  const draft = submittedDraft.value
+  const question = latestFailedQuestion.value
+  if (!draft || !question || !canRetryQuestion.value) return
+  messages.value.splice(messages.value.indexOf(question))
+  await runMessage(undefined, question.attachment ?? null, undefined, { ...draft, userMessageId: retryMessageId.value ?? undefined })
 }
 
 function closeActiveReplyPreview() {
@@ -2016,12 +2085,12 @@ async function runMessage(
   recovery?: PendingChat,
   recoveredAttachment: ChatMessageAttachment | null = null,
   revision?: StoppedQuestion & { text: string },
-  retryOf?: string,
+  retry?: SubmittedDraft,
 ) {
   if (!recovery && (revision ? !canResendEditedQuestion.value : !canSend.value)) {
     return
   }
-  retryableQuestion.value = null
+  retryMessageId.value = null
   if (revision) messages.value.pop()
   stoppedQuestion.value = null
   clearActiveSuggestedReplies()
@@ -2045,6 +2114,7 @@ async function runMessage(
     deepReasoning: form.deepReasoning && canUseDeepReasoning.value,
     editMessageId: revision?.messageId,
     hadImage: Boolean(attachment),
+    userMessageId: retry?.userMessageId,
   }
   savePendingChat(pending)
   activeChatImage = image
@@ -2080,8 +2150,9 @@ async function runMessage(
         deep_reasoning: form.deepReasoning && canUseDeepReasoning.value,
         role_id: form.roleId,
         request_id: pending.requestId,
-        retry_of: retryOf,
-        image: retryOf ? null : image,
+        retry_of: retry?.requestId,
+        retry_image_message_id: retry?.imageMessageId || undefined,
+        image: retry ? null : image,
       },
       ({ event, data }) => {
         if (controller.signal.aborted || streamAbortController !== controller) return
@@ -2105,6 +2176,7 @@ async function runMessage(
                 }
               }
               if (pending.hadImage) rememberDraftImage(draftKey, pending.userMessageId)
+              if (pending.userMessageId) rememberDraftSubmission(draftKey, pending)
             }
             savePendingChat(pending)
           }
@@ -2237,10 +2309,12 @@ async function runMessage(
 
     console.error(error)
     // A lost connection keeps its pointer so reopening can attach again.
-    if (typeof (error as { status?: number })?.status === 'number') {
+    const status = requestStatus(error)
+    const resumeUnavailable = error instanceof StreamResponseError && error.code === 'chat_resume_not_found'
+    const outcomeUnknown = resumeUnavailable || status === null || status === 408 || status === 502 || status === 504
+    if (status !== null) {
       savePendingChat(null)
-      const resumeUnavailable = error instanceof StreamResponseError && error.code === 'chat_resume_not_found'
-      if ((recovery || retryOf || resumeUnavailable) && pending.conversationId && await openConversation(pending.conversationId)) {
+      if ((recovery || retry || resumeUnavailable) && pending.conversationId && await openConversation(pending.conversationId)) {
         const index = messages.value.findIndex(item =>
           item.role === 'user' && item.id === pending.userMessageId && item.delivery_status === 'completed',
         )
@@ -2262,8 +2336,11 @@ async function runMessage(
         Boolean(pending.hadImage || image || recoveredAttachment), pending.userMessageId,
       )
     }
+    if (!revision && !generationConflict && (pending.userMessageId || recovery || outcomeUnknown)) {
+      rememberDraftSubmission(buildDraftStorageKey(), pending)
+    }
     if (image && !pendingImageFile.value && (!revision || (!generationConflict && !draftText.trim()))) {
-      updatePendingImage(image, false)
+      updatePendingImage(image, false, pending.userMessageId ?? 0)
     } else if (!revision && !pendingImageFile.value && (pending.hadImage || recoveredAttachment)) {
       void restoreDraftImage(buildDraftStorageKey())
     }
@@ -2275,7 +2352,7 @@ async function runMessage(
       }
       activeReplyConflict.value = {
         requestId: error.activeRequestId,
-        resend: () => runMessage(undefined, recoveredAttachment, revision, retryOf),
+        resend: () => runMessage(undefined, recoveredAttachment, revision, retry),
       }
       Object.assign(activeReply, { content: '', assets: [], error: '', viewing: false, finished: false })
       activeReplyDialog.value = true
@@ -2297,19 +2374,16 @@ async function runMessage(
     }
     const failedUser = messages.value[pending.historyLength]
     if (failedUser?.role === 'user') {
+      failedUser.id = pending.userMessageId
       failedUser.delivery_status = 'failed'
       failedUser.failure_reason = failureMessage
+      if (pending.userMessageId && error instanceof StreamResponseError && error.retryAllowed) {
+        retryMessageId.value = pending.userMessageId
+      }
     }
     if (last && last.role === 'assistant') {
       last.error = failureMessage
       last.suggested_replies = []
-      if (failedUser?.role === 'user' && pending.userMessageId
-        && error instanceof StreamResponseError && error.retryAllowed) {
-        retryableQuestion.value = {
-          requestId: pending.requestId, storageKey: buildDraftStorageKey(),
-          text: message, image: pendingImageFile.value, user: failedUser, answer: last,
-        }
-      }
     }
     screenReaderAnnouncement.value = failureMessage
     ElMessage.error(failureMessage)
@@ -2520,11 +2594,6 @@ onMounted(async () => {
             :aria-label="item.role === 'user' ? '你的消息' : '学习助手回复'"
           >
             <span class="bubble-role">{{ item.role === 'user' ? '学生' : '导师' }}</span>
-            <p
-              v-if="messageDeliveryLabel(item)"
-              :class="item.delivery_status === 'failed' ? 'chat-error' : 'composer-helper'"
-              :role="item.delivery_status === 'failed' ? 'alert' : 'status'"
-            >{{ messageDeliveryLabel(item) }}</p>
             <details v-if="item.role === 'assistant' && item.deep_reasoning" class="reasoning-progress">
               <summary>{{ item.reasoning_finished ? '深度推理已完成' : '深度推理进行中' }} · {{ item.reasoning_elapsed || 0 }} 秒</summary>
               <div class="reasoning-progress__body">
@@ -2558,6 +2627,11 @@ onMounted(async () => {
             </div>
             <p v-if="item.error" class="chat-error" role="alert">{{ item.error }}</p>
             <div class="message-body" v-html="renderMessageBody(item.content, item.assets || [])"></div>
+            <p
+              v-if="messageDeliveryLabel(item)"
+              :class="item.delivery_status === 'failed' ? 'chat-error' : 'composer-helper'"
+              :role="item.delivery_status === 'failed' ? 'alert' : 'status'"
+            >{{ messageDeliveryLabel(item) }}</p>
           </article>
           <button
             v-if="item === stoppedQuestion?.bubble && index === messages.length - 1 && !composerLocked"
@@ -2623,29 +2697,6 @@ onMounted(async () => {
           :disabled="sending || composerLocked"
           @finished="messageInputRef?.$el?.querySelector('textarea')?.focus()"
         />
-        <div v-if="pendingImagePreviewUrl" class="composer-attachment-preview">
-          <a
-            class="recommendation-image"
-            :href="pendingImagePreviewUrl"
-            target="_blank"
-            rel="noreferrer"
-            @click.prevent="openMessageAttachment({
-              attachment_id: 'composer-image',
-              filename: pendingImageFile?.name || '待发送图片',
-              content_type: pendingImageFile?.type || 'image/*',
-              url: pendingImagePreviewUrl,
-            })"
-          >
-            <img :src="pendingImagePreviewUrl" :alt="pendingImageFile?.name || '待发送图片'" />
-            <span>点击检查完整题图 · {{ pendingImageFile?.name || '待发送图片' }}</span>
-          </a>
-          <div class="row-actions composer-attachment-actions">
-            <button type="button" class="ghost-button" :disabled="sending" @click="triggerCameraCapture">重新拍照</button>
-            <button type="button" class="ghost-button" :disabled="sending" @click="triggerGalleryPicker">从相册替换</button>
-            <button type="button" class="ghost-button" :disabled="sending || !pendingImageFile" @click="pendingImageFile && openCropDialog(pendingImageFile)">裁剪</button>
-            <button type="button" class="ghost-button ghost-button--danger" :disabled="sending" @click="removePendingImage">移除</button>
-          </div>
-        </div>
         <p v-if="sending" class="stream-hint">{{ stopping ? '正在停止生成…' : '正在陪你梳理思路，可随时停止。' }}</p>
         <p v-else-if="draftImageStatus === 'loading'" class="stream-hint" role="status">正在恢复草稿题图…</p>
         <div v-else-if="draftImageStatus === 'missing'" class="stream-hint" role="status">
@@ -2656,6 +2707,23 @@ onMounted(async () => {
         <p v-else-if="composerLockMessage" class="stream-hint" role="status">{{ composerLockMessage }}</p>
         <div class="chat-composer-footer">
           <div class="chat-secondary-actions">
+            <div v-if="pendingImagePreviewUrl" class="composer-attachment-preview">
+              <button
+                type="button"
+                class="ghost-button composer-image-thumbnail"
+                aria-label="预览待发送题图"
+                :title="pendingImageFile?.name"
+                @click="openMessageAttachment({
+                  attachment_id: 'composer-image',
+                  filename: pendingImageFile?.name || '待发送图片',
+                  content_type: pendingImageFile?.type || 'image/*',
+                  url: pendingImagePreviewUrl,
+                })"
+              >
+                <img :src="pendingImagePreviewUrl" alt="" />
+              </button>
+              <button type="button" class="ghost-button" aria-label="移除待发送题图" :disabled="sending || composerLocked" @click="removePendingImage">移除</button>
+            </div>
             <el-dropdown :disabled="sending || composerLocked" trigger="click" placement="top-start">
               <button type="button" class="ghost-button attachment-trigger" :disabled="sending || composerLocked">
                 {{ pendingImageFile ? '更换题图' : '添加题图' }}
@@ -2664,7 +2732,8 @@ onMounted(async () => {
                 <el-dropdown-menu>
                   <el-dropdown-item @click="triggerCameraCapture">拍照上传</el-dropdown-item>
                   <el-dropdown-item @click="fileInputRef?.click()">从文件选择</el-dropdown-item>
-                <el-dropdown-item @click="triggerGalleryPicker">从相册选择</el-dropdown-item>
+                  <el-dropdown-item @click="triggerGalleryPicker">从相册选择</el-dropdown-item>
+                  <el-dropdown-item v-if="pendingImageFile" divided @click="pendingImageFile && openCropDialog(pendingImageFile)">裁剪当前题图</el-dropdown-item>
                 </el-dropdown-menu>
               </template>
             </el-dropdown>
@@ -2680,8 +2749,15 @@ onMounted(async () => {
             <button v-else-if="canRetryQuestion" type="button" class="primary-button send-question-button" @click="retryFailedQuestion">
               重试本次答疑
             </button>
-            <button v-else type="button" class="primary-button send-question-button" :disabled="!canSend" @click="sendMessage">
-              发送问题
+            <button
+              v-else
+              type="button"
+              class="primary-button send-question-button"
+              :disabled="!canSend || matchesSubmittedDraft"
+              :title="matchesSubmittedDraft ? '请先查看学习记录，或修改草稿后发送新问题。' : undefined"
+              @click="sendMessage"
+            >
+              {{ matchesSubmittedDraft ? '原稿已提交' : '发送问题' }}
             </button>
           </div>
         </div>
