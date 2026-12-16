@@ -268,6 +268,7 @@ class ChatRequest(BaseModel):
     edit_message_id: int | None = Field(default=None, gt=0)
     # 额度预留 key 由 user_id + request_id 组成，落库列宽 128，这里限制长度防止溢出
     request_id: str | None = Field(default=None, max_length=64)
+    retry_of: str | None = Field(default=None, min_length=1, max_length=64)
     llm_model: str | None = Field(default=None, max_length=64)
     deep_reasoning: bool = False
     role_id: int | None = Field(default=None, gt=0)

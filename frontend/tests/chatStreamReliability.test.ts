@@ -20,11 +20,20 @@ try {
   await assert.rejects(streamChat(payload, () => {}, { retryAttempts: 2, retryDelayMs: 1 }), { message: failure })
   assert.equal(calls, 1, 'model failure must not trigger an automatic retry')
 
+  globalThis.fetch = async (_url, options) => {
+    assert.equal((options?.body as FormData).get('retry_of'), 'previous-request')
+    return new Response(
+      'event: error\ndata: {"code":"upstream_busy","message":"答疑服务暂时繁忙，请稍后重试。","retry_allowed":true}\n\n',
+    )
+  }
+  await assert.rejects(streamChat({ ...payload, retry_of: 'previous-request' }, () => {}), (error) =>
+    error instanceof StreamResponseError && error.code === 'upstream_busy' && error.retryAllowed)
+
   globalThis.fetch = async () => new Response(
-    'event: error\ndata: {"code":"upstream_busy","message":"答疑服务暂时繁忙，请稍后重试。"}\n\n',
+    'event: error\ndata: {"code":"upstream_connection_failed","message":"连接中断","retry_allowed":true}\n\n',
   )
   await assert.rejects(streamChat(payload, () => {}), (error) =>
-    error instanceof StreamResponseError && error.code === 'upstream_busy')
+    error instanceof StreamResponseError && error.code === 'upstream_connection_failed' && !error.retryAllowed)
 
   globalThis.fetch = async () => Response.json({
     detail: { code: 'llm_quota_exhausted', message: '今日额度已用完' },

@@ -341,6 +341,21 @@ const canSend = computed(() => (
   && !draftImageStatus.value
   && canSendToSelectedModel.value
 ))
+interface RetryableQuestion {
+  requestId: string
+  storageKey: string
+  text: string
+  image: File | null
+  user: ChatMessageRead
+  answer: ChatMessageRead
+}
+const retryableQuestion = ref<RetryableQuestion | null>(null)
+const canRetryQuestion = computed(() => {
+  const retry = retryableQuestion.value
+  return Boolean(retry && canSend.value && retry.storageKey === buildDraftStorageKey()
+    && retry.text === form.message.trim() && retry.image === pendingImageFile.value
+    && messages.value[messages.value.length - 2] === retry.user && messages.value[messages.value.length - 1] === retry.answer)
+})
 const canSendToSelectedModel = computed(() => (
   !composerLocked.value
   && selectedModelStatus.value !== 'unavailable'
@@ -1875,6 +1890,13 @@ async function sendMessage() {
   await runMessage()
 }
 
+async function retryFailedQuestion() {
+  const retry = retryableQuestion.value
+  if (!retry || !canRetryQuestion.value) return
+  messages.value.splice(-2)
+  await runMessage(undefined, retry.user.attachment ?? null, undefined, retry.requestId)
+}
+
 function closeActiveReplyPreview() {
   activeReplyController?.abort()
   activeReplyController = null
@@ -1941,10 +1963,12 @@ async function runMessage(
   recovery?: PendingChat,
   recoveredAttachment: ChatMessageAttachment | null = null,
   revision?: StoppedQuestion & { text: string },
+  retryOf?: string,
 ) {
   if (!recovery && (revision ? !canResendEditedQuestion.value : !canSend.value)) {
     return
   }
+  retryableQuestion.value = null
   if (revision) messages.value.pop()
   stoppedQuestion.value = null
   clearActiveSuggestedReplies()
@@ -2003,7 +2027,8 @@ async function runMessage(
         deep_reasoning: form.deepReasoning && canUseDeepReasoning.value,
         role_id: form.roleId,
         request_id: pending.requestId,
-        image,
+        retry_of: retryOf,
+        image: retryOf ? null : image,
       },
       ({ event, data }) => {
         if (controller.signal.aborted || streamAbortController !== controller) return
@@ -2162,7 +2187,7 @@ async function runMessage(
     if (typeof (error as { status?: number })?.status === 'number') {
       savePendingChat(null)
       const resumeUnavailable = error instanceof StreamResponseError && error.code === 'chat_resume_not_found'
-      if ((recovery || resumeUnavailable) && pending.conversationId && await openConversation(pending.conversationId)) {
+      if ((recovery || retryOf || resumeUnavailable) && pending.conversationId && await openConversation(pending.conversationId)) {
         const index = messages.value.findIndex(item =>
           item.role === 'user' && item.id === pending.userMessageId && item.delivery_status === 'completed',
         )
@@ -2197,7 +2222,7 @@ async function runMessage(
       }
       activeReplyConflict.value = {
         requestId: error.activeRequestId,
-        resend: () => runMessage(undefined, null, revision),
+        resend: () => runMessage(undefined, recoveredAttachment, revision, retryOf),
       }
       Object.assign(activeReply, { content: '', assets: [], error: '', viewing: false, finished: false })
       activeReplyDialog.value = true
@@ -2225,6 +2250,13 @@ async function runMessage(
     if (last && last.role === 'assistant') {
       last.error = failureMessage
       last.suggested_replies = []
+      if (failedUser?.role === 'user' && pending.userMessageId
+        && error instanceof StreamResponseError && error.retryAllowed) {
+        retryableQuestion.value = {
+          requestId: pending.requestId, storageKey: buildDraftStorageKey(),
+          text: message, image: pendingImageFile.value, user: failedUser, answer: last,
+        }
+      }
     }
     screenReaderAnnouncement.value = failureMessage
     ElMessage.error(failureMessage)
@@ -2592,6 +2624,9 @@ onMounted(async () => {
           </label>
           <div class="chat-primary-actions">
             <button v-if="sending" type="button" class="ghost-button" :disabled="stopping" @click="stopStreaming">停止生成</button>
+            <button v-else-if="canRetryQuestion" type="button" class="primary-button send-question-button" @click="retryFailedQuestion">
+              重试本次答疑
+            </button>
             <button v-else type="button" class="primary-button send-question-button" :disabled="!canSend" @click="sendMessage">
               发送问题
             </button>

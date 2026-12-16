@@ -224,11 +224,13 @@ class LLMCallError(RuntimeError):
     def __init__(
         self, message: str = MODEL_CALL_FAILED_MESSAGE, *,
         code: str = "model_call_failed", http_status: int | None = None, business_code: int | None = None,
+        rejected_before_output: bool = False,
     ) -> None:
         super().__init__(message)
         self.code = code if code in _CHAT_FAILURE_MESSAGES else "model_call_failed"
         self.http_status = http_status
         self.business_code = business_code
+        self.rejected_before_output = rejected_before_output
 
     @property
     def public_message(self) -> str:
@@ -260,6 +262,7 @@ def _chat_provider_failure(
     return LLMCallError(
         _CHAT_FAILURE_MESSAGES.get(code, MODEL_CALL_FAILED_MESSAGE),
         code=code, http_status=http_status, business_code=business_code,
+        rejected_before_output=code == "upstream_busy",
     )
 
 
@@ -701,6 +704,7 @@ class LLMService:
         selected_model_key = self.normalize_chat_model_key(model_key)
         fallback_reason = "no_available_provider"
         terminal_error = LLMCallError()
+        all_attempts_rejected = True
         for provider in self._providers_for_chat_model(selected_model_key):
             if not provider.available or not provider.base_url or not provider.api_key:
                 continue
@@ -751,6 +755,7 @@ class LLMService:
                     self._reset_provider(provider)
                     return
                 fallback_reason = "empty_stream"
+                all_attempts_rejected = False
                 terminal_error = LLMCallError()
                 llm_stream_provider_failure_total.labels(
                     provider=provider.name,
@@ -775,6 +780,8 @@ class LLMService:
                     )
                 else:
                     terminal_error = _chat_provider_failure(provider.name, http_status=self._http_status_code(exc))
+                all_attempts_rejected &= terminal_error.rejected_before_output and not yielded_text
+                terminal_error.rejected_before_output = all_attempts_rejected
                 llm_stream_provider_failure_total.labels(
                     provider=provider.name,
                     model_key=selected_model_key,
@@ -980,7 +987,10 @@ class LLMService:
                     if payload.get("error") or (
                         isinstance(base_resp, dict) and str(base_resp.get("status_code", "0")) != "0"
                     ):
-                        raise _chat_provider_failure(provider.name, payload=payload)
+                        error = _chat_provider_failure(provider.name, payload=payload)
+                        if content_event_count or reasoning_event_count or usage_event_count:
+                            error.rejected_before_output = False
+                        raise error
                     usage = self._parse_usage(payload)
                     if usage is not None:
                         usage_event_count += 1

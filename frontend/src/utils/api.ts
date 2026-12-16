@@ -107,6 +107,7 @@ export interface StreamChatRequest {
   conversation_id?: number | null
   edit_message_id?: number | null
   request_id?: string | null
+  retry_of?: string | null
   llm_model?: string | null
   deep_reasoning?: boolean
   role_id?: number | null
@@ -705,7 +706,7 @@ function isSessionExpiredError(error: unknown): boolean {
 export class StreamResponseError extends Error {
   status: number
 
-  constructor(message: string, status: number, readonly code?: string) {
+  constructor(message: string, status: number, readonly code?: string, readonly retryAllowed = false) {
     super(message)
     this.name = 'StreamResponseError'
     this.status = status
@@ -822,7 +823,10 @@ export async function streamChat(
           }
           if (event === 'error') {
             const code = typeof parsedEvent.data.code === 'string' ? parsedEvent.data.code : undefined
-            throw new StreamResponseError(parsedEvent.data.message || '模型调用失败，请联系管理员老师或稍后再试。', 502, code)
+            throw new StreamResponseError(
+              parsedEvent.data.message || '模型调用失败，请联系管理员老师或稍后再试。',
+              502, code, code === 'upstream_busy' && parsedEvent.data.retry_allowed === true,
+            )
           }
           if (event === 'done') {
             sawDone = true
@@ -891,6 +895,7 @@ function buildStreamChatFormData(payload: StreamChatRequest): FormData {
   if (typeof payload.request_id === 'string' && payload.request_id) {
     formData.append('request_id', payload.request_id)
   }
+  if (payload.retry_of) formData.append('retry_of', payload.retry_of)
 
   if (typeof payload.llm_model === 'string' && payload.llm_model) {
     formData.append('llm_model', payload.llm_model)

@@ -7,7 +7,7 @@ import pytest
 from sqlalchemy import select
 from starlette.datastructures import Headers
 
-from backend.models.conversation import Conversation, Message, MessageRole
+from backend.models.conversation import ChatMessageAttachment, Conversation, Message, MessageRole
 from backend.models.chat_request_attempt import ChatRequestAttempt
 from backend.models.llm_model import LLMModelConfig
 from backend.models.llm_usage import LLMUsageEvent
@@ -403,15 +403,126 @@ def test_unconfirmed_persisted_attempt_is_not_restarted(monkeypatch):
         with factory() as db:
             db.add(ChatRequestAttempt(
                 user_id=student.id, request_id_hash=sha256(payload.request_id.encode()).hexdigest(),
-                fingerprint=sha256(payload.model_dump_json().encode()).hexdigest(), status="running",
+                fingerprint=sha256(payload.model_dump_json(exclude={"retry_of"}).encode()).hexdigest(), status="running",
             ))
             db.commit()
             request = Request({"type": "http", "headers": []})
             with pytest.raises(HTTPException) as retry:
                 await chat.stream_chat_endpoint(request, db, student)
             assert retry.value.detail["code"] == "chat_replay_unavailable"
+            assert (await chat.stop_chat_request(payload.request_id, db, student))["editable"] is False
             assert db.scalars(select(LLMUsageEvent)).all() == []
             assert db.scalars(select(Message)).all() == []
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize(("partial", "retry_fails", "with_image"), [
+    (False, False, False), (False, False, True), (False, True, False), (True, False, False),
+])
+def test_explicit_retry_requires_confirmed_rejection_and_reuses_question(monkeypatch, tmp_path, partial, retry_fails, with_image):
+    factory = _build_session_factory()
+    student = _create_student(factory)
+    other_student = _create_student(factory)
+    _create_request_count_model(factory, model_key="deepseek-v4-flash", limit=2)
+    monkeypatch.setattr(chat.llm_service, "_session_factory", factory)
+    monkeypatch.setattr(chat.llm_quota_service, "store", MemoryStore())
+    monkeypatch.setattr(chat.request_replay_service, "store_backend", MemoryStore())
+    monkeypatch.setattr(chat, "background_chat_service", BackgroundChatService())
+    monkeypatch.setattr(chat.question_cache_service, "is_cacheable", lambda **kwargs: False)
+    monkeypatch.setattr(chat.rag_service, "retrieve", lambda *args, **kwargs: RetrievalResult(context="", chunks=[]))
+    monkeypatch.setattr(chat.chat_attachment_service, "base_dir", tmp_path)
+    image = _make_test_image_bytes() if with_image else None
+    image_reads = []
+
+    async def understand(**kwargs):
+        image_reads.append(kwargs["image_bytes"])
+        return ImageUnderstandingResult(
+            filter_text="圆周运动的受力分析", prompt_summary="题图给出一个做圆周运动的物体。",
+            ocr_raw_text="圆周运动", confidence_level="high", source="ocr", must_short_circuit=False,
+        )
+
+    monkeypatch.setattr(chat.chat_image_understanding_service, "understand", understand)
+
+    async def academic(**kwargs):
+        return "academic"
+
+    async def suggestions(**kwargs):
+        return []
+
+    monkeypatch.setattr(chat.intent_classify_service, "classify_topic", academic)
+    monkeypatch.setattr(chat.suggested_reply_service, "generate", suggestions)
+
+    async def scenario():
+        calls = []
+
+        async def provider(*args, **kwargs):
+            calls.append(True)
+            if len(calls) == 1 or retry_fails:
+                if partial:
+                    yield "先画好受力图，标出指向圆心的方向。"
+                raise LLMCallError(code="upstream_busy", rejected_before_output=True)
+            yield "先画受力图，再判断合力的方向。"
+
+        monkeypatch.setattr(chat.llm_service, "stream_response", provider)
+        base = {"subject": "物理", "message": "圆周运动如何判断受力", "llm_model": "deepseek-v4-flash"}
+        request = Request({"type": "http", "headers": []})
+
+        async def post(user, request_id, **kwargs):
+            async def parse(_):
+                upload = (
+                    UploadFile(BytesIO(image), filename="fixture.png", headers=Headers({"content-type": "image/png"}))
+                    if image is not None and request_id == "original" else None
+                )
+                return ChatRequest(**(base | kwargs), request_id=request_id), upload
+            monkeypatch.setattr(chat, "_parse_stream_request_payload", parse)
+            with factory() as db:
+                return await chat.stream_chat_endpoint(request, db, user)
+
+        first = _parse_sse(await _read_streaming_response(await post(student, "original")))
+        original_message_id = first[0][1]["user_message_id"]
+        params = dict(conversation_id=first[0][1]["conversation_id"], retry_of="original")
+        assert bool(first[-1][1].get("retry_allowed")) is not partial
+
+        chat.background_chat_service.jobs.clear()
+        chat.request_replay_service.store_backend = MemoryStore()
+        with pytest.raises(HTTPException) as foreign:
+            await post(other_student, "foreign-retry", **params)
+        assert foreign.value.status_code == 404
+        if partial:
+            with pytest.raises(HTTPException) as denied:
+                await post(student, "partial-retry", **params)
+            assert denied.value.status_code == 409
+            assert len(calls) == 1
+            return
+
+        with pytest.raises(HTTPException) as changed:
+            await post(student, "changed", **(params | {"message": "不同的问题"}))
+        assert changed.value.status_code == 409
+        retry = await post(student, "confirmed-retry", **params)
+        duplicate = await post(student, "confirmed-retry", **params)
+        retry_sse = await _read_streaming_response(retry)
+        assert await _read_streaming_response(duplicate) == retry_sse
+        result = _parse_sse(retry_sse)
+        assert result[0][1]["user_message_id"] == original_message_id
+        assert result[-1][0] == ("error" if retry_fails else "done")
+        chat.background_chat_service.jobs.clear()
+        with pytest.raises(HTTPException) as consumed:
+            await post(student, "duplicate-with-new-id", **params)
+        assert consumed.value.status_code == 409
+        assert len(calls) == 2
+        with factory() as db:
+            attempts = db.scalars(select(ChatRequestAttempt).order_by(ChatRequestAttempt.id)).all()
+            assert [(item.status, item.user_message_id) for item in attempts] == [
+                ("retryable", original_message_id), ("retryable" if retry_fails else "completed", original_message_id),
+            ]
+            assert attempts[1].previous_attempt_id == attempts[0].id
+            assert len(db.scalars(select(Message).where(Message.role == MessageRole.USER)).all()) == 1
+            usage = db.scalars(select(LLMUsageEvent)).all()
+            assert [item.request_id for item in usage] == ([] if retry_fails else ["confirmed-retry"])
+            attachments = db.scalars(select(ChatMessageAttachment)).all()
+            assert [item.message_id for item in attachments] == ([original_message_id] if with_image else [])
+            assert image_reads == ([image, image] if with_image else [])
 
     asyncio.run(scenario())
 

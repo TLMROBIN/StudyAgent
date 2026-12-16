@@ -130,6 +130,7 @@ def test_chat_stream_classifies_provider_failure(http_status, business_code, exp
             with pytest.raises(LLMCallError) as error:
                 await anext(service._stream_openai_compatible_events(provider, []))
             assert error.value.code == expected
+            assert error.value.rejected_before_output == (expected == "upstream_busy")
             assert "internal diagnostic" not in error.value.public_message
         finally:
             await service.aclose()
@@ -150,6 +151,32 @@ def test_chat_stream_rejects_unterminated_provider_text():
                 async for _ in service._stream_openai_compatible_events(provider, []):
                     pass
             assert error.value.code == "upstream_connection_failed"
+        finally:
+            await service.aclose()
+
+    asyncio.run(run())
+
+
+def test_rejection_from_fallback_does_not_make_an_earlier_timeout_retryable():
+    async def run():
+        service = LLMService()
+        providers = [
+            ProviderState(name="minimax", model="fixture", base_url=f"https://{host}.invalid", api_key="fixture")
+            for host in ("primary", "fallback")
+        ]
+        service._providers_for_chat_model = lambda key: providers
+
+        def respond(request):
+            if request.url.host == "primary.invalid":
+                raise httpx.ReadTimeout("fixture", request=request)
+            return httpx.Response(429, json={"base_resp": {"status_code": 1002}})
+
+        service._chat_http_client = httpx.AsyncClient(transport=httpx.MockTransport(respond))
+        try:
+            with pytest.raises(LLMCallError) as error:
+                await anext(service.stream_events([], ""))
+            assert error.value.code == "upstream_busy"
+            assert error.value.rejected_before_output is False
         finally:
             await service.aclose()
 

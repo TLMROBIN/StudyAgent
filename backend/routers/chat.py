@@ -1756,6 +1756,7 @@ async def _parse_stream_request_payload(request: Request) -> tuple[ChatRequest, 
                     "conversation_id": conversation_id_raw or None,
                     "edit_message_id": str(form.get("edit_message_id") or "").strip() or None,
                     "request_id": request_id_raw or None,
+                    "retry_of": str(form.get("retry_of") or "").strip() or None,
                     "llm_model": str(form.get("llm_model") or "").strip() or None,
                     "deep_reasoning": str(form.get("deep_reasoning") or "false"),
                     "role_id": role_id_raw or None,
@@ -2160,14 +2161,35 @@ def _replay_persisted_chat(db: DbSession, request: Request, attempt: ChatRequest
     ), media_type="text/event-stream")
 
 
+def _retry_chat_parent(db: DbSession, user_id: int, payload: ChatRequest) -> ChatRequestAttempt:
+    parent = _chat_attempt(db, user_id, payload.retry_of)
+    if parent is None:
+        raise HTTPException(404, "原请求不存在")
+    original = db.get(Message, parent.user_message_id) if parent.user_message_id else None
+    if (
+        parent.status != "retryable" or original is None
+        or original.role != MessageRole.USER or original.delivery_status != "failed"
+        or payload.conversation_id != original.conversation_id
+        or payload.message.strip() != ("" if original.content == IMAGE_ONLY_MESSAGE_PLACEHOLDER else original.content.strip())
+    ):
+        raise HTTPException(409, "原问题当前不能重试，请查看学习记录。")
+    return parent
+
+
 @router.post("/stream")
 async def stream_chat_endpoint(request: Request, db: DbSession, current_user: CurrentUser):
     ensure_chat_allowed(current_user)
     payload, image_upload = await _parse_stream_request_payload(request)
+    if payload.retry_of and (
+        not payload.request_id or payload.request_id == payload.retry_of or payload.edit_message_id or image_upload
+    ):
+        raise HTTPException(422, "重试需要新请求 ID，并使用原问题和题图。")
     if not payload.request_id:
         return await stream_chat(payload, db, current_user, request, image_upload=image_upload)
     image_bytes = await image_upload.read() if image_upload else None
-    fingerprint = sha256((payload.model_dump_json() + (sha256(image_bytes).hexdigest() if image_bytes is not None else "")).encode()).hexdigest()
+    # Keep ordinary request fingerprints stable across the retry feature rollout and rollback.
+    serialized = payload.model_dump_json(exclude={"retry_of"} if payload.retry_of is None else None)
+    fingerprint = sha256((serialized + (sha256(image_bytes).hexdigest() if image_bytes is not None else "")).encode()).hexdigest()
     bind = db.get_bind()
     user_id = current_user.id
     db.commit()  # The subscriber does not use this session after starting the job.
@@ -2184,20 +2206,32 @@ async def stream_chat_endpoint(request: Request, db: DbSession, current_user: Cu
                 user = task_db.get(User, user_id)
                 if user is None:
                     raise HTTPException(401, "用户不存在")
-                attempt = ChatRequestAttempt(
-                    user_id=user_id,
-                    request_id_hash=sha256(payload.request_id.encode()).hexdigest(),
-                    fingerprint=fingerprint,
-                    status="running",
-                )
-                task_db.add(attempt)
-                try:
-                    task_db.commit()
-                except IntegrityError:
-                    task_db.rollback()
-                    existing = _chat_attempt(task_db, user_id, payload.request_id)
-                    if existing is None:
-                        raise
+                existing = _chat_attempt(task_db, user_id, payload.request_id)
+                attempt = None
+                parent = None
+                if existing is None:
+                    parent = _retry_chat_parent(task_db, user_id, payload) if payload.retry_of else None
+                    attempt = ChatRequestAttempt(
+                        user_id=user_id,
+                        request_id_hash=sha256(payload.request_id.encode()).hexdigest(),
+                        fingerprint=fingerprint,
+                        previous_attempt_id=parent.id if parent else None,
+                        status="running",
+                    )
+                    task_db.add(attempt)
+                    try:
+                        task_db.commit()
+                    except IntegrityError:
+                        task_db.rollback()
+                        existing = _chat_attempt(task_db, user_id, payload.request_id)
+                        if existing is None:
+                            if parent is not None and task_db.scalar(select(ChatRequestAttempt.id).where(
+                                ChatRequestAttempt.previous_attempt_id == parent.id,
+                            ).limit(1)) is not None:
+                                raise HTTPException(409, "这条请求已经发起重试，请查看学习记录。")
+                            raise
+                        attempt = None
+                if existing is not None:
                     if existing.fingerprint != fingerprint:
                         raise HTTPException(409, "Request id already used with different payload")
                     response = _replay_persisted_chat(task_db, background_request, existing)
@@ -2205,12 +2239,17 @@ async def stream_chat_endpoint(request: Request, db: DbSession, current_user: Cu
                         raise HTTPException(409, {
                             "code": "chat_replay_unavailable", "message": "原请求已无法续接，请先查看学习记录。",
                         })
-                    attempt = None
                 else:
+                    chat_payload = payload.model_copy(update={"edit_message_id": parent.user_message_id}) if parent else payload
                     background_request.state.chat_attempt = attempt
-                    response = await stream_chat(
-                        payload, task_db, user, background_request, image_upload=task_image,
-                    )
+                    try:
+                        response = await stream_chat(
+                            chat_payload, task_db, user, background_request, image_upload=task_image,
+                        )
+                    except HTTPException:
+                        attempt.status = "failed"
+                        task_db.commit()
+                        raise
         except BaseException:
             task_db.close()
             if task_image:
@@ -2219,6 +2258,7 @@ async def stream_chat_endpoint(request: Request, db: DbSession, current_user: Cu
         original_iterator = response.body_iterator
 
         async def consume():
+            retry_frame = None
             try:
                 while True:
                     with db_pool_scope("chat_stream"):
@@ -2227,7 +2267,17 @@ async def stream_chat_endpoint(request: Request, db: DbSession, current_user: Cu
                         if attempt is not None:
                             attempt.status = getattr(background_request.state, "chat_terminal_status", "running")
                             task_db.commit()
+                        if retry_frame is not None:
+                            data = json.loads(retry_frame.split("data: ", 1)[1])
+                            data["retry_allowed"] = bool(attempt is not None and attempt.status == "retryable")
+                            yield _sse_event("error", data)
                         break
+                    if (
+                        attempt is not None and isinstance(frame, str) and frame.startswith("event: error\n")
+                        and getattr(background_request.state, "chat_retryable_rejection", False)
+                    ):
+                        retry_frame = frame
+                        continue
                     yield frame
             finally:
                 try:
@@ -2297,6 +2347,9 @@ async def stop_chat_request(request_id: str, db: DbSession, current_user: Curren
     message_id = getattr(job.request_state, "chat_user_message_id", None) if job else None
     message = db.get(Message, message_id) if message_id else None
     if message is None:
+        attempt = _chat_attempt(db, current_user.id, request_id)
+        if attempt is not None:
+            return {"stopped": attempt.status != "running", "editable": False, "message_id": None, "conversation_id": None}
         replay = request_replay_service.load(user_id=current_user.id, request_id=request_id)
         return {"stopped": True, "editable": replay is None, "message_id": None, "conversation_id": None}
     editable = (
@@ -2473,12 +2526,15 @@ async def _stream_chat(
         payload.subject = conversation.subject
 
     if edited_message is not None and not replay_state and (
-        edited_message.delivery_status != "cancelled"
+        edited_message.delivery_status != ("failed" if payload.retry_of else "cancelled")
         or not conversation.messages
         or conversation.messages[-1].id != edited_message.id
         or _assistant_message_for_turn(db, conversation.id, edited_message.turn_index) is not None
     ):
-        raise HTTPException(409, "只能编辑当前对话中最后一条已停止且未收到回复的问题")
+        raise HTTPException(
+            409, "原问题当前不能重试，请查看学习记录。" if payload.retry_of
+            else "只能编辑当前对话中最后一条已停止且未收到回复的问题",
+        )
 
     _ensure_subject_enabled(db, conversation.subject if conversation is not None else payload.subject)
     role_snapshot = snapshot_from_replay(replay_state.role_snapshot, payload.role_id) if replay_state else None
@@ -3969,6 +4025,7 @@ async def _stream_chat(
                     yield _sse_event("incentive", incentive_grant)
         except LLMCallError as exc:
             should_send_done = False
+            request.state.chat_retryable_rejection = exc.rejected_before_output and not provider_stream_started
             # Do not persist, reward, cache or replay incomplete/fabricated answers.
             emitted_text = ""
             yield _sse_event("error", {
@@ -4243,7 +4300,10 @@ async def stream_chat(
                         failure_reason = "generation_failed"
                 yield frame
             if delivery_status:
-                request.state.chat_terminal_status = delivery_status
+                request.state.chat_terminal_status = (
+                    "retryable" if delivery_status == "failed"
+                    and getattr(request.state, "chat_retryable_rejection", False) else delivery_status
+                )
         except asyncio.CancelledError:
             if delivery_status is None:
                 delivery_status = "cancelled"
