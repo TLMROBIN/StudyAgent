@@ -3574,6 +3574,7 @@ def test_provider_failure_never_rewards_caches_or_replays(monkeypatch, partial):
     _create_request_count_model(factory, model_key="deepseek-v4-flash", limit=1)
     monkeypatch.setattr(chat_router.llm_service, "_session_factory", factory)
     monkeypatch.setattr(chat_router.llm_quota_service, "store", MemoryStore())
+    monkeypatch.setattr(chat_router.request_replay_service, "store_backend", MemoryStore())
 
     async def failing(*args, **kwargs):
         if partial:

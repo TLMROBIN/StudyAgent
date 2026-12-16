@@ -7,12 +7,14 @@ import pytest
 from sqlalchemy import select
 from starlette.datastructures import Headers
 
-from backend.models.conversation import Message, MessageRole
+from backend.models.conversation import Conversation, Message, MessageRole
+from backend.models.llm_model import LLMModelConfig
 from backend.models.llm_usage import LLMUsageEvent
 from backend.models.schemas import ChatRequest
 from backend.routers import chat
 from backend.services.background_chat_service import BackgroundChatService
 from backend.services.chat_image_understanding_service import ImageUnderstandingResult
+from backend.services.llm_service import LLMCallError
 from backend.services.metrics_service import sse_active_connections
 from backend.services.rag_service import RetrievalResult
 from backend.services.store_service import MemoryStore
@@ -214,8 +216,156 @@ def test_background_endpoint_persists_full_answer_after_request_session_closes(m
             service.jobs.clear()
             response = await chat.resume_chat_request(payload.request_id, request, check, student)
             assert 'event: done' in await _read_streaming_response(response)
+            # The POST fallback also returns the cached answer after the one-use quota is exhausted.
+            response = await chat.stream_chat_endpoint(request, check, student)
+            assert 'event: done' in await _read_streaming_response(response)
         assert len(calls) == 1
     asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("partial", [False, True])
+def test_rebuilt_job_does_not_repeat_failed_attempt_or_settlement(monkeypatch, partial):
+    factory = _build_session_factory()
+    student = _create_student(factory)
+    other_student = _create_student(factory)
+    _create_request_count_model(factory, model_key="deepseek-v4-flash", limit=2)
+    service = BackgroundChatService()
+    monkeypatch.setattr(chat, "background_chat_service", service)
+    monkeypatch.setattr(chat.llm_service, "_session_factory", factory)
+    monkeypatch.setattr(chat.llm_quota_service, "store", MemoryStore())
+    monkeypatch.setattr(chat.request_replay_service, "store_backend", MemoryStore())
+    monkeypatch.setattr(chat.question_cache_service, "is_cacheable", lambda **kwargs: False)
+    monkeypatch.setattr(chat.rag_service, "retrieve", lambda *args, **kwargs: RetrievalResult(context="", chunks=[]))
+
+    async def academic(**kwargs):
+        return "academic"
+
+    async def suggestions(**kwargs):
+        return []
+
+    monkeypatch.setattr(chat.intent_classify_service, "classify_topic", academic)
+    monkeypatch.setattr(chat.suggested_reply_service, "generate", suggestions)
+
+    async def scenario():
+        release = asyncio.Event()
+        calls = []
+
+        async def provider(*args, **kwargs):
+            calls.append(True)
+            if len(calls) == 1:
+                await release.wait()
+                if partial:
+                    yield "先画出受力图，标出指向圆心的方向。"
+                raise LLMCallError(code="upstream_busy")
+            yield "先画受力图，再判断合力的方向。"
+
+        monkeypatch.setattr(chat.llm_service, "stream_response", provider)
+        question = {"subject": "物理", "message": "圆周运动如何判断受力", "llm_model": "deepseek-v4-flash"}
+        request = Request({"type": "http", "headers": []})
+
+        async def submit(db, user, request_id, **kwargs):
+            async def parse(_):
+                return ChatRequest(**(question | kwargs), request_id=request_id), None
+
+            monkeypatch.setattr(chat, "_parse_stream_request_payload", parse)
+            return await chat.stream_chat_endpoint(request, db, user)
+
+        with factory() as db, factory() as duplicate_db:
+            original, duplicate = await asyncio.gather(
+                submit(db, student, "failed-attempt"), submit(duplicate_db, student, "failed-attempt"),
+            )
+            with pytest.raises(HTTPException) as concurrent_new_id:
+                await submit(db, student, "double-click-new-id")
+            assert concurrent_new_id.value.detail["code"] == "chat_generation_in_progress"
+            with pytest.raises(HTTPException) as foreign_resume:
+                await chat.resume_chat_request("failed-attempt", request, db, other_student)
+            assert foreign_resume.value.status_code == 404
+            release.set()
+            original_result = await _read_streaming_response(original)
+            assert await _read_streaming_response(duplicate) == original_result
+            events = _parse_sse(original_result)
+            assert events[-1][0] == "error"
+            assert all(event != "done" for event, _ in events)
+            conversation_id = events[0][1]["conversation_id"]
+            original_id = events[0][1]["user_message_id"]
+            assert len(calls) == 1
+            assert db.get(Message, original_id).delivery_status == "failed"
+            assert len(db.scalars(select(LLMUsageEvent)).all()) == int(partial)
+            model = db.scalar(select(LLMModelConfig))
+            assert chat.llm_quota_service.quota_snapshot_for_user(
+                db=db, user=student, model_config=model,
+            ).remaining_requests == 2 - int(partial)
+
+            service.jobs.clear()
+            with pytest.raises(HTTPException) as replay:
+                await submit(db, student, "failed-attempt")
+            assert replay.value.status_code == 409
+            assert replay.value.detail["code"] == "chat_replay_unavailable"
+            assert len(calls) == 1
+            service.jobs.clear()
+            with pytest.raises(HTTPException) as changed_payload:
+                await submit(db, student, "failed-attempt", message="圆周运动如何求速度")
+            assert changed_payload.value.status_code == 409
+            assert changed_payload.value.detail == "Request id already used with different payload"
+            assert len(calls) == 1
+
+            # A different authenticated owner with the same request ID has a separate attempt.
+            isolated = await submit(db, other_student, "failed-attempt")
+            isolated_events = _parse_sse(await _read_streaming_response(isolated))
+            assert isolated_events[-1][0] == "done"
+            assert isolated_events[0][1]["conversation_id"] != conversation_id
+
+            # An intentional new submission has its own ID and cannot change the prior failure.
+            new_attempt = await submit(db, student, "new-attempt", conversation_id=conversation_id)
+            assert "event: done" in await _read_streaming_response(new_attempt)
+            service.jobs.clear()
+            with pytest.raises(HTTPException) as stale:
+                await submit(db, student, "failed-attempt")
+            assert stale.value.detail["code"] == "chat_replay_unavailable"
+            rows = db.scalars(select(Message).where(Message.conversation_id == conversation_id).order_by(Message.id)).all()
+            assert [(row.role, row.delivery_status) for row in rows] == [
+                (MessageRole.USER, "failed"), (MessageRole.USER, "completed"), (MessageRole.ASSISTANT, "completed"),
+            ]
+            assert [row.request_id for row in db.scalars(
+                select(LLMUsageEvent).where(LLMUsageEvent.user_id == student.id).order_by(LLMUsageEvent.id)
+            )] == (["failed-attempt"] if partial else []) + ["new-attempt"]
+            assert chat.llm_quota_service.quota_snapshot_for_user(
+                db=db, user=student, model_config=model,
+            ).remaining_requests == 1 - int(partial)
+            assert len(calls) == 3
+
+            if partial:
+                # Losing both volatile stores must not repeat an attempt with a recorded settlement.
+                monkeypatch.setattr(chat.request_replay_service, "store_backend", MemoryStore())
+                monkeypatch.setattr(chat.llm_quota_service, "store", MemoryStore())
+                service.jobs.clear()
+                with pytest.raises(HTTPException) as settled:
+                    await submit(db, student, "failed-attempt")
+                assert settled.value.detail["code"] == "chat_replay_unavailable"
+                assert len(calls) == 3
+
+    asyncio.run(scenario())
+
+
+def test_terminal_update_targets_its_message_when_attempts_share_turn():
+    factory = _build_session_factory()
+    student = _create_student(factory)
+    with factory() as db:
+        conversation = Conversation(student_id=student.id, subject="物理")
+        db.add(conversation)
+        db.flush()
+        original, newer = [
+            Message(
+                conversation_id=conversation.id, role=MessageRole.USER, content=content,
+                delivery_status="pending", turn_index=1,
+            )
+            for content in ("原问题", "新一次提交")
+        ]
+        db.add_all([original, newer])
+        db.commit()
+        chat._set_user_message_delivery_status(db, message_id=original.id, delivery_status="failed")
+        assert original.delivery_status == "failed"
+        assert newer.delivery_status == "pending"
 
 
 @pytest.mark.parametrize('with_image', [False, True])

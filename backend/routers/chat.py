@@ -36,6 +36,7 @@ from backend.models.conversation import (
     normalize_conversation_seed,
 )
 from backend.models.llm_model import LLMModelConfig, QuotaBillingMode
+from backend.models.llm_usage import LLMUsageEvent
 from backend.models.knowledge import DocumentStatus, KnowledgeChunk, KnowledgeDocument, ResourceType
 from backend.models.incentive import StudentIncentiveEvent
 from backend.models.schemas import (
@@ -2331,9 +2332,7 @@ async def _stream_chat(
                 Conversation.deleted_by_student_at.is_(None),
             )
         )
-        if not conversation:
-            replay_state = None
-        elif replay_state.status == "completed" and replay_state.final_content:
+        if conversation is not None and replay_state.status == "completed" and replay_state.final_content:
             request.state.topic_audit["_exit_kind"] = "completed_replay"
             completed_role = snapshot_from_replay(replay_state.role_snapshot, payload.role_id) or ResolvedRoleSnapshot.none(
                 payload.role_id
@@ -2350,6 +2349,25 @@ async def _stream_chat(
                 ),
                 media_type="text/event-stream",
             )
+
+    if isinstance(request, _BackgroundRequest) and payload.request_id:
+        # A live job handles duplicate POSTs before reaching this point. Once that
+        # job is gone, an accepted receipt cannot distinguish active, interrupted
+        # and failed work. The turn index can have been reused by a newer attempt.
+        # Do not generate again or infer the original answer from that index.
+        if replay_state or db.scalar(
+            select(LLMUsageEvent.id).where(
+                LLMUsageEvent.user_id == current_user.id,
+                LLMUsageEvent.request_id == payload.request_id,
+            ).limit(1)
+        ) is not None:
+            request.state.topic_audit["_exit_kind"] = "replay_unavailable"
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail={"code": "chat_replay_unavailable", "message": "原请求已无法续接，请先查看学习记录。"},
+            )
+    if replay_state and conversation is None:
+        replay_state = None
 
     # Reattaching to a completed request consumes no model capacity or quota.
     if selected_model_config is not None:
@@ -4002,20 +4020,23 @@ async def _stream_chat(
     return StreamingResponse(event_stream(), media_type="text/event-stream")
 
 
-def _set_user_turn_delivery_status(
+def _set_user_message_delivery_status(
     db: DbSession,
     *,
-    conversation_id: int | None,
-    turn_index: int | None,
+    message_id: int | None,
     delivery_status: str,
     failure_reason: str | None = None,
 ) -> None:
-    if conversation_id is None or turn_index is None:
+    if message_id is None:
         return
     try:
-        user_message = _user_message_for_turn(db, conversation_id, turn_index)
+        user_message = db.get(Message, message_id)
         # completed / blocked 都是终态：兜底的"流以 done 结束即成功"不能把被拦下的回合复活。
-        if user_message is None or user_message.delivery_status in {"completed", BLOCKED_DELIVERY_STATUS}:
+        if (
+            user_message is None
+            or user_message.role != MessageRole.USER
+            or user_message.delivery_status in {"completed", BLOCKED_DELIVERY_STATUS}
+        ):
             return
         user_message.delivery_status = delivery_status
         user_message.failure_reason = None if delivery_status == "completed" else (failure_reason or delivery_status)[:500]
@@ -4024,9 +4045,8 @@ def _set_user_turn_delivery_status(
     except Exception:
         db.rollback()
         logger.exception(
-            "Failed to update message delivery status: conversation_id=%s turn_index=%s status=%s",
-            conversation_id,
-            turn_index,
+            "Failed to update message delivery status: message_id=%s status=%s",
+            message_id,
             delivery_status,
         )
 
@@ -4092,10 +4112,9 @@ async def stream_chat(
         response = await _stream_chat(payload, db, current_user, request, image_upload=image_upload)
     except BaseException as exc:
         finish_topic_audit(attempt, "cancelled" if isinstance(exc, asyncio.CancelledError) else "failed")
-        _set_user_turn_delivery_status(
+        _set_user_message_delivery_status(
             db,
-            conversation_id=getattr(request.state, "chat_conversation_id", None),
-            turn_index=getattr(request.state, "chat_user_turn_index", None),
+            message_id=getattr(request.state, "chat_user_message_id", None),
             delivery_status="cancelled" if isinstance(exc, asyncio.CancelledError) else "failed",
             failure_reason=_exception_reason(exc),
         )
@@ -4147,10 +4166,9 @@ async def stream_chat(
             raise
         finally:
             finish_topic_audit(attempt, delivery_status or "cancelled")
-            _set_user_turn_delivery_status(
+            _set_user_message_delivery_status(
                 db,
-                conversation_id=getattr(request.state, "chat_conversation_id", None),
-                turn_index=getattr(request.state, "chat_user_turn_index", None),
+                message_id=getattr(request.state, "chat_user_message_id", None),
                 delivery_status=delivery_status or "cancelled",
                 failure_reason=failure_reason or "连接已关闭",
             )
