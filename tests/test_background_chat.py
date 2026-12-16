@@ -4,6 +4,7 @@ from io import BytesIO
 
 from fastapi import HTTPException, Request, UploadFile
 from fastapi.responses import StreamingResponse
+import httpx
 import pytest
 from sqlalchemy import select
 from starlette.datastructures import Headers
@@ -419,10 +420,16 @@ def test_unconfirmed_persisted_attempt_is_not_restarted(monkeypatch):
     asyncio.run(scenario())
 
 
-@pytest.mark.parametrize(("partial", "retry_fails", "with_image"), [
-    (False, False, False), (False, False, True), (False, True, False), (True, False, False),
+@pytest.mark.parametrize(("partial", "retry_fails", "image_form"), [
+    (False, False, None),
+    (False, False, "explicit"),
+    (False, False, "legacy"),
+    (False, False, "legacy-image-only"),
+    (False, True, None),
+    (True, False, None),
 ])
-def test_explicit_retry_requires_confirmed_rejection_and_reuses_question(monkeypatch, tmp_path, partial, retry_fails, with_image):
+def test_explicit_retry_requires_confirmed_rejection_and_reuses_question(monkeypatch, tmp_path, partial, retry_fails, image_form):
+    with_image = image_form is not None
     factory = _build_session_factory()
     student = _create_student(factory)
     other_student = _create_student(factory)
@@ -467,28 +474,47 @@ def test_explicit_retry_requires_confirmed_rejection_and_reuses_question(monkeyp
             yield "先画受力图，再判断合力的方向。"
 
         monkeypatch.setattr(chat.llm_service, "stream_response", provider)
-        base = {"subject": "物理", "message": "圆周运动如何判断受力", "llm_model": "deepseek-v4-flash"}
-        request = Request({"type": "http", "headers": []})
+        base = {
+            "subject": "物理",
+            "message": "" if image_form == "legacy-image-only" else "圆周运动如何判断受力",
+            "llm_model": "deepseek-v4-flash",
+            "deep_reasoning": False,
+        }
 
-        async def post(user, request_id, **kwargs):
-            async def parse(_):
-                upload = (
-                    UploadFile(BytesIO(image), filename="fixture.png", headers=Headers({"content-type": "image/png"}))
-                    if image is not None and request_id == "original" else None
-                )
-                return ChatRequest(**(base | kwargs), request_id=request_id), upload
-            monkeypatch.setattr(chat, "_parse_stream_request_payload", parse)
-            with factory() as db:
-                return await chat.stream_chat_endpoint(request, db, user)
+        async def post(user, request_id, *, upload=None, as_json=False, extra_parts=(), **kwargs):
+            payload = {**base, **kwargs, "request_id": request_id}
+            if as_json:
+                encoded = httpx.Request("POST", "http://testserver/api/chat/stream", json=payload)
+            else:
+                parts = [
+                    (key, (None, str(value).lower() if isinstance(value, bool) else str(value)))
+                    for key, value in payload.items() if value is not None
+                ]
+                parts.extend(extra_parts)
+                if upload is not None:
+                    parts.append(("image", ("fixture.png", upload, "image/png")))
+                encoded = httpx.Request("POST", "http://testserver/api/chat/stream", files=parts)
 
-        first = _parse_sse(await _read_streaming_response(await post(student, "original")))
+            async def receive():
+                return {"type": "http.request", "body": encoded.read()}
+
+            request = Request(
+                {"type": "http", "headers": [(name.lower(), value) for name, value in encoded.headers.raw]},
+                receive,
+            )
+            try:
+                with factory() as db:
+                    return await chat.stream_chat_endpoint(request, db, user)
+            finally:
+                await request.close()
+
+        first = _parse_sse(await _read_streaming_response(await post(student, "original", upload=image)))
         original_message_id = first[0][1]["user_message_id"]
         image_message_id = original_message_id if with_image else None
-        params = dict(
-            conversation_id=first[0][1]["conversation_id"],
-            retry_of="original",
-            retry_image_message_id=image_message_id,
-        )
+        legacy_params = dict(conversation_id=first[0][1]["conversation_id"], retry_of="original")
+        params = legacy_params
+        if image_form == "explicit":
+            params = {**legacy_params, "retry_image_message_id": image_message_id}
         draft = ChatRetryCheck(
             conversation_id=params["conversation_id"], message=base["message"], image_message_id=image_message_id,
         )
@@ -531,6 +557,9 @@ def test_explicit_retry_requires_confirmed_rejection_and_reuses_question(monkeyp
         with pytest.raises(HTTPException) as unknown:
             check(request_id="old-no-receipt")
         assert unknown.value.status_code == 404
+        with pytest.raises(HTTPException) as missing_receipt:
+            await post(student, "missing-receipt", **(legacy_params | {"retry_of": "old-no-receipt"}))
+        assert missing_receipt.value.status_code == 404
 
         with factory() as db:
             parent = chat._chat_attempt(db, student.id, "original")
@@ -539,6 +568,9 @@ def test_explicit_retry_requires_confirmed_rejection_and_reuses_question(monkeyp
         with pytest.raises(HTTPException) as expired:
             check()
         assert expired.value.status_code == 409
+        with pytest.raises(HTTPException) as expired_post:
+            await post(student, "expired-retry", **legacy_params)
+        assert expired_post.value.status_code == 409
         with factory() as db:
             parent = chat._chat_attempt(db, student.id, "original")
             parent.updated_at = datetime.now(UTC)
@@ -547,6 +579,9 @@ def test_explicit_retry_requires_confirmed_rejection_and_reuses_question(monkeyp
         with pytest.raises(HTTPException) as timeout:
             check()
         assert timeout.value.status_code == 409
+        with pytest.raises(HTTPException) as unknown_result:
+            await post(student, "unknown-result-retry", **legacy_params)
+        assert unknown_result.value.status_code == 409
         with factory() as db:
             parent = chat._chat_attempt(db, student.id, "original")
             parent.status = "retryable"
@@ -567,9 +602,65 @@ def test_explicit_retry_requires_confirmed_rejection_and_reuses_question(monkeyp
         with pytest.raises(HTTPException) as changed:
             await post(student, "changed", **(params | {"message": "不同的问题"}))
         assert changed.value.status_code == 409
+        if with_image:
+            with pytest.raises(HTTPException) as wrong_conversation:
+                await post(student, "wrong-conversation", **(legacy_params | {"conversation_id": draft.conversation_id + 1}))
+            assert wrong_conversation.value.status_code == 409
+            with pytest.raises(HTTPException) as conflicting_ref:
+                await post(student, "conflicting-ref", **legacy_params, retry_image_message_id=original_message_id + 1)
+            assert conflicting_ref.value.status_code == 409
+            with pytest.raises(HTTPException) as null_ref:
+                await post(student, "null-ref", **legacy_params, retry_image_message_id=None, as_json=True)
+            assert null_ref.value.status_code == 409
+            with pytest.raises(HTTPException) as duplicate_ref:
+                await post(
+                    student, "duplicate-ref", **legacy_params,
+                    retry_image_message_id=original_message_id,
+                    extra_parts=(("retry_image_message_id", (None, str(original_message_id + 1))),),
+                )
+            assert duplicate_ref.value.status_code == 422
+            with pytest.raises(HTTPException) as replacement:
+                await post(student, "replacement", **legacy_params, upload=image)
+            assert replacement.value.status_code == 422
+            with factory() as db:
+                attachment = db.scalar(select(ChatMessageAttachment).where(
+                    ChatMessageAttachment.message_id == original_message_id,
+                ))
+                path = chat.chat_attachment_service.resolve_path(attachment.storage_key)
+                attachment.owner_student_id = other_student.id
+                db.commit()
+            with pytest.raises(HTTPException) as wrong_owner:
+                await post(student, "wrong-owner", **legacy_params)
+            assert wrong_owner.value.status_code == 409
+            with factory() as db:
+                attachment = db.scalar(select(ChatMessageAttachment).where(
+                    ChatMessageAttachment.message_id == original_message_id,
+                ))
+                attachment.owner_student_id = student.id
+                db.commit()
+            path.unlink()
+            with pytest.raises(HTTPException) as missing:
+                await post(student, "missing-file", **legacy_params)
+            assert missing.value.status_code == 409
+            path.write_bytes(_make_test_image_bytes(color="black"))
+            with pytest.raises(HTTPException) as changed_file:
+                await post(student, "changed-file", **legacy_params)
+            assert changed_file.value.status_code == 409
+            path.write_bytes(image)
+        assert len(calls) == 1
+        with factory() as db:
+            assert len(db.scalars(select(ChatRequestAttempt)).all()) == 1
+            assert len(db.scalars(select(Message)).all()) == 1
+            assert not db.scalars(select(LLMUsageEvent)).all()
+
+        concurrent_params = params
+        if with_image:
+            concurrent_params = legacy_params if image_form == "explicit" else {
+                **legacy_params, "retry_image_message_id": original_message_id,
+            }
         retries = await asyncio.gather(
             post(student, "confirmed-retry", **params),
-            post(student, "racing-retry", **params),
+            post(student, "racing-retry", **concurrent_params),
             return_exceptions=True,
         )
         assert isinstance(retries[0], StreamingResponse)
@@ -582,6 +673,12 @@ def test_explicit_retry_requires_confirmed_rejection_and_reuses_question(monkeyp
         assert result[0][1]["user_message_id"] == original_message_id
         assert result[-1][0] == ("error" if retry_fails else "done")
         chat.background_chat_service.jobs.clear()
+        if not retry_fails:
+            replay = await post(student, "confirmed-retry", **params)
+            assert _parse_sse(await _read_streaming_response(replay))[-1][0] == "done"
+            with pytest.raises(HTTPException) as already_successful:
+                await post(student, "retry-successful", **(legacy_params | {"retry_of": "confirmed-retry"}))
+            assert already_successful.value.status_code == 409
         with pytest.raises(HTTPException) as already_retried:
             check()
         assert already_retried.value.status_code == 409
@@ -598,6 +695,7 @@ def test_explicit_retry_requires_confirmed_rejection_and_reuses_question(monkeyp
             assert len(db.scalars(select(Message).where(Message.role == MessageRole.USER)).all()) == 1
             usage = db.scalars(select(LLMUsageEvent)).all()
             assert [item.request_id for item in usage] == ([] if retry_fails else ["confirmed-retry"])
+            assert sum(item.request_count for item in usage) == (0 if retry_fails else 1)
             attachments = db.scalars(select(ChatMessageAttachment)).all()
             assert [item.message_id for item in attachments] == ([original_message_id] if with_image else [])
             assert image_reads == ([image, image] if with_image else [])
