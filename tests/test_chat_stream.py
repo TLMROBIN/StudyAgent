@@ -4315,7 +4315,8 @@ def test_input_topic_classifier_outage_preserves_retry(monkeypatch, existing_con
     assert _parse_sse(rejected.text)[-1][1]["content"] == chat_router.filter_service.refusal_text
 
     verdict = "academic"
-    retry = client.post("/api/chat/stream", json=payload)
+    assert client.post("/api/chat/stream", json=payload).status_code == 409
+    retry = client.post("/api/chat/stream", json={**payload, "request_id": "topic-retry-new-attempt"})
     assert retry.status_code == 200, retry.text
     assert "先画受力图" in _parse_sse(retry.text)[-1][1]["content"]
     with factory() as db:

@@ -18,6 +18,7 @@ from fastapi import APIRouter, HTTPException, Request, UploadFile, status
 from fastapi.responses import FileResponse, StreamingResponse
 from pydantic import ValidationError
 from sqlalchemy import func, select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, selectinload
 
 from backend.config import get_settings
@@ -26,6 +27,7 @@ from backend.dependencies import CurrentUser, DbSession
 from backend.services.math_step_check import confirms_intermediate_step, math_step_evidence
 from backend.services.chat_permission_service import ensure_chat_allowed
 from backend.models.agent_config import AgentConfig
+from backend.models.chat_request_attempt import ChatRequestAttempt
 from backend.models.conversation import (
     ChatMessageAttachment,
     Conversation,
@@ -1522,6 +1524,7 @@ def _persist_direct_assistant_response(
     followup_answered: bool = False,
     practice_review_turn: bool = False,
     incentive_params: dict[str, Any] | None = None,
+    attempt: ChatRequestAttempt | None = None,
 ) -> tuple[str, list[dict[str, Any]], dict[str, Any] | None]:
     response_assets = list(assets or [])
     conversation.subject = subject
@@ -1545,6 +1548,8 @@ def _persist_direct_assistant_response(
     )
     db.add(assistant_message)
     db.flush()
+    if attempt is not None:
+        attempt.assistant_message_id = assistant_message.id
     grant = None
     if student_id is not None:
         grant = _record_turn_incentives(
@@ -1586,6 +1591,7 @@ def _complete_early_special_response(
     bypassed_role = role_snapshot.bypassed()
     response_text, response_assets, grant = _persist_direct_assistant_response(
         db,
+        attempt=getattr(request.state, "chat_attempt", None),
         conversation=conversation,
         user_turn_index=user_turn_index,
         subject=subject,
@@ -1664,6 +1670,7 @@ def _persist_user_turn(
     turn_index: int,
     stored_attachment: StoredChatAttachment | None,
     edited_message: Message | None = None,
+    attempt: ChatRequestAttempt | None = None,
 ) -> tuple[Message, ChatMessageAttachment | None]:
     user_message = edited_message or Message(
         conversation_id=conversation.id,
@@ -1682,6 +1689,8 @@ def _persist_user_turn(
     try:
         db.add(user_message)
         db.flush()
+        if attempt is not None:
+            attempt.user_message_id = user_message.id
         if stored_attachment:
             attachment_record = ChatMessageAttachment(
                 message_id=user_message.id,
@@ -2120,6 +2129,37 @@ async def recommend_questions(
     return [_recommendation_read(row, include_solutions=include_solutions) for row in rows]
 
 
+def _chat_attempt(db: DbSession, user_id: int, request_id: str) -> ChatRequestAttempt | None:
+    return db.scalar(select(ChatRequestAttempt).where(
+        ChatRequestAttempt.user_id == user_id,
+        ChatRequestAttempt.request_id_hash == sha256(request_id.encode()).hexdigest(),
+    ))
+
+
+def _replay_persisted_chat(db: DbSession, request: Request, attempt: ChatRequestAttempt) -> StreamingResponse | None:
+    if attempt.status != "completed" or not attempt.assistant_message_id or not attempt.user_message_id:
+        return None
+    user_message = db.get(Message, attempt.user_message_id)
+    assistant = db.get(Message, attempt.assistant_message_id)
+    if (
+        user_message is None or assistant is None
+        or user_message.role != MessageRole.USER or assistant.role != MessageRole.ASSISTANT
+        or assistant.conversation_id != user_message.conversation_id
+    ):
+        return None
+    conversation = db.get(Conversation, user_message.conversation_id)
+    if conversation is None or conversation.student_id != attempt.user_id or conversation.deleted_by_student_at is not None:
+        return None
+    return StreamingResponse(_instant_stream(
+        conversation_id=conversation.id,
+        guidance_stage=assistant.guidance_stage.value,
+        content=assistant.content,
+        assets=list(assistant.assets or []),
+        suggested_replies=list(assistant.suggested_replies or []),
+        request=request,
+    ), media_type="text/event-stream")
+
+
 @router.post("/stream")
 async def stream_chat_endpoint(request: Request, db: DbSession, current_user: CurrentUser):
     ensure_chat_allowed(current_user)
@@ -2144,9 +2184,33 @@ async def stream_chat_endpoint(request: Request, db: DbSession, current_user: Cu
                 user = task_db.get(User, user_id)
                 if user is None:
                     raise HTTPException(401, "用户不存在")
-                response = await stream_chat(
-                    payload, task_db, user, background_request, image_upload=task_image,
+                attempt = ChatRequestAttempt(
+                    user_id=user_id,
+                    request_id_hash=sha256(payload.request_id.encode()).hexdigest(),
+                    fingerprint=fingerprint,
+                    status="running",
                 )
+                task_db.add(attempt)
+                try:
+                    task_db.commit()
+                except IntegrityError:
+                    task_db.rollback()
+                    existing = _chat_attempt(task_db, user_id, payload.request_id)
+                    if existing is None:
+                        raise
+                    if existing.fingerprint != fingerprint:
+                        raise HTTPException(409, "Request id already used with different payload")
+                    response = _replay_persisted_chat(task_db, background_request, existing)
+                    if response is None:
+                        raise HTTPException(409, {
+                            "code": "chat_replay_unavailable", "message": "原请求已无法续接，请先查看学习记录。",
+                        })
+                    attempt = None
+                else:
+                    background_request.state.chat_attempt = attempt
+                    response = await stream_chat(
+                        payload, task_db, user, background_request, image_upload=task_image,
+                    )
         except BaseException:
             task_db.close()
             if task_image:
@@ -2160,6 +2224,9 @@ async def stream_chat_endpoint(request: Request, db: DbSession, current_user: Cu
                     with db_pool_scope("chat_stream"):
                         frame = await anext(original_iterator, None)
                     if frame is None:
+                        if attempt is not None:
+                            attempt.status = getattr(background_request.state, "chat_terminal_status", "running")
+                            task_db.commit()
                         break
                     yield frame
             finally:
@@ -2194,6 +2261,13 @@ async def resume_chat_request(request_id: str, request: Request, db: DbSession, 
     try:
         job = background_chat_service.get(current_user.id, request_id)
     except HTTPException as exc:
+        attempt = _chat_attempt(db, current_user.id, request_id)
+        if attempt is not None:
+            response = _replay_persisted_chat(db, request, attempt)
+            if response is not None:
+                return response
+            if attempt.status != "completed":
+                raise exc
         replay = request_replay_service.load(user_id=current_user.id, request_id=request_id)
         conversation = db.scalar(select(Conversation).where(
             Conversation.id == replay.conversation_id,
@@ -2270,6 +2344,7 @@ async def _stream_chat(
     started = perf_counter()
     chat_request_total.inc()
     has_image_turn = image_upload is not None
+    chat_attempt = getattr(request.state, "chat_attempt", None)
     selected_model_key = _chat_model_key_or_422(payload.llm_model)
     if payload.deep_reasoning and not llm_service.supports_deep_reasoning(selected_model_key):
         raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail="当前模型不支持手动深度推理，请切换模型或关闭深度推理")
@@ -2487,6 +2562,7 @@ async def _stream_chat(
                 turn_index=user_turn_index,
                 stored_attachment=stored_attachment,
                 edited_message=edited_message,
+                attempt=chat_attempt,
             )
             request.state.chat_user_message_id = persisted_user_message.id
             if payload.request_id:
@@ -2616,6 +2692,9 @@ async def _stream_chat(
                     llm_model_key=selected_model_key,
                 )
                 db.add(assistant_message)
+                if chat_attempt is not None:
+                    db.flush()
+                    chat_attempt.assistant_message_id = assistant_message.id
                 db.commit()
                 guidance_stage_total.labels(stage=turn_guidance_stage.value).inc()
             if payload.request_id:
@@ -2715,6 +2794,9 @@ async def _stream_chat(
                     llm_model_key=selected_model_key,
                 )
                 db.add(assistant_message)
+                if chat_attempt is not None:
+                    db.flush()
+                    chat_attempt.assistant_message_id = assistant_message.id
                 db.commit()
                 guidance_stage_total.labels(stage=turn_guidance_stage.value).inc()
             if payload.request_id:
@@ -2762,6 +2844,7 @@ async def _stream_chat(
             content=user_message_content,
             turn_index=user_turn_index,
             stored_attachment=stored_attachment,
+            attempt=chat_attempt,
         )
         request.state.chat_user_message_id = persisted_user_message.id
         if attachment_record and image_understanding:
@@ -3126,6 +3209,7 @@ async def _stream_chat(
         response_text = _subject_error_record_response(subject, event.error_type, event.knowledge_point, profile_summary)
         response_text, response_assets, grant = _persist_direct_assistant_response(
             db,
+            attempt=getattr(request.state, "chat_attempt", None),
             conversation=conversation,
             user_turn_index=user_turn_index,
             subject=subject,
@@ -3172,6 +3256,7 @@ async def _stream_chat(
         )
         response_text, response_assets, grant = _persist_direct_assistant_response(
             db,
+            attempt=getattr(request.state, "chat_attempt", None),
             conversation=conversation,
             user_turn_index=user_turn_index,
             subject=subject,
@@ -3219,6 +3304,7 @@ async def _stream_chat(
         response_text = _english_vocabulary_response(result)
         response_text, response_assets, grant = _persist_direct_assistant_response(
             db,
+            attempt=getattr(request.state, "chat_attempt", None),
             conversation=conversation,
             user_turn_index=user_turn_index,
             subject=subject,
@@ -3263,6 +3349,7 @@ async def _stream_chat(
         response_text = _chinese_material_response(result)
         response_text, response_assets, grant = _persist_direct_assistant_response(
             db,
+            attempt=getattr(request.state, "chat_attempt", None),
             conversation=conversation,
             user_turn_index=user_turn_index,
             subject=subject,
@@ -3312,6 +3399,7 @@ async def _stream_chat(
         response_text = _physics_error_record_response(event.error_type, event.knowledge_point, profile_summary)
         response_text, response_assets, grant = _persist_direct_assistant_response(
             db,
+            attempt=getattr(request.state, "chat_attempt", None),
             conversation=conversation,
             user_turn_index=user_turn_index,
             subject=subject,
@@ -3356,6 +3444,7 @@ async def _stream_chat(
         )
         response_text, response_assets, grant = _persist_direct_assistant_response(
             db,
+            attempt=getattr(request.state, "chat_attempt", None),
             conversation=conversation,
             user_turn_index=user_turn_index,
             subject=subject,
@@ -3449,6 +3538,8 @@ async def _stream_chat(
                 )
                 db.add(assistant_message)
                 db.flush()
+                if chat_attempt is not None:
+                    chat_attempt.assistant_message_id = assistant_message.id
                 grant = _record_turn_incentives(
                     db,
                     student_id=current_user.id,
@@ -3836,6 +3927,8 @@ async def _stream_chat(
                     db.add(assistant_message)
                     db.flush()
                     assistant_message_id = assistant_message.id
+                    if chat_attempt is not None:
+                        chat_attempt.assistant_message_id = assistant_message_id
                     incentive_grant = _record_turn_incentives(
                         db,
                         student_id=current_user.id,
@@ -4149,6 +4242,8 @@ async def stream_chat(
                     except (ValueError, IndexError, AttributeError):
                         failure_reason = "generation_failed"
                 yield frame
+            if delivery_status:
+                request.state.chat_terminal_status = delivery_status
         except asyncio.CancelledError:
             if delivery_status is None:
                 delivery_status = "cancelled"

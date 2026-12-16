@@ -1,6 +1,7 @@
 from backend.models.agent_config import AgentConfig
 from backend.models.agent_role import AgentRole, AgentRoleRevision
 from backend.models.audit_log import AuditLog
+from backend.models.chat_request_attempt import ChatRequestAttempt
 from backend.models.conversation import ChatMessageAttachment, Conversation, GuidanceStage, Message, MessageRole
 from backend.models.feedback import (
     ReleaseNote,
@@ -29,6 +30,7 @@ __all__ = [
     "AuditLog",
     "Classroom",
     "ChatMessageAttachment",
+    "ChatRequestAttempt",
     "Conversation",
     "DocumentStatus",
     "StudentFeedback",

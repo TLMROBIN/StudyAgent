@@ -242,6 +242,46 @@ def test_migration_linearity(alembic_ctx) -> None:
     assert len(_revision_order(cfg)) == len(revisions)
 
 
+def test_chat_attempt_migration_round_trip_keeps_legacy_data(alembic_ctx) -> None:
+    from backend.database import Base
+    from backend.models.chat_request_attempt import ChatRequestAttempt
+    from backend.models.conversation import Conversation, Message, MessageRole
+    from backend.models.user import User, UserRole
+    from sqlalchemy.orm import Session
+
+    cfg, db_path = alembic_ctx
+    engine = create_engine(f"sqlite:///{db_path}")
+    table = ChatRequestAttempt.__table__
+    try:
+        Base.metadata.create_all(engine, tables=[item for item in Base.metadata.sorted_tables if item is not table])
+        with Session(engine) as db:
+            student = User(username="migration-fixture", full_name="fixture", password_hash="fixture", role=UserRole.STUDENT)
+            db.add(student)
+            db.flush()
+            conversation = Conversation(student_id=student.id, subject="物理")
+            db.add(conversation)
+            db.flush()
+            db.add(Message(conversation_id=conversation.id, role=MessageRole.USER, content="原有合成问题"))
+            owner_id = student.id
+            db.commit()
+        command.stamp(cfg, "20261204_0030")
+        command.upgrade(cfg, "20261216_0031")
+        with Session(engine) as db:
+            assert db.query(ChatRequestAttempt).count() == 0
+            db.add(ChatRequestAttempt(user_id=owner_id, request_id_hash="a" * 64, fingerprint="b" * 64, status="running"))
+            db.commit()
+        command.downgrade(cfg, "20261204_0030")
+        assert not inspect(engine).has_table(table.name)
+        with Session(engine) as db:
+            assert db.query(Message).one().content == "原有合成问题"
+        command.upgrade(cfg, "20261216_0031")
+        with Session(engine) as db:
+            assert db.query(ChatRequestAttempt).count() == 0
+            assert db.query(Message).one().content == "原有合成问题"
+    finally:
+        engine.dispose()
+
+
 def test_upgrade_head(alembic_ctx) -> None:
     """空库逐步 upgrade 到 head：关键表齐全，且失败步与已知风险清单一致。
 
@@ -322,6 +362,9 @@ def test_upgrade_downgrade_upgrade(alembic_ctx) -> None:
 
     command.downgrade(cfg, "-1")
     assert _current_revision(db_path) == prev
+    assert "chat_request_attempts" not in _table_names(db_path)
+    assert "classroom_id" in _column_names(db_path, "campus_roster_students")
+    command.downgrade(cfg, "20261124_0029")
     assert "classroom_id" not in _column_names(db_path, "campus_roster_students")
     assert "campus_roster_teachers" in _table_names(db_path)
     command.downgrade(cfg, "20261123_0027")

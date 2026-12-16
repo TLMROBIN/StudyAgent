@@ -8,6 +8,7 @@ from sqlalchemy import select
 from starlette.datastructures import Headers
 
 from backend.models.conversation import Conversation, Message, MessageRole
+from backend.models.chat_request_attempt import ChatRequestAttempt
 from backend.models.llm_model import LLMModelConfig
 from backend.models.llm_usage import LLMUsageEvent
 from backend.models.schemas import ChatRequest
@@ -219,6 +220,16 @@ def test_background_endpoint_persists_full_answer_after_request_session_closes(m
             # The POST fallback also returns the cached answer after the one-use quota is exhausted.
             response = await chat.stream_chat_endpoint(request, check, student)
             assert 'event: done' in await _read_streaming_response(response)
+            service.jobs.clear()
+            chat.request_replay_service.store_backend.delete(f"chat_request:{student.id}:{payload.request_id}")
+            response = await chat.resume_chat_request(payload.request_id, request, check, student)
+            assert next(data["content"] for event, data in _parse_sse(await _read_streaming_response(response)) if event == "done") == rows[1].content
+            response = await chat.stream_chat_endpoint(request, check, student)
+            assert "event: done" in await _read_streaming_response(response)
+            receipt = check.scalar(select(ChatRequestAttempt))
+            assert (receipt.status, receipt.user_message_id, receipt.assistant_message_id) == (
+                "completed", rows[0].id, rows[1].id,
+            )
         assert len(calls) == 1
     asyncio.run(scenario())
 
@@ -295,8 +306,12 @@ def test_rebuilt_job_does_not_repeat_failed_attempt_or_settlement(monkeypatch, p
             assert chat.llm_quota_service.quota_snapshot_for_user(
                 db=db, user=student, model_config=model,
             ).remaining_requests == 2 - int(partial)
+            receipt = db.scalar(select(ChatRequestAttempt).where(ChatRequestAttempt.user_id == student.id))
+            assert (receipt.status, receipt.user_message_id, receipt.assistant_message_id) == ("failed", original_id, None)
 
             service.jobs.clear()
+            # A refunded request has no usage row to fall back to after losing the cache.
+            monkeypatch.setattr(chat.request_replay_service, "store_backend", MemoryStore())
             with pytest.raises(HTTPException) as replay:
                 await submit(db, student, "failed-attempt")
             assert replay.value.status_code == 409
@@ -334,15 +349,14 @@ def test_rebuilt_job_does_not_repeat_failed_attempt_or_settlement(monkeypatch, p
             ).remaining_requests == 1 - int(partial)
             assert len(calls) == 3
 
-            if partial:
-                # Losing both volatile stores must not repeat an attempt with a recorded settlement.
-                monkeypatch.setattr(chat.request_replay_service, "store_backend", MemoryStore())
-                monkeypatch.setattr(chat.llm_quota_service, "store", MemoryStore())
-                service.jobs.clear()
-                with pytest.raises(HTTPException) as settled:
-                    await submit(db, student, "failed-attempt")
-                assert settled.value.detail["code"] == "chat_replay_unavailable"
-                assert len(calls) == 3
+            # Even losing both volatile stores after settlement must not recreate it.
+            monkeypatch.setattr(chat.request_replay_service, "store_backend", MemoryStore())
+            monkeypatch.setattr(chat.llm_quota_service, "store", MemoryStore())
+            service.jobs.clear()
+            with pytest.raises(HTTPException) as settled:
+                await submit(db, student, "failed-attempt")
+            assert settled.value.detail["code"] == "chat_replay_unavailable"
+            assert len(calls) == 3
 
     asyncio.run(scenario())
 
@@ -366,6 +380,40 @@ def test_terminal_update_targets_its_message_when_attempts_share_turn():
         chat._set_user_message_delivery_status(db, message_id=original.id, delivery_status="failed")
         assert original.delivery_status == "failed"
         assert newer.delivery_status == "pending"
+
+
+def test_unconfirmed_persisted_attempt_is_not_restarted(monkeypatch):
+    from hashlib import sha256
+
+    factory = _build_session_factory()
+    student = _create_student(factory)
+    monkeypatch.setattr(chat, "background_chat_service", BackgroundChatService())
+    payload = ChatRequest(subject="物理", message="圆周运动如何判断受力", request_id="unconfirmed")
+
+    async def parse(request):
+        return payload, None
+
+    async def unexpected(*args, **kwargs):
+        pytest.fail("unconfirmed request reached generation")
+
+    monkeypatch.setattr(chat, "_parse_stream_request_payload", parse)
+    monkeypatch.setattr(chat, "stream_chat", unexpected)
+
+    async def scenario():
+        with factory() as db:
+            db.add(ChatRequestAttempt(
+                user_id=student.id, request_id_hash=sha256(payload.request_id.encode()).hexdigest(),
+                fingerprint=sha256(payload.model_dump_json().encode()).hexdigest(), status="running",
+            ))
+            db.commit()
+            request = Request({"type": "http", "headers": []})
+            with pytest.raises(HTTPException) as retry:
+                await chat.stream_chat_endpoint(request, db, student)
+            assert retry.value.detail["code"] == "chat_replay_unavailable"
+            assert db.scalars(select(LLMUsageEvent)).all() == []
+            assert db.scalars(select(Message)).all() == []
+
+    asyncio.run(scenario())
 
 
 @pytest.mark.parametrize('with_image', [False, True])
