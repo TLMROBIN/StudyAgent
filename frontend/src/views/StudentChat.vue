@@ -12,6 +12,7 @@ import { useAuthStore } from '../stores/auth'
 import {
   api,
   ChatGenerationInProgressError,
+  StreamResponseError,
   type AgentRolePublic,
   type ChatModelOption,
   type ChatModelStatus,
@@ -186,6 +187,8 @@ const cropImageRef = ref<HTMLImageElement | null>(null)
 const cropStageRef = ref<HTMLElement | null>(null)
 const pendingImageFile = ref<File | null>(null)
 const pendingImagePreviewUrl = ref('')
+const draftImageStatus = ref<'loading' | 'missing' | null>(null)
+let draftImageLoad = 0
 const cropDialogVisible = ref(false)
 const cropSourceFile = ref<File | null>(null)
 const cropSourceUrl = ref('')
@@ -335,6 +338,7 @@ const resolveReflectionHint = computed(() => {
 const canSend = computed(() => (
   Boolean(form.message.trim() || pendingImageFile.value)
   && !sending.value
+  && !draftImageStatus.value
   && canSendToSelectedModel.value
 ))
 const canSendToSelectedModel = computed(() => (
@@ -362,7 +366,11 @@ function subjectCapabilityLabel(subject: ChatSubjectOption | null): string {
 }
 
 function draftStorageAvailable(): boolean {
-  return typeof window !== 'undefined' && typeof window.sessionStorage !== 'undefined'
+  try {
+    return typeof window !== 'undefined' && typeof window.sessionStorage !== 'undefined'
+  } catch {
+    return false
+  }
 }
 
 function readDraftStorageValue(storageKey: string): string {
@@ -458,6 +466,7 @@ function removeDraft(storageKey: string) {
     return
   }
   removeDraftStorageValue(storageKey)
+  removeDraftStorageValue(`${storageKey}:image`)
   if (readDraftPointer()?.storage_key === storageKey) {
     removeDraftStorageValue(buildDraftPointerKey())
   }
@@ -473,6 +482,9 @@ function persistDraft(value: string) {
     if (writeDraftStorageValue(storageKey, value)) {
       writeDraftPointer(storageKey)
     }
+  } else if (readDraftStorageValue(`${storageKey}:image`)) {
+    removeDraftStorageValue(storageKey)
+    writeDraftPointer(storageKey)
   } else {
     removeDraft(storageKey)
   }
@@ -489,8 +501,42 @@ function loadDraftForCurrentContext() {
   activeDraftStorageKey.value = storageKey
   const storedDraft = readDraftStorageValue(storageKey)
   setDraftInput(storedDraft)
-  if (storedDraft.trim()) {
+  if (storedDraft.trim() || readDraftStorageValue(`${storageKey}:image`)) {
     writeDraftPointer(storageKey)
+  }
+  void restoreDraftImage(storageKey)
+}
+
+function rememberDraftImage(storageKey: string, messageId?: number) {
+  if (writeDraftStorageValue(`${storageKey}:image`, String(messageId ?? 0))) {
+    writeDraftPointer(storageKey)
+  }
+}
+
+async function restoreDraftImage(storageKey: string) {
+  resetPendingImage()
+  const savedImage = readDraftStorageValue(`${storageKey}:image`)
+  if (!savedImage) return
+  draftImageStatus.value = 'missing'
+  const attachment = currentConversationId.value
+    ? messages.value.find(item => item.role === 'user' && item.id === Number(savedImage))?.attachment
+    : null
+  const attachmentId = attachment?.url.match(/^\/api\/chat\/attachments\/(\d+)$/)?.[1]
+  if (!attachment || !attachmentId) return
+
+  const load = draftImageLoad
+  const isCurrent = () => load === draftImageLoad && storageKey === buildDraftStorageKey()
+  draftImageStatus.value = 'loading'
+  try {
+    const { data } = await api.get<Blob>(`/chat/attachments/${attachmentId}`, { responseType: 'blob' })
+    if (!isCurrent()) return
+    if (!data.size || !data.type.startsWith('image/')) {
+      draftImageStatus.value = 'missing'
+      return
+    }
+    updatePendingImage(new File([data], attachment.filename, { type: data.type }), false)
+  } catch {
+    if (isCurrent()) draftImageStatus.value = 'missing'
   }
 }
 
@@ -500,7 +546,8 @@ async function restoreLatestDraftContext(): Promise<boolean> {
     return false
   }
   const draft = readDraftStorageValue(pointer.storage_key)
-  if (!draft.trim()) {
+  const hasImage = Boolean(readDraftStorageValue(`${pointer.storage_key}:image`))
+  if (!draft.trim() && !hasImage) {
     removeDraft(pointer.storage_key)
     return false
   }
@@ -515,11 +562,13 @@ async function restoreLatestDraftContext(): Promise<boolean> {
   const nextStorageKey = buildDraftStorageKey()
   if (pointer.storage_key !== nextStorageKey) {
     removeDraft(pointer.storage_key)
-    writeDraftStorageValue(nextStorageKey, draft)
+    if (draft) writeDraftStorageValue(nextStorageKey, draft)
+    if (hasImage) rememberDraftImage(nextStorageKey)
   }
   activeDraftStorageKey.value = nextStorageKey
   setDraftInput(draft)
   writeDraftPointer(nextStorageKey)
+  void restoreDraftImage(nextStorageKey)
   return true
 }
 
@@ -528,15 +577,17 @@ function clearSubmittedDraft(storageKey: string) {
   activeDraftStorageKey.value = buildDraftStorageKey()
   removeDraft(activeDraftStorageKey.value)
   setDraftInput('')
+  resetPendingImage()
 }
 
-function restoreSubmittedDraft(storageKey: string, value: string) {
+function restoreSubmittedDraft(storageKey: string, value: string, hadImage = false, messageId?: number) {
   const currentStorageKey = buildDraftStorageKey()
   if (storageKey !== currentStorageKey) {
     removeDraft(storageKey)
   }
   activeDraftStorageKey.value = currentStorageKey
   setDraftInput(value)
+  if (hadImage) rememberDraftImage(currentStorageKey, messageId)
   persistDraft(value)
 }
 
@@ -1008,6 +1059,8 @@ interface PendingChat {
   historyLength: number
   deepReasoning: boolean
   editMessageId?: number | null
+  hadImage?: boolean
+  userMessageId?: number
 }
 let activePendingChat: PendingChat | null = null
 let activeChatImage: File | null = null
@@ -1060,7 +1113,7 @@ async function restorePendingChat(): Promise<boolean> {
   let recoveredAttachment: ChatMessageAttachment | null = null
   if (pending.conversationId) {
     if (!await openConversation(pending.conversationId)) return false
-    recoveredAttachment = messages.value[pending.historyLength]?.attachment ?? null
+    recoveredAttachment = messages.value.find(item => item.role === 'user' && item.id === pending.userMessageId)?.attachment ?? null
     messages.value = messages.value.slice(0, pending.historyLength)
   }
   form.subject = pending.subject
@@ -1170,6 +1223,8 @@ function clearLocalAttachmentUrls() {
 }
 
 function resetPendingImage(options: { preservePreview?: boolean } = {}) {
+  draftImageLoad += 1
+  draftImageStatus.value = null
   const currentPreviewUrl = pendingImagePreviewUrl.value
   if (options.preservePreview) {
     trackLocalAttachmentUrl(currentPreviewUrl)
@@ -1196,10 +1251,11 @@ function resetCropDialog() {
   cropPointerStart = null
 }
 
-function updatePendingImage(file: File) {
+function updatePendingImage(file: File, remember = true) {
   resetPendingImage()
   pendingImageFile.value = file
   pendingImagePreviewUrl.value = URL.createObjectURL(file)
+  if (remember) rememberDraftImage(buildDraftStorageKey())
 }
 
 function triggerCameraCapture() {
@@ -1221,14 +1277,15 @@ async function handleImageSelection(event: Event) {
   if (!file) {
     return
   }
+  const storageKey = buildDraftStorageKey()
   try {
     const prepared = await prepareChatImageUpload(file)
+    if (storageKey !== buildDraftStorageKey()) return
     updatePendingImage(prepared.file)
     prepared.qualityWarnings.forEach((qualityWarning) => {
       ElMessage.warning(qualityWarning)
     })
   } catch (error) {
-    resetPendingImage()
     console.error(error)
     ElMessage.error(safeImageFailureMessage(error, '图片处理失败，请重试'))
   }
@@ -1236,6 +1293,8 @@ async function handleImageSelection(event: Event) {
 
 function removePendingImage() {
   resetPendingImage()
+  removeDraftStorageValue(`${buildDraftStorageKey()}:image`)
+  persistDraft(form.message)
 }
 
 function openCropDialog(file: File) {
@@ -1609,6 +1668,14 @@ function openChatBanAppeal() {
 
 function chatFailureMessage(error: unknown): string {
   const message = requestErrorMessage(error)
+  if (error instanceof StreamResponseError) {
+    if (error.code === 'upstream_busy') return '答疑服务暂时繁忙，请稍后重试。'
+    if (error.code === 'upstream_quota') return '所选模型暂时不可用，请切换模型或联系老师。'
+    if (error.code === 'upstream_connection_failed') return '答疑服务连接中断或超时，请稍后重试。'
+    if (error.code === 'chat_resume_not_found') return '暂时无法确认上次回复，请先在学习记录中查看。'
+    if (error.code === 'llm_quota_exhausted' && error.status === 429) return message
+    if (error.code === 'llm_quota_unavailable' && error.status === 503) return '暂时无法检查本站额度，请稍后重试。'
+  }
   if (message === '模型调用失败，请联系管理员老师或稍后再试。'
     || message === '图片识别失败，请联系管理员老师或稍后再试。') return message
   if (message === '学科识别暂时不可用，请重试。') {
@@ -1884,7 +1951,7 @@ async function runMessage(
   const draftText = form.message
   const message = revision?.text ?? recovery?.message ?? draftText.trim()
   const submissionDraftKey = activeDraftStorageKey.value || buildDraftStorageKey()
-  const image = revision ? (revision.messageId ? null : revision.image) : pendingImageFile.value
+  const image = recovery ? null : revision ? (revision.messageId ? null : revision.image) : pendingImageFile.value
   const attachment = revision ? revision.bubble.attachment : image ? {
     attachment_id: `local-${Date.now()}`,
     filename: image.name,
@@ -1900,6 +1967,7 @@ async function runMessage(
     historyLength: messages.value.length,
     deepReasoning: form.deepReasoning && canUseDeepReasoning.value,
     editMessageId: revision?.messageId,
+    hadImage: Boolean(attachment),
   }
   savePendingChat(pending)
   activeChatImage = image
@@ -1943,9 +2011,23 @@ async function runMessage(
           const last = messages.value[messages.value.length - 1]
           if (last?.role === 'assistant') last.deep_reasoning = data.deep_reasoning === true
           if (typeof data.conversation_id === 'number') {
+            const firstConversation = !pending.conversationId
             currentConversationId.value = data.conversation_id
             rememberCurrentConversation(data.conversation_id)
             pending.conversationId = data.conversation_id
+            if (typeof data.user_message_id === 'number') pending.userMessageId = data.user_message_id
+            if (!revision) {
+              const draftKey = buildDraftStorageKey()
+              if (firstConversation && draftKey !== submissionDraftKey) {
+                removeDraft(submissionDraftKey)
+                activeDraftStorageKey.value = draftKey
+                const submittedText = recovery?.message ?? draftText
+                if (submittedText.trim() && writeDraftStorageValue(draftKey, submittedText)) {
+                  writeDraftPointer(draftKey)
+                }
+              }
+              if (pending.hadImage) rememberDraftImage(draftKey, pending.userMessageId)
+            }
             savePendingChat(pending)
           }
           if (typeof data.guidance_stage === 'string') {
@@ -2079,8 +2161,16 @@ async function runMessage(
     // A lost connection keeps its pointer so reopening can attach again.
     if (typeof (error as { status?: number })?.status === 'number') {
       savePendingChat(null)
-      if (recovery && pending.conversationId) {
-        await openConversation(pending.conversationId)
+      const resumeUnavailable = error instanceof StreamResponseError && error.code === 'chat_resume_not_found'
+      if ((recovery || resumeUnavailable) && pending.conversationId && await openConversation(pending.conversationId)) {
+        const index = messages.value.findIndex(item =>
+          item.role === 'user' && item.id === pending.userMessageId && item.delivery_status === 'completed',
+        )
+        if (index >= 0 && messages.value[index + 1]?.role === 'assistant') {
+          if (!revision) clearSubmittedDraft(submissionDraftKey)
+          screenReaderAnnouncement.value = '上次回复已从学习记录恢复。'
+          return
+        }
       }
     }
     const failureMessage = chatFailureMessage(error)
@@ -2089,10 +2179,15 @@ async function runMessage(
     }
     const generationConflict = error instanceof ChatGenerationInProgressError
     if (!revision || (!generationConflict && !form.message.trim())) {
-      restoreSubmittedDraft(submissionDraftKey, revision?.text ?? recovery?.message ?? draftText)
+      restoreSubmittedDraft(
+        submissionDraftKey, revision?.text ?? recovery?.message ?? draftText,
+        Boolean(pending.hadImage || image || recoveredAttachment), pending.userMessageId,
+      )
     }
     if (image && !pendingImageFile.value && (!revision || (!generationConflict && !draftText.trim()))) {
-      updatePendingImage(image)
+      updatePendingImage(image, false)
+    } else if (!revision && !pendingImageFile.value && (pending.hadImage || recoveredAttachment)) {
+      void restoreDraftImage(buildDraftStorageKey())
     }
     if (generationConflict) {
       messages.value.splice(pending.historyLength)
@@ -2467,6 +2562,12 @@ onMounted(async () => {
           </div>
         </div>
         <p v-if="sending" class="stream-hint">{{ stopping ? '正在停止生成…' : '正在陪你梳理思路，可随时停止。' }}</p>
+        <p v-else-if="draftImageStatus === 'loading'" class="stream-hint" role="status">正在恢复草稿题图…</p>
+        <div v-else-if="draftImageStatus === 'missing'" class="stream-hint" role="status">
+          原题图未能恢复，请重新选图。
+          <button type="button" class="ghost-button" :disabled="composerLocked" @click="fileInputRef?.click()">重新选图</button>
+          <button type="button" class="ghost-button" :disabled="composerLocked" @click="removePendingImage">移除原题图</button>
+        </div>
         <p v-else-if="composerLockMessage" class="stream-hint" role="status">{{ composerLockMessage }}</p>
         <div class="chat-composer-footer">
           <div class="chat-secondary-actions">

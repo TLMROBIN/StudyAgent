@@ -1674,7 +1674,8 @@ def test_chat_stream_strips_leading_blank_output_before_emit_persist_and_replay(
 def test_chat_stream_replays_disconnected_request_without_second_llm_call(monkeypatch):
     session_factory = _build_session_factory()
     current_user = _create_student(session_factory)
-    _create_request_count_model(session_factory, limit=2, model_key="deepseek-v4-flash")
+    _create_request_count_model(session_factory, limit=1, model_key="deepseek-v4-flash")
+    monkeypatch.setattr(chat_router.llm_service, "_session_factory", session_factory)
     llm_call_count = {"value": 0}
     response_text = "先看定义域。" * 30
 
@@ -1697,7 +1698,7 @@ def test_chat_stream_replays_disconnected_request_without_second_llm_call(monkey
     try:
         first_response = asyncio.run(
             chat_router.stream_chat(
-                ChatRequest(subject="数学", message="函数题怎么下手", request_id="req-disconnect"),
+                ChatRequest(subject="数学", message="函数题怎么下手", request_id="req-disconnect", llm_model="deepseek-v4-flash"),
                 session,
                 current_user,
                 DisconnectAfterFirstChunkRequest(),
@@ -1707,7 +1708,7 @@ def test_chat_stream_replays_disconnected_request_without_second_llm_call(monkey
 
         second_response = asyncio.run(
             chat_router.stream_chat(
-                ChatRequest(subject="数学", message="函数题怎么下手", request_id="req-disconnect"),
+                ChatRequest(subject="数学", message="函数题怎么下手", request_id="req-disconnect", llm_model="deepseek-v4-flash"),
                 session,
                 current_user,
                 FakeRequest(),
@@ -1726,6 +1727,8 @@ def test_chat_stream_replays_disconnected_request_without_second_llm_call(monkey
         assert len(stored_messages) == 2
         assert stored_messages[1].content == response_text
         assert len(usage_events) == 1
+        assert usage_events[0].request_id == "req-disconnect"
+        assert usage_events[0].request_count == 1
     finally:
         session.close()
 
@@ -3563,12 +3566,18 @@ def test_pins_are_owned_persistent_and_activity_is_independent():
     assert client.patch(f'/api/chat/{recent_id}/pin', json={'is_pinned': True}).status_code == 404
 
 
-def test_partial_provider_failure_never_rewards_caches_or_replays(monkeypatch):
+@pytest.mark.parametrize("partial", [False, True])
+def test_provider_failure_never_rewards_caches_or_replays(monkeypatch, partial):
     from backend.services.llm_service import LLMCallError
     factory = _build_session_factory()
     student = _create_student(factory)
+    _create_request_count_model(factory, model_key="deepseek-v4-flash", limit=1)
+    monkeypatch.setattr(chat_router.llm_service, "_session_factory", factory)
+    monkeypatch.setattr(chat_router.llm_quota_service, "store", MemoryStore())
+
     async def failing(*args, **kwargs):
-        yield "你可以先整理已知条件吗？"
+        if partial:
+            yield "你可以先整理已知条件吗？"
         raise LLMCallError('failed')
     monkeypatch.setattr(chat_router.llm_service, 'stream_response', failing)
     monkeypatch.setattr(chat_router.rag_service, 'retrieve', lambda *a, **k: RetrievalResult(context='', chunks=[]))
@@ -3580,12 +3589,19 @@ def test_partial_provider_failure_never_rewards_caches_or_replays(monkeypatch):
     monkeypatch.setattr(chat_router.request_replay_service, 'mark_completed', unexpected)
     response = _build_chat_test_client(factory, student).post('/api/chat/stream', json={
         'subject': '数学', 'message': '函数单调性怎么判断', 'request_id': 'failure-turn-unique',
+        'llm_model': 'deepseek-v4-flash',
     })
     events = _parse_sse(response.text)
     assert events[-1][0] == 'error'
     assert all(event != 'done' for event, _ in events)
     with factory() as db:
         assert db.scalar(select(Message).where(Message.role == MessageRole.ASSISTANT)) is None
+        assert db.scalar(select(Message).where(Message.role == MessageRole.USER)).delivery_status == 'failed'
+        usage = db.scalars(select(LLMUsageEvent)).all()
+        model = db.scalar(select(LLMModelConfig))
+        snapshot = chat_router.llm_quota_service.quota_snapshot_for_user(db=db, user=student, model_config=model)
+        assert len(usage) == int(partial)
+        assert snapshot.quota_exhausted == partial
 
 
 def test_image_disconnect_cancels_awaited_recognition(monkeypatch):

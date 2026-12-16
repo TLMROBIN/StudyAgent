@@ -702,10 +702,10 @@ function isSessionExpiredError(error: unknown): boolean {
   return error instanceof Error && error.name === 'SessionExpiredError'
 }
 
-class StreamResponseError extends Error {
+export class StreamResponseError extends Error {
   status: number
 
-  constructor(message: string, status: number) {
+  constructor(message: string, status: number, readonly code?: string) {
     super(message)
     this.name = 'StreamResponseError'
     this.status = status
@@ -714,20 +714,23 @@ class StreamResponseError extends Error {
 
 export class ChatGenerationInProgressError extends StreamResponseError {
   constructor(message: string, readonly activeRequestId: string) {
-    super(message, 429)
+    super(message, 429, 'chat_generation_in_progress')
     this.name = 'ChatGenerationInProgressError'
   }
 }
 
 function streamResponseError(payload: string, status: number): StreamResponseError {
   const message = extractResponseDetail(payload, status)
-  if (status === 429) {
+  if (status === 429 || status === 503) {
     try {
       const detail = JSON.parse(payload)?.detail
-      if (detail?.code === 'chat_generation_in_progress'
+      if (status === 429 && detail?.code === 'chat_generation_in_progress'
         && typeof detail.active_request_id === 'string'
         && detail.active_request_id.length > 0 && detail.active_request_id.length <= 64) {
         return new ChatGenerationInProgressError(message, detail.active_request_id)
+      }
+      if (detail?.code === 'llm_quota_exhausted' || detail?.code === 'llm_quota_unavailable') {
+        return new StreamResponseError(message, status, detail.code)
       }
     } catch {
       // Proxies can return a plain-text or HTML error.
@@ -760,19 +763,16 @@ export async function streamChat(
     try {
       options.signal?.throwIfAborted?.()
       if (options.signal?.aborted) throw new DOMException('Aborted', 'AbortError')
-      if (attempt > 0) {
-        onEvent({ event: 'restart', data: { request_id: requestId, attempt } })
-      }
-
-      const response = await fetch(options.resumeRequestId
-        ? `${apiBase}/chat/stream/${encodeURIComponent(options.resumeRequestId)}`
+      const resumeRequestId = options.resumeRequestId || (attempt > 0 ? requestId : undefined)
+      const response = await fetch(resumeRequestId
+        ? `${apiBase}/chat/stream/${encodeURIComponent(resumeRequestId)}`
         : `${apiBase}/chat/stream`, {
-        method: options.resumeRequestId ? 'GET' : 'POST',
+        method: resumeRequestId ? 'GET' : 'POST',
         signal: options.signal,
         headers: {
           Authorization: `Bearer ${getStoredAccessToken()}`,
         },
-        body: options.resumeRequestId ? undefined : buildStreamChatFormData(nextPayload),
+        body: resumeRequestId ? undefined : buildStreamChatFormData(nextPayload),
       })
 
       if (!response.ok || !response.body) {
@@ -784,8 +784,14 @@ export async function streamChat(
             throw createSessionExpiredError()
           }
         }
+        if (resumeRequestId && response.status === 404) {
+          throw new StreamResponseError('原请求已无法续接，请先查看学习记录。', 404, 'chat_resume_not_found')
+        }
         const detail = await response.text().catch(() => '')
         throw streamResponseError(detail, response.status)
+      }
+      if (attempt > 0) {
+        onEvent({ event: 'restart', data: { request_id: requestId, attempt } })
       }
 
       reader = response.body.getReader()
@@ -815,7 +821,8 @@ export async function streamChat(
             data: JSON.parse(dataLine.replace('data:', '').trim()),
           }
           if (event === 'error') {
-            throw new StreamResponseError(parsedEvent.data.message || '模型调用失败，请联系管理员老师或稍后再试。', 502)
+            const code = typeof parsedEvent.data.code === 'string' ? parsedEvent.data.code : undefined
+            throw new StreamResponseError(parsedEvent.data.message || '模型调用失败，请联系管理员老师或稍后再试。', 502, code)
           }
           if (event === 'done') {
             sawDone = true

@@ -9,7 +9,7 @@ const dir = await mkdtemp(join(tmpdir(), 'studyagent-stream-test-'))
 try {
   await build({ entryPoints: [new URL('../src/utils/api.ts', import.meta.url).pathname], outfile: join(dir, 'api.mjs'), bundle: true, format: 'esm', platform: 'browser', define: { 'import.meta.env': JSON.stringify({ BASE_URL: '/', VITE_API_BASE_URL: '/api' }) } })
   globalThis.window = { setTimeout, clearTimeout, localStorage: { getItem: () => '' }, location: { origin: 'http://test.local' } } as any
-  const { ChatGenerationInProgressError, streamChat } = await import(pathToFileURL(join(dir, 'api.mjs')).href)
+  const { ChatGenerationInProgressError, StreamResponseError, streamChat } = await import(pathToFileURL(join(dir, 'api.mjs')).href)
   const payload = { subject: '数学', message: '函数如何判断' }
   let calls = 0
   const failure = '模型调用失败，请联系管理员老师或稍后再试。'
@@ -19,6 +19,34 @@ try {
   }
   await assert.rejects(streamChat(payload, () => {}, { retryAttempts: 2, retryDelayMs: 1 }), { message: failure })
   assert.equal(calls, 1, 'model failure must not trigger an automatic retry')
+
+  globalThis.fetch = async () => new Response(
+    'event: error\ndata: {"code":"upstream_busy","message":"答疑服务暂时繁忙，请稍后重试。"}\n\n',
+  )
+  await assert.rejects(streamChat(payload, () => {}), (error) =>
+    error instanceof StreamResponseError && error.code === 'upstream_busy')
+
+  globalThis.fetch = async () => Response.json({
+    detail: { code: 'llm_quota_exhausted', message: '今日额度已用完' },
+  }, { status: 429 })
+  await assert.rejects(streamChat(payload, () => {}), (error) =>
+    error instanceof StreamResponseError && error.code === 'llm_quota_exhausted' && error.message === '今日额度已用完')
+
+  const transportAttempts: string[] = []
+  const interruptedEvents: string[] = []
+  globalThis.fetch = async (url, options) => {
+    transportAttempts.push(`${options?.method} ${url}`)
+    if (options?.method === 'POST') {
+      return new Response('event: chunk\ndata: {"content":"先圈出已知条件。"}\n\n')
+    }
+    return Response.json({ detail: 'request no longer available' }, { status: 404 })
+  }
+  await assert.rejects(
+    streamChat({ ...payload, request_id: 'uncertain-request' }, ({ event }) => interruptedEvents.push(event), { retryDelayMs: 1 }),
+    (error) => error instanceof StreamResponseError && error.code === 'chat_resume_not_found',
+  )
+  assert.deepEqual(transportAttempts, ['POST /api/chat/stream', 'GET /api/chat/stream/uncertain-request'])
+  assert.deepEqual(interruptedEvents, ['chunk'], 'a failed reattachment leaves the visible partial reply intact')
 
   calls = 0
   const controller = new AbortController()

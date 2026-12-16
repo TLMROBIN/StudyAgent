@@ -8,6 +8,7 @@ from sqlalchemy import select
 from starlette.datastructures import Headers
 
 from backend.models.conversation import Message, MessageRole
+from backend.models.llm_usage import LLMUsageEvent
 from backend.models.schemas import ChatRequest
 from backend.routers import chat
 from backend.services.background_chat_service import BackgroundChatService
@@ -16,7 +17,8 @@ from backend.services.metrics_service import sse_active_connections
 from backend.services.rag_service import RetrievalResult
 from backend.services.store_service import MemoryStore
 from tests.test_chat_stream import (
-    _build_session_factory, _create_student, _make_test_image_bytes, _parse_sse, _read_streaming_response,
+    _build_session_factory, _create_request_count_model, _create_student, _make_test_image_bytes,
+    _parse_sse, _read_streaming_response,
 )
 
 
@@ -155,6 +157,9 @@ def test_disconnect_while_preparing_keeps_producer_and_ready_future_alive():
 def test_background_endpoint_persists_full_answer_after_request_session_closes(monkeypatch):
     factory = _build_session_factory()
     student = _create_student(factory)
+    _create_request_count_model(factory, model_key="deepseek-v4-flash", limit=1)
+    monkeypatch.setattr(chat.llm_service, "_session_factory", factory)
+    monkeypatch.setattr(chat.llm_quota_service, "store", MemoryStore())
     service = BackgroundChatService()
     monkeypatch.setattr(chat, 'background_chat_service', service)
     monkeypatch.setattr(chat.rag_service, 'retrieve', lambda *a, **k: RetrievalResult(context='', chunks=[]))
@@ -177,7 +182,9 @@ def test_background_endpoint_persists_full_answer_after_request_session_closes(m
         monkeypatch.setattr(chat.intent_classify_service, 'classify_topic', academic_topic)
         monkeypatch.setattr(chat.llm_service, 'stream_response', provider)
         monkeypatch.setattr(chat.suggested_reply_service, 'generate', suggestions)
-        payload = ChatRequest(subject='物理', message='圆周运动如何判断受力', request_id='background-test')
+        payload = ChatRequest(
+            subject='物理', message='圆周运动如何判断受力', request_id='background-test', llm_model='deepseek-v4-flash',
+        )
         async def parse(request):
             return payload, None
         monkeypatch.setattr(chat, '_parse_stream_request_payload', parse)
@@ -185,16 +192,21 @@ def test_background_endpoint_persists_full_answer_after_request_session_closes(m
         session = factory()
         response = await chat.stream_chat_endpoint(request, session, student)
         assert 'event: meta' in await anext(response.body_iterator)
+        with factory() as duplicate_session:
+            duplicate = await chat.stream_chat_endpoint(request, duplicate_session, student)
         await response.body_iterator.aclose()
         session.close()
         job = service.get(student.id, payload.request_id)
         assert not job.task.done()
         finish.set()
         await job.task
+        assert 'event: done' in await _read_streaming_response(duplicate)
         with factory() as check:
             rows = check.scalars(select(Message).order_by(Message.id)).all()
             assert [row.role for row in rows] == [MessageRole.USER, MessageRole.ASSISTANT]
             assert rows[1].content == '先圈出题目中的已知条件。你准备选择哪个物理模型？'
+            usage = check.scalars(select(LLMUsageEvent)).one()
+            assert (usage.request_id, usage.message_id, usage.request_count) == (payload.request_id, rows[1].id, 1)
             response = await chat.resume_chat_request(payload.request_id, request, check, student)
             events = _parse_sse(await _read_streaming_response(response))
             assert next(data['content'] for event, data in events if event == 'done') == rows[1].content

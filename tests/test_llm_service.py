@@ -109,6 +109,53 @@ def test_deep_reasoning_stream_reports_activity_without_exposing_internal_text()
     assert events[-1].content == "先判断合力方向。"
 
 
+@pytest.mark.parametrize(("http_status", "business_code", "expected"), [
+    (429, 1002, "upstream_busy"),
+    (429, 1008, "upstream_quota"),
+    (200, 1039, "upstream_busy"),
+    (200, 1001, "upstream_connection_failed"),
+    (200, 1004, "model_call_failed"),
+])
+def test_chat_stream_classifies_provider_failure(http_status, business_code, expected):
+    async def run():
+        service = LLMService()
+        provider = ProviderState(name="minimax", model="fixture", base_url="https://fixture.invalid", api_key="fixture")
+        payload = {"base_resp": {"status_code": business_code, "status_msg": "internal diagnostic"}}
+        response = (
+            httpx.Response(http_status, json=payload) if http_status != 200
+            else httpx.Response(200, text=f"data: {json.dumps(payload)}\n\n")
+        )
+        service._chat_http_client = httpx.AsyncClient(transport=httpx.MockTransport(lambda request: response))
+        try:
+            with pytest.raises(LLMCallError) as error:
+                await anext(service._stream_openai_compatible_events(provider, []))
+            assert error.value.code == expected
+            assert "internal diagnostic" not in error.value.public_message
+        finally:
+            await service.aclose()
+
+    asyncio.run(run())
+
+
+def test_chat_stream_rejects_unterminated_provider_text():
+    async def run():
+        service = LLMService()
+        provider = ProviderState(name="minimax", model="fixture", base_url="https://fixture.invalid", api_key="fixture")
+        frame = {"choices": [{"delta": {"content": "先画出受力图。"}}]}
+        service._chat_http_client = httpx.AsyncClient(transport=httpx.MockTransport(
+            lambda request: httpx.Response(200, text=f"data: {json.dumps(frame)}\n\n")
+        ))
+        try:
+            with pytest.raises(LLMCallError) as error:
+                async for _ in service._stream_openai_compatible_events(provider, []):
+                    pass
+            assert error.value.code == "upstream_connection_failed"
+        finally:
+            await service.aclose()
+
+    asyncio.run(run())
+
+
 def test_thinking_filter_handles_split_tags_across_chunks():
     content_filter = ThinkingContentFilter()
     output = content_filter.feed("<thi")

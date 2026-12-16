@@ -2277,29 +2277,6 @@ async def _stream_chat(
         .options(selectinload(LLMModelConfig.quota_policy), selectinload(LLMModelConfig.provider_account))
         .where(LLMModelConfig.model_key == selected_model_key, LLMModelConfig.is_enabled.is_(True))
     )
-    if selected_model_config is not None:
-        quota_preflight = llm_quota_service.preflight(
-            user=current_user,
-            model_config=selected_model_config,
-            prompt_text=payload.message,
-        )
-        if quota_preflight is not None:
-            raise HTTPException(
-                status_code=status.HTTP_503_SERVICE_UNAVAILABLE
-                if quota_preflight.code == "llm_quota_unavailable" else status.HTTP_429_TOO_MANY_REQUESTS,
-                detail={
-                    "code": quota_preflight.code,
-                    "message": quota_preflight.message,
-                    "model_key": quota_preflight.model_key,
-                    "billing_mode": quota_preflight.billing_mode,
-                    "reset_hint": quota_preflight.reset_hint,
-                },
-            )
-    try:
-        queue_service.ensure_available()
-    except QueueFullError as exc:
-        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail="当前排队人数较多，请稍后重试") from exc
-
     edited_message: Message | None = None
     conversation: Conversation | None = None
     if payload.edit_message_id:
@@ -2373,6 +2350,30 @@ async def _stream_chat(
                 ),
                 media_type="text/event-stream",
             )
+
+    # Reattaching to a completed request consumes no model capacity or quota.
+    if selected_model_config is not None:
+        quota_preflight = llm_quota_service.preflight(
+            user=current_user,
+            model_config=selected_model_config,
+            prompt_text=payload.message,
+        )
+        if quota_preflight is not None:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE
+                if quota_preflight.code == "llm_quota_unavailable" else status.HTTP_429_TOO_MANY_REQUESTS,
+                detail={
+                    "code": quota_preflight.code,
+                    "message": quota_preflight.message,
+                    "model_key": quota_preflight.model_key,
+                    "billing_mode": quota_preflight.billing_mode,
+                    "reset_hint": quota_preflight.reset_hint,
+                },
+            )
+    try:
+        queue_service.ensure_available()
+    except QueueFullError as exc:
+        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail="当前排队人数较多，请稍后重试") from exc
 
     if conversation is None and payload.conversation_id:
         conversation = _ensure_conversation(db, current_user.id, payload)
@@ -3562,6 +3563,7 @@ async def _stream_chat(
                 "meta",
                 {
                     "conversation_id": conversation.id,
+                    "user_message_id": getattr(request.state, "chat_user_message_id", None),
                     "guidance_stage": prompt.stage.value,
                     "queue_waiting_before": ticket.waiting_before,
                     "context_chunks": len(retrieval.chunks),
@@ -3854,13 +3856,13 @@ async def _stream_chat(
                     or incentive_grant.get("level_up")
                 ):
                     yield _sse_event("incentive", incentive_grant)
-        except LLMCallError:
+        except LLMCallError as exc:
             should_send_done = False
             # Do not persist, reward, cache or replay incomplete/fabricated answers.
             emitted_text = ""
             yield _sse_event("error", {
-                "code": "model_call_failed",
-                "message": MODEL_CALL_FAILED_MESSAGE,
+                "code": exc.code,
+                "message": exc.public_message,
                 "request_id": payload.request_id,
             })
         except (asyncio.CancelledError, GeneratorExit):
@@ -4129,16 +4131,19 @@ async def stream_chat(
                         failure_reason = "generation_failed"
                 yield frame
         except asyncio.CancelledError:
-            delivery_status = "cancelled"
-            failure_reason = "本次生成已停止"
+            if delivery_status is None:
+                delivery_status = "cancelled"
+                failure_reason = "本次生成已停止"
             raise
         except GeneratorExit:
-            delivery_status = "cancelled"
-            failure_reason = "连接已关闭"
+            if delivery_status is None:
+                delivery_status = "cancelled"
+                failure_reason = "连接已关闭"
             raise
         except BaseException as exc:
-            delivery_status = "failed"
-            failure_reason = _exception_reason(exc)
+            if delivery_status is None:
+                delivery_status = "failed"
+                failure_reason = _exception_reason(exc)
             raise
         finally:
             finish_topic_audit(attempt, delivery_status or "cancelled")

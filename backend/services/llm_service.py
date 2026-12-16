@@ -221,6 +221,47 @@ MODEL_CALL_FAILED_MESSAGE = "模型调用失败，请联系管理员老师或稍
 class LLMCallError(RuntimeError):
     """A provider failure must never masquerade as a teaching response."""
 
+    def __init__(
+        self, message: str = MODEL_CALL_FAILED_MESSAGE, *,
+        code: str = "model_call_failed", http_status: int | None = None, business_code: int | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.code = code if code in _CHAT_FAILURE_MESSAGES else "model_call_failed"
+        self.http_status = http_status
+        self.business_code = business_code
+
+    @property
+    def public_message(self) -> str:
+        return _CHAT_FAILURE_MESSAGES.get(self.code, MODEL_CALL_FAILED_MESSAGE)
+
+
+_CHAT_FAILURE_MESSAGES = {
+    "upstream_busy": "答疑服务暂时繁忙，请稍后重试。",
+    "upstream_quota": "所选模型暂时不可用，请切换模型或联系老师。",
+    "upstream_connection_failed": "答疑服务连接中断或超时，请稍后重试。",
+}
+
+
+def _chat_provider_failure(
+    provider_name: str, *, http_status: int | None = None, payload: dict | None = None
+) -> LLMCallError:
+    base_resp = (payload or {}).get("base_resp")
+    raw_code = str(base_resp.get("status_code", "")) if isinstance(base_resp, dict) else ""
+    business_code = int(raw_code) if re.fullmatch(r"[0-9]{1,6}", raw_code) else None
+    code = "model_call_failed"
+    if provider_name.lower() == "minimax" and business_code == 1008:
+        code = "upstream_quota"
+    elif provider_name.lower() == "minimax" and business_code == 1001:
+        code = "upstream_connection_failed"
+    elif provider_name.lower() == "minimax" and business_code in {1002, 1039}:
+        code = "upstream_busy"
+    elif http_status == 429:
+        code = "upstream_busy"
+    return LLMCallError(
+        _CHAT_FAILURE_MESSAGES.get(code, MODEL_CALL_FAILED_MESSAGE),
+        code=code, http_status=http_status, business_code=business_code,
+    )
+
 
 class LLMService:
     DEFAULT_CHAT_MODEL_KEY = "glm-5.3-flash-chat"
@@ -659,6 +700,7 @@ class LLMService:
     ) -> AsyncIterator[LLMStreamEvent]:
         selected_model_key = self.normalize_chat_model_key(model_key)
         fallback_reason = "no_available_provider"
+        terminal_error = LLMCallError()
         for provider in self._providers_for_chat_model(selected_model_key):
             if not provider.available or not provider.base_url or not provider.api_key:
                 continue
@@ -709,6 +751,7 @@ class LLMService:
                     self._reset_provider(provider)
                     return
                 fallback_reason = "empty_stream"
+                terminal_error = LLMCallError()
                 llm_stream_provider_failure_total.labels(
                     provider=provider.name,
                     model_key=selected_model_key,
@@ -724,27 +767,40 @@ class LLMService:
                 self._mark_provider_failure(provider)
             except Exception as exc:
                 fallback_reason = "provider_exception"
+                if isinstance(exc, LLMCallError):
+                    terminal_error = exc
+                elif isinstance(exc, (httpx.TimeoutException, httpx.NetworkError, httpx.RemoteProtocolError)):
+                    terminal_error = LLMCallError(
+                        _CHAT_FAILURE_MESSAGES["upstream_connection_failed"], code="upstream_connection_failed"
+                    )
+                else:
+                    terminal_error = _chat_provider_failure(provider.name, http_status=self._http_status_code(exc))
                 llm_stream_provider_failure_total.labels(
                     provider=provider.name,
                     model_key=selected_model_key,
                     reason=fallback_reason,
                 ).inc()
                 logger.warning(
-                    "llm_stream_provider_failure reason=%s provider=%s model=%s model_key=%s error_type=%s error=%s",
+                    "llm_stream_provider_failure reason=%s provider=%s model=%s model_key=%s "
+                    "error_type=%s category=%s http_status=%s business_code=%s",
                     fallback_reason,
                     provider.name,
                     provider.model,
                     selected_model_key,
                     type(exc).__name__,
-                    str(exc)[:300],
+                    terminal_error.code,
+                    terminal_error.http_status,
+                    terminal_error.business_code,
                 )
                 self._mark_provider_failure(provider)
                 if yielded_text:
                     # A second provider must not append a new answer to a partial one.
-                    raise LLMCallError(MODEL_CALL_FAILED_MESSAGE) from exc
+                    if terminal_error is exc:
+                        raise
+                    raise terminal_error from exc
 
         logger.warning("llm_stream_failed reason=%s model_key=%s", fallback_reason, selected_model_key)
-        raise LLMCallError(MODEL_CALL_FAILED_MESSAGE)
+        raise terminal_error
 
     async def extract_image_text(
         self,
@@ -885,18 +941,46 @@ class LLMService:
         reasoning_event_count = 0
         usage_event_count = 0
         finish_reasons: list[str] = []
+        saw_done = False
         client = await self._get_chat_http_client()
         async with client.stream("POST", url, headers=headers, json=payload) as response:
             try:
-                response.raise_for_status()
+                try:
+                    response.raise_for_status()
+                except httpx.HTTPStatusError as exc:
+                    http_status = exc.response.status_code
+                    if http_status != 429 and not (provider.name.lower() == "minimax" and http_status in {400, 402}):
+                        raise
+                    body = bytearray()
+                    try:
+                        async for part in response.aiter_bytes(chunk_size=4096):
+                            body.extend(part)
+                            if len(body) > 16_384:
+                                break
+                    except httpx.RequestError:
+                        body.clear()
+                    try:
+                        error_payload = json.loads(body)
+                    except (ValueError, UnicodeDecodeError):
+                        error_payload = None
+                    raise _chat_provider_failure(
+                        provider.name, http_status=http_status,
+                        payload=error_payload if isinstance(error_payload, dict) else None,
+                    ) from exc
                 async for line in response.aiter_lines():
                     if not line or not line.startswith("data:"):
                         continue
                     data = line[5:].strip()
                     if data == "[DONE]":
+                        saw_done = True
                         break
                     payload = json.loads(data)
                     raw_event_count += 1
+                    base_resp = payload.get("base_resp")
+                    if payload.get("error") or (
+                        isinstance(base_resp, dict) and str(base_resp.get("status_code", "0")) != "0"
+                    ):
+                        raise _chat_provider_failure(provider.name, payload=payload)
                     usage = self._parse_usage(payload)
                     if usage is not None:
                         usage_event_count += 1
@@ -907,7 +991,7 @@ class LLMService:
                             provider_model=provider.model,
                         )
                         continue
-                    choice = payload.get("choices", [{}])[0]
+                    choice = (payload.get("choices") or [{}])[0]
                     finish_reason = choice.get("finish_reason")
                     if finish_reason:
                         finish_reasons.append(str(finish_reason))
@@ -942,6 +1026,10 @@ class LLMService:
                 with CancelScope(shield=True):
                     await response.aclose()
 
+        if content_event_count and not (saw_done or finish_reasons):
+            raise LLMCallError(
+                _CHAT_FAILURE_MESSAGES["upstream_connection_failed"], code="upstream_connection_failed"
+            )
         final_visible_text = content_filter.flush()
         if final_visible_text:
             emitted_text += final_visible_text
