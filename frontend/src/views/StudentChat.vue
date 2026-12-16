@@ -633,9 +633,62 @@ watch(() => form.message, (value) => {
   persistDraft(value)
 }, { flush: 'sync' })
 
+let lastStreamClientHeight = 0
+
+function syncFollowLatestOnResize() {
+  const el = chatStreamRef.value
+  if (!el) {
+    return
+  }
+  const nextHeight = el.clientHeight
+  if (nextHeight <= 0) {
+    return
+  }
+  const heightChanged = lastStreamClientHeight > 0 && nextHeight !== lastStreamClientHeight
+  lastStreamClientHeight = nextHeight
+  if (heightChanged && followLatest.value) {
+    scrollToBottom()
+    if (typeof window !== 'undefined' && typeof window.requestAnimationFrame === 'function') {
+      window.requestAnimationFrame(() => {
+        if (followLatest.value) scrollToBottom()
+      })
+    }
+  }
+}
+
+watch(chatStreamRef, (el, _, onCleanup) => {
+  if (!el) {
+    lastStreamClientHeight = 0
+    return
+  }
+  lastStreamClientHeight = el.clientHeight
+  const onResize = () => syncFollowLatestOnResize()
+  const observer = typeof ResizeObserver !== 'undefined' ? new ResizeObserver(onResize) : null
+  observer?.observe(el)
+  if (typeof window !== 'undefined') {
+    window.addEventListener('resize', onResize)
+    window.visualViewport?.addEventListener('resize', onResize)
+  }
+  onCleanup(() => {
+    observer?.disconnect()
+    if (typeof window !== 'undefined') {
+      window.removeEventListener('resize', onResize)
+      window.visualViewport?.removeEventListener('resize', onResize)
+    }
+  })
+}, { immediate: true })
+
 function handleChatScroll() {
   const el = chatStreamRef.value
-  if (el) followLatest.value = el.scrollHeight - el.scrollTop - el.clientHeight < 80
+  if (!el) {
+    return
+  }
+  if (lastStreamClientHeight > 0 && el.clientHeight !== lastStreamClientHeight) {
+    syncFollowLatestOnResize()
+    return
+  }
+  lastStreamClientHeight = el.clientHeight
+  followLatest.value = el.scrollHeight - el.scrollTop - el.clientHeight < 80
 }
 
 function returnToLatest() {

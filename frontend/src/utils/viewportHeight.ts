@@ -1,4 +1,5 @@
 export const VIEWPORT_HEIGHT_PROPERTY = '--app-viewport-height'
+const KEYBOARD_SHRINK_THRESHOLD_PX = 120
 
 type ViewportEventTarget = {
   addEventListener?: (type: string, listener: () => void) => void
@@ -6,9 +7,10 @@ type ViewportEventTarget = {
 }
 
 type ViewportWindow = ViewportEventTarget & {
+  innerWidth?: number
   innerHeight?: number
   navigator?: { userAgent?: string }
-  visualViewport?: ViewportEventTarget & { height?: number | null; offsetTop?: number } | null
+  visualViewport?: ViewportEventTarget & { width?: number | null; height?: number | null; offsetTop?: number } | null
   document?: {
     documentElement?: {
       dataset?: Record<string, string>
@@ -19,6 +21,8 @@ type ViewportWindow = ViewportEventTarget & {
   }
 }
 
+const viewportBaselines = new WeakMap<ViewportWindow, { width: number; maxHeight: number }>()
+
 function defaultWindow(): ViewportWindow | null {
   if (typeof window === 'undefined') {
     return null
@@ -28,6 +32,12 @@ function defaultWindow(): ViewportWindow | null {
 
 function positiveHeight(value: unknown): number {
   return typeof value === 'number' && Number.isFinite(value) && value > 0 ? value : 0
+}
+
+function measureViewportWidth(win: ViewportWindow): number {
+  const visualWidth = positiveHeight(win.visualViewport?.width)
+  const innerWidth = positiveHeight(win.innerWidth)
+  return visualWidth || innerWidth
 }
 
 export function measureViewportHeight(win: ViewportWindow | null = defaultWindow()): number {
@@ -47,13 +57,23 @@ export function measureViewportHeight(win: ViewportWindow | null = defaultWindow
 export function syncViewportHeight(win: ViewportWindow | null = defaultWindow()): number {
   const height = measureViewportHeight(win)
   const root = win?.document?.documentElement
-  if (!height || !root?.style) {
+  if (!height || !root?.style || !win) {
     return height
   }
+
+  const width = measureViewportWidth(win)
+  const prev = viewportBaselines.get(win)
+  const orientationChanged = Boolean(prev && width > 0 && prev.width > 0 && Math.abs(width - prev.width) > 40)
+  const baseline = (!prev || orientationChanged)
+    ? { width, maxHeight: height }
+    : { width: width || prev.width, maxHeight: Math.max(prev.maxHeight, height) }
+  viewportBaselines.set(win, baseline)
+  const keyboardOpen = baseline.maxHeight - height >= KEYBOARD_SHRINK_THRESHOLD_PX
 
   root.style.setProperty(VIEWPORT_HEIGHT_PROPERTY, `${height}px`)
   root.style.setProperty('--app-viewport-offset-top', `${Math.max(0, win?.visualViewport?.offsetTop || 0)}px`)
   if (root.dataset) {
+    root.dataset.keyboardOpen = String(keyboardOpen)
     root.dataset.compactViewport = String(height < 500)
     // Older Android WebViews can report a full viewport and zero safe-area
     // insets even while three-button system navigation overlays the page.
@@ -92,6 +112,7 @@ export function installViewportHeight(win: ViewportWindow | null = defaultWindow
 
   return () => {
     clearTimeout(focusTimer)
+    viewportBaselines.delete(win)
     win.removeEventListener?.('focusin', focusSync)
     win.removeEventListener?.('resize', sync)
     win.removeEventListener?.('orientationchange', sync)

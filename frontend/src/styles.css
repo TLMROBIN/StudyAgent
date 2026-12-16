@@ -2686,9 +2686,15 @@ textarea {
 html[data-android-viewport="true"] {
   --student-system-bar-clearance: 72px;
 }
+html[data-android-viewport="true"][data-keyboard-open="true"],
+html[data-android-viewport="true"][data-compact-viewport="true"] {
+  --student-system-bar-clearance: 0px;
+}
 .app-root--student-chat {
   position: fixed;
-  inset: var(--app-viewport-offset-top, 0px) 0 auto;
+  top: var(--app-viewport-offset-top, 0px);
+  right: 0;
+  left: 0;
   height: var(--app-viewport-height);
   min-height: 0;
 }
@@ -2763,7 +2769,8 @@ html[data-android-viewport="true"] {
 .student-study-page .chat-primary-actions { margin-left: auto; flex: 0 0 auto; flex-wrap: nowrap; }
 .student-study-page .message-row.assistant { max-width: min(92%, 760px); }
 .student-study-page .bubble.assistant { background: transparent; border: 0; padding: 10px 0; box-shadow: none; }
-.app-sidebar .sidebar-body { min-height: 0; overflow-y: auto; gap: 12px; }
+.app-sidebar .sidebar-body { flex: 1 1 auto; min-height: 0; overflow-y: auto; gap: 12px; }
+.app-sidebar .sidebar-footer { flex: 0 0 auto; }
 .app-sidebar .nav-list > button {
   display: flex;
   align-items: center;
@@ -3877,5 +3884,89 @@ summary,
 
   .quick-guide-dialog .el-dialog__body {
     gap: 8px;
+  }
+}
+
+/* Reclaim reading height while the soft keyboard shrinks the tablet viewport, keeping formula, attachment, and send controls accessible. */
+html[data-keyboard-open="true"] .student-study-page .chat-panel {
+  padding-bottom: 8px;
+  padding-bottom: max(8px, env(safe-area-inset-bottom, 0px));
+}
+html[data-keyboard-open="true"] .chat-reading-area .chat-stream {
+  padding-bottom: 16px;
+}
+html[data-keyboard-open="true"] .app-root--student-chat .app-sidebar,
+html[data-compact-viewport="true"] .app-root--student-chat .app-sidebar {
+  padding-top: 6px;
+  padding-bottom: 6px;
+}
+html[data-compact-viewport="true"] .student-study-page .chat-panel {
+  padding: 4px 16px 6px;
+  padding-bottom: max(6px, env(safe-area-inset-bottom, 0px));
+  gap: 4px;
+}
+html[data-compact-viewport="true"] .student-study-page .study-session-header {
+  min-height: 0;
+}
+html[data-compact-viewport="true"] .student-study-page .study-session-tools .el-select__wrapper,
+html[data-compact-viewport="true"] .student-study-page .study-tool-button {
+  min-height: 32px;
+  height: 32px;
+  padding-top: 2px;
+  padding-bottom: 2px;
+}
+html[data-compact-viewport="true"] .chat-reading-area .chat-stream {
+  padding-bottom: 12px;
+}
+html[data-compact-viewport="true"] .student-study-page .chat-controls {
+  gap: 4px;
+  padding-top: 4px;
+}
+html[data-compact-viewport="true"] .student-study-page .chat-controls .el-textarea__inner {
+  height: 44px;
+  min-height: 44px !important;
+  padding: 8px 12px;
+  line-height: 1.35;
+}
+@media (min-width: 641px) {
+  html[data-compact-viewport="true"] .student-study-page .chat-controls {
+    grid-template-columns: auto minmax(0, 1fr);
+    align-items: center;
+    row-gap: 4px;
+    column-gap: 8px;
+    overflow-y: visible;
+  }
+  html[data-compact-viewport="true"] .student-study-page .chat-controls .chat-message-input,
+  html[data-compact-viewport="true"] .student-study-page .chat-controls .composer-attachment-preview,
+  html[data-compact-viewport="true"] .student-study-page .chat-controls .stream-hint {
+    grid-column: 1 / -1;
+  }
+  html[data-compact-viewport="true"] .student-study-page .chat-controls .formula-editor-actions {
+    grid-column: 1;
+    flex-wrap: nowrap;
+  }
+  html[data-compact-viewport="true"] .student-study-page .chat-controls .formula-editor-actions button {
+    min-height: 38px;
+    padding: 6px 10px;
+    font-size: 13px;
+    white-space: nowrap;
+  }
+  html[data-compact-viewport="true"] .student-study-page .chat-controls .formula-editor-actions button + button {
+    margin-left: 4px;
+  }
+  html[data-compact-viewport="true"] .student-study-page .chat-controls .chat-composer-footer {
+    grid-column: 2;
+    position: static;
+    flex-wrap: nowrap;
+    min-width: 0;
+  }
+  html[data-compact-viewport="true"] .student-study-page .chat-controls .chat-composer-footer .chat-secondary-actions {
+    margin-right: 8px;
+  }
+  html[data-compact-viewport="true"] .student-study-page .chat-controls .chat-composer-footer button {
+    min-height: 38px;
+    padding: 6px 12px;
+    font-size: 13px;
+    white-space: nowrap;
   }
 }

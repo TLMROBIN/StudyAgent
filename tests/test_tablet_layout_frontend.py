@@ -91,3 +91,35 @@ def test_user_bubbles_tone_down_role_label_with_subdued_color():
     rule = css[start:end]
     assert "color: rgba(255, 255, 255, 0.78)" in rule
     assert "display: none" not in rule
+
+
+def test_student_chat_root_avoids_inset_shorthand_for_webview83():
+    css = Path("frontend/src/styles.css").read_text()
+    start = css.index(".app-root--student-chat {")
+    end = css.index("}", start)
+    rule = css[start:end]
+
+    assert "inset:" not in rule
+    assert "top: var(--app-viewport-offset-top, 0px)" in rule
+    assert "left: 0" in rule
+    assert "right: 0" in rule
+
+
+def test_keyboard_open_clears_duplicate_android_clearance_and_keeps_composer_entries():
+    css = Path("frontend/src/styles.css").read_text()
+
+    assert 'html[data-android-viewport="true"]' in css
+    assert "--student-system-bar-clearance: 72px;" in css
+    assert 'html[data-android-viewport="true"][data-keyboard-open="true"]' in css
+    assert "--student-system-bar-clearance: 0px;" in css
+    assert 'html[data-compact-viewport="true"] .student-study-page .chat-controls .formula-editor-actions' in css
+    assert 'html[data-compact-viewport="true"] .student-study-page .chat-controls .chat-composer-footer' in css
+
+
+def test_chat_stream_preserves_follow_latest_only_on_resize():
+    source = Path("frontend/src/views/StudentChat.vue").read_text()
+
+    assert "function syncFollowLatestOnResize()" in source
+    assert "ResizeObserver" in source
+    assert "if (heightChanged && followLatest.value)" in source
+    assert "if (lastStreamClientHeight > 0 && el.clientHeight !== lastStreamClientHeight)" in source
