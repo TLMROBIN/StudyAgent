@@ -28,6 +28,8 @@ services:
       - /home/user/.cache/huggingface:/root/.cache/huggingface:ro
       - ./.omx/mineru-docker.json:/root/mineru.json:ro
     command: uvicorn backend.main:app --host 0.0.0.0 --port 8000
+    # Detached chat jobs retain their existing 900-second execution deadline.
+    stop_grace_period: 16m
     depends_on:
       - redis
       - postgres

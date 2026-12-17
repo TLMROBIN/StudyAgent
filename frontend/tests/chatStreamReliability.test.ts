@@ -20,7 +20,8 @@ try {
   await assert.rejects(streamChat(payload, () => {}, { retryAttempts: 2, retryDelayMs: 1 }), { message: failure })
   assert.equal(calls, 1, 'model failure must not trigger an automatic retry')
 
-  globalThis.fetch = async (_url, options) => {
+  globalThis.fetch = async (url, options) => {
+    assert.equal(url, '/api/chat/stream/retry')
     assert.equal((options?.body as FormData).get('retry_of'), 'previous-request')
     assert.equal((options?.body as FormData).get('retry_image_message_id'), '42')
     assert.equal((options?.body as FormData).get('image'), null)
@@ -30,6 +31,20 @@ try {
   }
   await assert.rejects(streamChat({ ...payload, retry_of: 'previous-request', retry_image_message_id: 42 }, () => {}), (error) =>
     error instanceof StreamResponseError && error.code === 'upstream_busy' && error.retryAllowed)
+
+  for (const status of [405, 503]) {
+    const attempts: string[] = []
+    globalThis.fetch = async (url, options) => {
+      attempts.push(`${options?.method} ${url}`)
+      return Response.json({
+        detail: status === 503 ? { code: 'chat_queue_admission_refused', message: '暂时排满' } : 'Method Not Allowed',
+      }, { status })
+    }
+    await assert.rejects(streamChat({ ...payload, retry_of: 'previous-request' }, () => {}), (error) =>
+      error instanceof StreamResponseError && error.status === status
+      && (status !== 503 || error.code === 'chat_queue_admission_refused'))
+    assert.deepEqual(attempts, ['POST /api/chat/stream/retry'])
+  }
 
   globalThis.fetch = async () => new Response(
     'event: error\ndata: {"code":"upstream_connection_failed","message":"连接中断","retry_allowed":true}\n\n',

@@ -3675,6 +3675,47 @@ def test_student_archive_preserves_history_and_can_be_restored():
     assert client.get('/api/chat/history').json()[0]['is_archived'] is False
 
 
+def test_student_history_summary_matches_titles_and_visibility():
+    from datetime import UTC, datetime
+
+    factory = _build_session_factory()
+    student, other = _create_student(factory), _create_student(factory)
+    client = _build_chat_test_client(factory, student)
+    with factory() as db:
+        active = Conversation(student_id=student.id, subject="物理")
+        archived = Conversation(student_id=student.id, subject="数学", is_archived=True, is_pinned=True)
+        empty = Conversation(student_id=student.id, subject="化学")
+        db.add_all([
+            active, archived, empty,
+            Conversation(student_id=student.id, subject="数学", deleted_by_student_at=datetime.now(UTC)),
+            Conversation(student_id=other.id, subject="物理"),
+        ])
+        db.flush()
+        db.add_all([
+            Message(conversation_id=conv.id, role=role, content=content, delivery_status=status)
+            for conv, role, content, status in (
+                (active, MessageRole.USER, "拦截原文", "blocked"),
+                (active, MessageRole.USER, "失败原文", "failed"),
+                (active, MessageRole.USER, "\t\u3000", "completed"),
+                (active, MessageRole.USER, "[图片提问]", "completed"),
+                (active, MessageRole.USER, "后续问题", "completed"),
+                (archived, MessageRole.ASSISTANT, "助手正文", "completed"),
+            )
+        ])
+        db.commit()
+
+    for params, topics in (
+        ({}, {"物理图片答疑", "化学答疑"}),
+        ({"include_archived": True}, {"数学答疑", "物理图片答疑", "化学答疑"}),
+    ):
+        full = client.get("/api/chat/history", params=params).json()
+        summary = client.get("/api/chat/history", params={**params, "summary": True}).json()
+        assert summary == [{key: value for key, value in item.items() if key not in {"messages", "incentive"}} for item in full]
+        assert {item["topic"] for item in summary} == topics
+        if params:
+            assert summary[0]["is_pinned"] and summary[0]["is_archived"]
+
+
 def test_active_conversation_limit_and_archived_read_only():
     factory = _build_session_factory()
     student = _create_student(factory)

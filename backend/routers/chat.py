@@ -36,7 +36,9 @@ from backend.models.conversation import (
     Message,
     MessageRole,
     normalize_conversation_seed,
+    summarize_conversation_topic,
 )
+from backend.models.llm_account import LLMProviderAccount
 from backend.models.llm_model import LLMModelConfig, QuotaBillingMode
 from backend.models.llm_usage import LLMUsageEvent
 from backend.models.knowledge import DocumentStatus, KnowledgeChunk, KnowledgeDocument, ResourceType
@@ -49,6 +51,7 @@ from backend.models.schemas import (
     ChatRequest,
     ChatRetryCheck,
     ConversationRead,
+    ConversationSummaryRead,
     PinConversationRequest,
     ArchiveConversationRequest,
     QuestionRecommendationRead,
@@ -1024,6 +1027,7 @@ def _instant_stream(
     guidance_stage: str,
     content: str,
     request: Request,
+    user_message_id: int | None = None,
     context_chunks: int = 0,
     assets: list[dict[str, Any]] | None = None,
     suggested_replies: list[str] | None = None,
@@ -1040,6 +1044,7 @@ def _instant_stream(
                 {
                     "conversation_id": conversation_id,
                     "guidance_stage": guidance_stage,
+                    **({"user_message_id": user_message_id} if user_message_id is not None else {}),
                     "queue_waiting_before": 0,
                     "context_chunks": context_chunks,
                     "request_id": getattr(request.state, "request_id", None),
@@ -1860,14 +1865,14 @@ def _build_image_grounded_fallback(
     return f"我识别到这张{subject}题图里主要有：{summary}\n\n{fallback_text}"
 
 
-def _chat_model_read_from_config(db: DbSession, current_user: User, model: LLMModelConfig) -> ChatModelOptionRead:
+def _chat_model_read_from_config(db: DbSession, current_user: User, model: LLMModelConfig, supports_reasoning: bool) -> ChatModelOptionRead:
     policy = model.quota_policy
     snapshot = llm_quota_service.quota_snapshot_for_user(db=db, user=current_user, model_config=model)
     return ChatModelOptionRead(
         key=model.model_key,
         name=model.display_name,
         description=model.description,
-        supports_deep_reasoning=llm_service.supports_deep_reasoning(model.model_key),
+        supports_deep_reasoning=supports_reasoning,
         billing_mode=(policy.billing_mode.value if policy else QuotaBillingMode.FREE_LOCAL.value),
         quota=ChatModelQuotaRead(**snapshot.__dict__),
     )
@@ -1877,12 +1882,20 @@ def _chat_model_read_from_config(db: DbSession, current_user: User, model: LLMMo
 def list_chat_models(db: DbSession, current_user: CurrentUser) -> list[ChatModelOptionRead]:
     configured = db.scalars(
         select(LLMModelConfig)
-        .options(selectinload(LLMModelConfig.quota_policy))
+        .options(
+            selectinload(LLMModelConfig.quota_policy),
+            selectinload(LLMModelConfig.provider_account).load_only(
+                LLMProviderAccount.provider_name, LLMProviderAccount.is_enabled,
+            ),
+        )
         .where(LLMModelConfig.is_enabled.is_(True), LLMModelConfig.capability_text.is_(True))
         .order_by(LLMModelConfig.is_primary.desc(), LLMModelConfig.sort_order.asc(), LLMModelConfig.id.asc())
     ).all()
     if configured:
-        return [_chat_model_read_from_config(db, current_user, item) for item in configured]
+        return [
+            _chat_model_read_from_config(db, current_user, model, supports_reasoning)
+            for model, supports_reasoning in zip(configured, llm_service.chat_menu_reasoning(configured), strict=True)
+        ]
     return [
         ChatModelOptionRead(
             **item,
@@ -1927,18 +1940,48 @@ def list_chat_subjects(db: DbSession, current_user: CurrentUser) -> list[ChatSub
     ]
 
 
-@router.get("/history", response_model=list[ConversationRead])
-def list_conversations(db: DbSession, current_user: CurrentUser, include_archived: bool = False) -> list[ConversationRead]:
+@router.get("/history", response_model=list[ConversationRead | ConversationSummaryRead])
+def list_conversations(
+    db: DbSession, current_user: CurrentUser, include_archived: bool = False, summary: bool = False,
+) -> list[ConversationRead | ConversationSummaryRead]:
     query = (
         select(Conversation)
-        .options(_history_message_load_option())
         .where(Conversation.student_id == current_user.id, Conversation.deleted_by_student_at.is_(None))
         .order_by(Conversation.is_pinned.desc(), func.coalesce(Conversation.last_message_at, Conversation.created_at).desc(), Conversation.id.desc())
     )
     if not include_archived:
         query = query.where(Conversation.is_archived.is_(False))
-    conversations = db.scalars(query).all()
-    return [_student_conversation_read(item) for item in conversations]
+    if summary:
+        # Match Python str.strip(), including full-width whitespace in older questions.
+        whitespace = "".join(chr(code) for code in (
+            *range(9, 14), *range(28, 33), 0x85, 0xA0, 0x1680,
+            *range(0x2000, 0x200B), 0x2028, 0x2029, 0x202F, 0x205F, 0x3000,
+        ))
+        trim = func.trim if db.get_bind().dialect.name == "sqlite" else func.btrim
+        seed = (
+            select(Message.content)
+            .where(
+                Message.conversation_id == Conversation.id,
+                Message.role == MessageRole.USER,
+                Message.delivery_status == "completed",
+                trim(Message.content, whitespace) != "",
+            )
+            .order_by(Message.id)
+            .limit(1)
+            .scalar_subquery()
+        )
+        fields = tuple(field for field in ConversationSummaryRead.model_fields if field != "topic")
+        summaries = query.with_only_columns(
+            *(getattr(Conversation, field) for field in fields), seed.label("seed"),
+        )
+        return [
+            ConversationSummaryRead(
+                **{field: row[field] for field in fields},
+                topic=summarize_conversation_topic(row.subject, row.seed),
+            )
+            for row in db.execute(summaries).mappings()
+        ]
+    return [_student_conversation_read(item) for item in db.scalars(query.options(_history_message_load_option()))]
 
 
 @router.patch("/{conversation_id}/archive", response_model=ConversationRead)
@@ -2150,8 +2193,10 @@ def _chat_attempt(db: DbSession, user_id: int, request_id: str) -> ChatRequestAt
     ))
 
 
-def _replay_persisted_chat(db: DbSession, request: Request, attempt: ChatRequestAttempt) -> StreamingResponse | None:
-    if attempt.status != "completed" or not attempt.assistant_message_id or not attempt.user_message_id:
+def _replay_persisted_chat(
+    db: DbSession, request: Request, attempt: ChatRequestAttempt, request_id: str,
+) -> StreamingResponse | None:
+    if attempt.status not in {"completed", "running"} or not attempt.assistant_message_id or not attempt.user_message_id:
         return None
     user_message = db.get(Message, attempt.user_message_id)
     assistant = db.get(Message, attempt.assistant_message_id)
@@ -2159,13 +2204,25 @@ def _replay_persisted_chat(db: DbSession, request: Request, attempt: ChatRequest
         user_message is None or assistant is None
         or user_message.role != MessageRole.USER or assistant.role != MessageRole.ASSISTANT
         or assistant.conversation_id != user_message.conversation_id
+        or assistant.turn_index != user_message.turn_index
     ):
         return None
     conversation = db.get(Conversation, user_message.conversation_id)
     if conversation is None or conversation.student_id != attempt.user_id or conversation.deleted_by_student_at is not None:
         return None
+    if attempt.status == "running":
+        if user_message.delivery_status != "completed" or assistant.delivery_status != "completed":
+            return None
+        replay = request_replay_service.load(user_id=attempt.user_id, request_id=request_id)
+        if (
+            replay is None or replay.status != "completed"
+            or replay.conversation_id != conversation.id or replay.turn_index != user_message.turn_index
+            or replay.final_content != assistant.content
+        ):
+            return None
     return StreamingResponse(_instant_stream(
         conversation_id=conversation.id,
+        user_message_id=user_message.id,
         guidance_stage=assistant.guidance_stage.value,
         content=assistant.content,
         assets=list(assistant.assets or []),
@@ -2238,9 +2295,12 @@ def check_chat_retry(request_id: str, draft: ChatRetryCheck, db: DbSession, curr
 
 
 @router.post("/stream")
+@router.post("/stream/retry")
 async def stream_chat_endpoint(request: Request, db: DbSession, current_user: CurrentUser):
     ensure_chat_allowed(current_user)
     payload, image_upload = await _parse_stream_request_payload(request)
+    if request.scope.get("path", "").endswith("/stream/retry") and not payload.retry_of:
+        raise HTTPException(422, "重试需要原请求 ID。")
     if payload.retry_of and (
         not payload.request_id or payload.request_id == payload.retry_of or not payload.conversation_id
         or payload.conversation_id < 1 or payload.edit_message_id or image_upload
@@ -2312,7 +2372,7 @@ async def stream_chat_endpoint(request: Request, db: DbSession, current_user: Cu
                 if existing is not None:
                     if existing.fingerprint != fingerprint:
                         raise HTTPException(409, "Request id already used with different payload")
-                    response = _replay_persisted_chat(task_db, background_request, existing)
+                    response = _replay_persisted_chat(task_db, background_request, existing, payload.request_id)
                     if response is None:
                         raise HTTPException(409, {
                             "code": "chat_replay_unavailable", "message": "原请求已无法续接，请先查看学习记录。",
@@ -2324,8 +2384,13 @@ async def stream_chat_endpoint(request: Request, db: DbSession, current_user: Cu
                         response = await stream_chat(
                             chat_payload, task_db, user, background_request, image_upload=task_image,
                         )
-                    except HTTPException:
-                        attempt.status = "failed"
+                    except HTTPException as exc:
+                        # Only the early queue check can certify that no turn, model call
+                        # or reservation was made. A late queue error keeps its attempt.
+                        if isinstance(exc, _ChatQueueAdmissionRefused):
+                            task_db.delete(attempt)
+                        else:
+                            attempt.status = "failed"
                         task_db.commit()
                         raise
         except BaseException:
@@ -2391,7 +2456,7 @@ async def resume_chat_request(request_id: str, request: Request, db: DbSession, 
     except HTTPException as exc:
         attempt = _chat_attempt(db, current_user.id, request_id)
         if attempt is not None:
-            response = _replay_persisted_chat(db, request, attempt)
+            response = _replay_persisted_chat(db, request, attempt, request_id)
             if response is not None:
                 return response
             if attempt.status != "completed":
@@ -2459,6 +2524,14 @@ async def _await_image_understanding(request: Request, **kwargs) -> ImageUnderst
         with CancelScope(shield=True):
             with suppress(asyncio.CancelledError, Exception):
                 await task
+
+
+class _ChatQueueAdmissionRefused(HTTPException):
+    def __init__(self) -> None:
+        super().__init__(503, {
+            "code": "chat_queue_admission_refused",
+            "message": "当前排队人数较多，请稍后重试",
+        })
 
 
 async def _stream_chat(
@@ -2599,7 +2672,7 @@ async def _stream_chat(
     try:
         queue_service.ensure_available()
     except QueueFullError as exc:
-        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail="当前排队人数较多，请稍后重试") from exc
+        raise _ChatQueueAdmissionRefused() from exc
 
     if conversation is None and payload.conversation_id:
         conversation = _ensure_conversation(db, current_user.id, payload)
@@ -3803,6 +3876,47 @@ async def _stream_chat(
             ticket_released = True
             llm_queue_depth.set(queue_service.waiting)
 
+        def settle_usage() -> None:
+            nonlocal usage_recorded
+            if quota_reservation is not None and provider_stream_started and not usage_recorded:
+                usage_recorded = True
+                if quota_usage is not None:
+                    llm_quota_service.reconcile(
+                        db=db,
+                        reservation=quota_reservation,
+                        prompt_tokens=quota_usage.prompt_tokens,
+                        completion_tokens=quota_usage.completion_tokens,
+                        total_tokens=quota_usage.total_tokens,
+                        reasoning_tokens=quota_usage.reasoning_tokens,
+                        prompt_cache_hit_tokens=quota_usage.prompt_cache_hit_tokens,
+                        prompt_cache_miss_tokens=quota_usage.prompt_cache_miss_tokens,
+                        source="provider_usage",
+                        estimated=False,
+                        user_id=current_user.id,
+                        conversation_id=conversation.id,
+                        message_id=assistant_message_id,
+                        request_id=payload.request_id,
+                    )
+                else:
+                    llm_quota_service.reconcile(
+                        db=db,
+                        reservation=quota_reservation,
+                        total_tokens=quota_reservation.reserved_amount
+                        if quota_reservation.billing_mode == QuotaBillingMode.TOKEN_USAGE
+                        else 0,
+                        source="local_estimate"
+                        if quota_reservation.billing_mode == QuotaBillingMode.TOKEN_USAGE
+                        else "request_count",
+                        estimated=quota_reservation.billing_mode == QuotaBillingMode.TOKEN_USAGE,
+                        user_id=current_user.id,
+                        conversation_id=conversation.id,
+                        message_id=assistant_message_id,
+                        request_id=payload.request_id,
+                    )
+            elif quota_reservation is not None and not usage_recorded:
+                usage_recorded = True
+                llm_quota_service.release(quota_reservation)
+
         try:
             yield _sse_event(
                 "meta",
@@ -4063,8 +4177,6 @@ async def _stream_chat(
                     db.add(assistant_message)
                     db.flush()
                     assistant_message_id = assistant_message.id
-                    if chat_attempt is not None:
-                        chat_attempt.assistant_message_id = assistant_message_id
                     incentive_grant = _record_turn_incentives(
                         db,
                         student_id=current_user.id,
@@ -4078,7 +4190,19 @@ async def _stream_chat(
                         llm_quality=quality_filter.signal if quality_filter is not None else None,
                     )
                     guidance_stage_total.labels(stage=prompt.stage.value).inc()
-                db.commit()
+                if chat_attempt is not None:
+                    chat_attempt.assistant_message_id = assistant_message_id
+                    chat_attempt.status = "completed"
+                try:
+                    _update_user_message_delivery_status(
+                        db, getattr(request.state, "chat_user_message_id", None), "completed", None,
+                    )
+                    settle_usage()
+                    db.commit()
+                except Exception:
+                    db.rollback()
+                    emitted_text = ""
+                    raise
                 turn_persisted = True
                 chat_body_completed_seconds.observe(perf_counter() - started)
                 yield _sse_event("done", {
@@ -4187,44 +4311,8 @@ async def _stream_chat(
                             "subject": subject,
                         },
                     )
-                if quota_reservation is not None and provider_stream_started and not usage_recorded:
-                    usage_recorded = True
-                    if quota_usage is not None:
-                        llm_quota_service.reconcile(
-                            db=db,
-                            reservation=quota_reservation,
-                            prompt_tokens=quota_usage.prompt_tokens,
-                            completion_tokens=quota_usage.completion_tokens,
-                            total_tokens=quota_usage.total_tokens,
-                            reasoning_tokens=quota_usage.reasoning_tokens,
-                            prompt_cache_hit_tokens=quota_usage.prompt_cache_hit_tokens,
-                            prompt_cache_miss_tokens=quota_usage.prompt_cache_miss_tokens,
-                            source="provider_usage",
-                            estimated=False,
-                            user_id=current_user.id,
-                            conversation_id=conversation.id,
-                            message_id=assistant_message_id,
-                            request_id=payload.request_id,
-                        )
-                    else:
-                        llm_quota_service.reconcile(
-                            db=db,
-                            reservation=quota_reservation,
-                            total_tokens=quota_reservation.reserved_amount
-                            if quota_reservation.billing_mode == QuotaBillingMode.TOKEN_USAGE
-                            else 0,
-                            source="local_estimate"
-                            if quota_reservation.billing_mode == QuotaBillingMode.TOKEN_USAGE
-                            else "request_count",
-                            estimated=quota_reservation.billing_mode == QuotaBillingMode.TOKEN_USAGE,
-                            user_id=current_user.id,
-                            conversation_id=conversation.id,
-                            message_id=assistant_message_id,
-                            request_id=payload.request_id,
-                        )
-                elif quota_reservation is not None and not provider_stream_started:
-                    llm_quota_service.release(quota_reservation)
-                if emitted_text:
+                settle_usage()
+                if emitted_text and (should_send_done or turn_persisted or disconnected):
                     if should_send_done and cache_lookup.cache_key and not has_image_turn:
                         question_cache_service.store_answer(cache_lookup.cache_key, emitted_text)
                     if payload.request_id:
@@ -4252,6 +4340,23 @@ async def _stream_chat(
     return StreamingResponse(event_stream(), media_type="text/event-stream")
 
 
+def _update_user_message_delivery_status(
+    db: Session, message_id: int | None, delivery_status: str, failure_reason: str | None,
+) -> None:
+    if message_id is None:
+        return
+    user_message = db.get(Message, message_id)
+    # A done frame must never resurrect a blocked turn.
+    if (
+        user_message is None
+        or user_message.role != MessageRole.USER
+        or user_message.delivery_status in {"completed", BLOCKED_DELIVERY_STATUS}
+    ):
+        return
+    user_message.delivery_status = delivery_status
+    user_message.failure_reason = None if delivery_status == "completed" else (failure_reason or delivery_status)[:500]
+
+
 def _set_user_message_delivery_status(
     db: DbSession,
     *,
@@ -4262,17 +4367,7 @@ def _set_user_message_delivery_status(
     if message_id is None:
         return
     try:
-        user_message = db.get(Message, message_id)
-        # completed / blocked 都是终态：兜底的"流以 done 结束即成功"不能把被拦下的回合复活。
-        if (
-            user_message is None
-            or user_message.role != MessageRole.USER
-            or user_message.delivery_status in {"completed", BLOCKED_DELIVERY_STATUS}
-        ):
-            return
-        user_message.delivery_status = delivery_status
-        user_message.failure_reason = None if delivery_status == "completed" else (failure_reason or delivery_status)[:500]
-        db.add(user_message)
+        _update_user_message_delivery_status(db, message_id, delivery_status, failure_reason)
         db.commit()
     except Exception:
         db.rollback()
@@ -4372,9 +4467,17 @@ async def stream_chat(
             async for frame in original_iterator:
                 frame_text = frame.decode("utf-8") if isinstance(frame, bytes) else frame
                 observe_topic_frame(attempt, frame_text)
-                if "event: done" in frame_text and delivery_status is None:
+                if frame_text.startswith("event: done\n") and delivery_status is None:
+                    persisted_attempt = getattr(request.state, "chat_attempt", None)
+                    if persisted_attempt is None or persisted_attempt.status != "completed":
+                        _update_user_message_delivery_status(
+                            db, getattr(request.state, "chat_user_message_id", None), "completed", None,
+                        )
+                        if persisted_attempt is not None:
+                            persisted_attempt.status = "completed"
+                        db.commit()
                     delivery_status = "completed"
-                elif "event: error" in frame_text and delivery_status is None:
+                elif frame_text.startswith("event: error\n") and delivery_status is None:
                     delivery_status = "failed"
                     try:
                         failure_reason = json.loads(frame_text.split("data: ", 1)[1].splitlines()[0]).get("message")
@@ -4403,12 +4506,13 @@ async def stream_chat(
             raise
         finally:
             finish_topic_audit(attempt, delivery_status or "cancelled")
-            _set_user_message_delivery_status(
-                db,
-                message_id=getattr(request.state, "chat_user_message_id", None),
-                delivery_status=delivery_status or "cancelled",
-                failure_reason=failure_reason or "连接已关闭",
-            )
+            if delivery_status != "completed":
+                _set_user_message_delivery_status(
+                    db,
+                    message_id=getattr(request.state, "chat_user_message_id", None),
+                    delivery_status=delivery_status or "cancelled",
+                    failure_reason=failure_reason or "连接已关闭",
+                )
             try:
                 await original_iterator.aclose()
             finally:

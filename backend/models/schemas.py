@@ -202,7 +202,7 @@ class IncentiveGrantRead(BaseModel):
     streak: int = 0
 
 
-class ConversationRead(BaseModel):
+class ConversationSummaryRead(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
     id: int
@@ -215,6 +215,9 @@ class ConversationRead(BaseModel):
     is_archived: bool = False
     is_pinned: bool = False
     last_message_at: datetime | None = None
+
+
+class ConversationRead(ConversationSummaryRead):
     messages: list[MessageRead] = []
     incentive: IncentiveGrantRead | None = None
 

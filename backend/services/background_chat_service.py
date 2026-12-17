@@ -100,10 +100,11 @@ class BackgroundChatService:
             job.changed.set()
         return job
 
-    async def shutdown(self) -> None:
+    async def shutdown(self, *, drain: bool = False) -> None:
         tasks = [job.task for job in self.jobs.values() if job.task and not job.task.done()]
-        for task in tasks:
-            task.cancel()
+        if not drain:
+            for task in tasks:
+                task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
 
     def start(
@@ -122,7 +123,7 @@ class BackgroundChatService:
             if not (
                 isinstance(failure, HTTPException)
                 and isinstance(failure.detail, dict)
-                and failure.detail.get("code") == "topic_classifier_unavailable"
+                and failure.detail.get("code") in {"topic_classifier_unavailable", "chat_queue_admission_refused"}
             ):
                 return existing
             del self.jobs[key]
@@ -149,26 +150,32 @@ class BackgroundChatService:
         job.ready.add_done_callback(lambda future: None if future.cancelled() else future.exception())
 
         async def run() -> None:
+            body_completed = False
             try:
                 async with asyncio.timeout(self.timeout_seconds):
                     response = await produce()
                     job.ready.set_result(None)
                     async for frame in response.body_iterator:
                         job.frames.append(frame)
+                        body_completed = body_completed or (
+                            frame.startswith("event: done\n") if isinstance(frame, str)
+                            else frame.startswith(b"event: done\n")
+                        )
                         job.changed.set()
             except asyncio.CancelledError:
                 if not job.ready.done():
                     job.ready.set_exception(HTTPException(409, "本次生成已停止"))
-                else:
+                elif not body_completed:
                     job.frames.append('event: error\ndata: {"message":"本次生成已停止"}\n\n')
             except Exception as exc:
                 if not job.ready.done():
                     job.ready.set_exception(exc)
                 else:
                     logger.exception("Background chat generation failed")
-                    job.frames.append("event: error\ndata: " + json.dumps(
-                        {"message": "模型调用失败，请联系管理员老师或稍后再试。"}, ensure_ascii=False,
-                    ) + "\n\n")
+                    if not body_completed:
+                        job.frames.append("event: error\ndata: " + json.dumps(
+                            {"message": "模型调用失败，请联系管理员老师或稍后再试。"}, ensure_ascii=False,
+                        ) + "\n\n")
             finally:
                 job.finished_at = monotonic()
                 job.changed.set()

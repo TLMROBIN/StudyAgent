@@ -731,7 +731,8 @@ function streamResponseError(payload: string, status: number): StreamResponseErr
         && detail.active_request_id.length > 0 && detail.active_request_id.length <= 64) {
         return new ChatGenerationInProgressError(message, detail.active_request_id)
       }
-      if (detail?.code === 'llm_quota_exhausted' || detail?.code === 'llm_quota_unavailable') {
+      if (detail?.code === 'llm_quota_exhausted' || detail?.code === 'llm_quota_unavailable'
+        || detail?.code === 'chat_queue_admission_refused') {
         return new StreamResponseError(message, status, detail.code)
       }
     } catch {
@@ -768,7 +769,7 @@ export async function streamChat(
       const resumeRequestId = options.resumeRequestId || (attempt > 0 ? requestId : undefined)
       const response = await fetch(resumeRequestId
         ? `${apiBase}/chat/stream/${encodeURIComponent(resumeRequestId)}`
-        : `${apiBase}/chat/stream`, {
+        : `${apiBase}/chat/stream${nextPayload.retry_of ? '/retry' : ''}`, {
         method: resumeRequestId ? 'GET' : 'POST',
         signal: options.signal,
         headers: {

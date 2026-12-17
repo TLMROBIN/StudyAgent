@@ -781,7 +781,7 @@ function handleMessageInputFocus() {
 }
 
 async function loadConversations() {
-  const { data } = await api.get<ConversationSummary[]>('/chat/history', { params: { include_archived: true } })
+  const { data } = await api.get<ConversationSummary[]>('/chat/history', { params: { include_archived: true, summary: true } })
   conversations.value = data
   if (currentConversationId.value) {
     currentConversationResolved.value = Boolean(
@@ -2310,6 +2310,8 @@ async function runMessage(
     console.error(error)
     // A lost connection keeps its pointer so reopening can attach again.
     const status = requestStatus(error)
+    const retryAdmissionRefused = Boolean(retry && error instanceof StreamResponseError
+      && error.code === 'chat_queue_admission_refused')
     const resumeUnavailable = error instanceof StreamResponseError && error.code === 'chat_resume_not_found'
     const outcomeUnknown = resumeUnavailable || status === null || status === 408 || status === 502 || status === 504
     if (status !== null) {
@@ -2337,7 +2339,9 @@ async function runMessage(
       )
     }
     if (!revision && !generationConflict && (pending.userMessageId || recovery || outcomeUnknown)) {
-      rememberDraftSubmission(buildDraftStorageKey(), pending)
+      rememberDraftSubmission(buildDraftStorageKey(), retryAdmissionRefused && retry
+        ? { ...pending, requestId: retry.requestId }
+        : pending)
     }
     if (image && !pendingImageFile.value && (!revision || (!generationConflict && !draftText.trim()))) {
       updatePendingImage(image, false, pending.userMessageId ?? 0)
@@ -2371,6 +2375,9 @@ async function runMessage(
       showChatBanNotice(banMessage)
       void authStore.fetchProfile().catch((profileError) => console.error(profileError))
       return
+    }
+    if (retryAdmissionRefused && retry?.userMessageId) {
+      retryMessageId.value = retry.userMessageId
     }
     const failedUser = messages.value[pending.historyLength]
     if (failedUser?.role === 'user') {

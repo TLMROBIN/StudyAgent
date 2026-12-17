@@ -359,3 +359,19 @@ bash scripts/post_deploy_check.sh
 2. 后端改为更明确的多 worker / 进程管理策略
 3. 增加数据备份脚本
 4. 增加正式试运行环境的并发基线报告
+
+### 答疑协议与前端切换（63）
+
+1. 发布前保存 63 线上 backend 的实际 SHA、Nginx 镜像 ID、静态根目录和网关目标。验证备份可读，保留 SQLite、Redis、题图原文件及当前 Nginx 镜像。此次数据库结构与 `fec0aca` 相同，回退应用时保留尝试和用量表。
+2. 从新镜像和当前在线镜像分别提取完整的 `/usr/share/nginx/html`。以两个镜像各自为基础构建前进和回退镜像，两次都使用同一个资源合并目录。若仍有较早的在线页面，也加入其静态根目录。候选镜像各自保留自己的 `index.html`。示例中的镜像标签取自验收清单。
+
+   ```bash
+   python3 scripts/stage_studyagent_nginx_assets.py "$asset_context" "$new_html" "$old_html"
+   docker build --build-arg FRONTEND_IMAGE="$new_image" -t "$switch_image" "$asset_context"
+   docker build --build-arg FRONTEND_IMAGE="$old_image" -t "$rollback_image" "$asset_context"
+   ```
+
+   两个镜像在独立端口验证 `/studyagent/login` 的 `no-store`、新旧页面延迟加载的 JS/CSS、MIME、长期缓存头和原包哈希，并用 Nginx worker 身份检查文件可读、目录可遍历。切换时用明确指定镜像的 Compose override。同一 URL 对应不同字节时脚本会中止，先查构建产物来源。
+3. 在仍运行旧代码时，通过现有网关热加载临时准入规则，只暂停发往 `/api/chat/stream` 和 `/api/chat/stream/retry` 的新 POST（含 `/studyagent` 前缀），为新请求返回 503。保留已有连接和 GET 续接。确认 63 转发入口均受准入规则覆盖。从旧网关 worker 已排空且最后一个 POST 已离开代理时起，给旧 backend 的后台作业完整的 900 秒执行窗口，期间继续供应原页面与静态文件。旧实例会在 shutdown 时主动取消脱离页面的剩余作业，不能单凭 SSE 连接数为零就立即重启。
+4. 保持准入规则，排空后先停旧 backend，再切换 backend，随后切换 Nginx 到含两版资源的镜像。容器绑定宿主机代码目录，准备候选时使用独立 checkout。若最终要更新正被 worker 挂载的 checkout，先确认 Celery 活动任务结束，再停 worker、切换并启动。候选 backend 的 Docker 停机宽限为 16 分钟，应用退出时等后台作业收尾。按实际配置确认监听、worker、API health、OpenAPI、内网和网关登录。确认双远端和服务器 SHA 后，执行 `REQUIRE_REMOTE_HEAD_MATCH=1 bash scripts/studyagent_deploy_verify.sh`，再解除准入规则并验证普通答疑、原题图重试、旧页续接及一次计量。
+5. 回退同样先暂停新 POST、排空，再切换 backend 和包含双版本资产的回退镜像。优先选择保留当前兼容修复的候选，仅撤销引发故障的改动。若整体回到 `fec0aca` 或 `fae3d07`，已打开的新页面用独立路径提交重试时会被旧后端拒绝，可提示刷新页面。两者都理解旧页面的原重试字段。回退到显式重试协议之前的版本时，旧页面仍会向通用流接口提交带重试字段的请求。必须保留可识别并拒绝这些请求的兼容入口；验证前继续暂停新 POST，禁止直接恢复通用流流量。

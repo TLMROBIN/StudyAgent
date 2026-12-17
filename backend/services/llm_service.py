@@ -8,7 +8,7 @@ import json
 import logging
 import re
 from time import monotonic
-from typing import AsyncIterator, Literal
+from typing import TYPE_CHECKING, AsyncIterator, Literal
 
 import httpx
 from anyio import CancelScope
@@ -21,6 +21,9 @@ from backend.services.metrics_service import (
     llm_stream_provider_failure_total,
 )
 from backend.subjects import DIRECT_IMAGE_SUBJECT_GUIDANCE
+
+if TYPE_CHECKING:
+    from backend.models.llm_model import LLMModelConfig
 
 logger = logging.getLogger(__name__)
 
@@ -352,6 +355,22 @@ class LLMService:
             return False
         return bool(providers and self._interactive_text_options(providers[0], deep_reasoning=True))
 
+    def chat_menu_reasoning(self, models: list[LLMModelConfig]) -> list[bool]:
+        # Capability depends on the first candidate only. An enabled selected
+        # account wins; an unavailable account falls back to the runtime list.
+        runtime_providers = None
+        result = []
+        for model in models:
+            account = model.provider_account
+            if account and account.is_enabled:
+                options = self._model_reasoning_options(account.provider_name, model.provider_model, deep_reasoning=True)
+            else:
+                if runtime_providers is None:
+                    runtime_providers = self._runtime_providers()
+                options = runtime_providers and self._interactive_text_options(runtime_providers[0], deep_reasoning=True)
+            result.append(bool(options))
+        return result
+
     async def chat_model_statuses(self, *, force_refresh: bool = False) -> list[dict[str, str]]:
         statuses: list[dict[str, str]] = []
         for option in self.chat_model_options():
@@ -466,7 +485,6 @@ class LLMService:
     def _database_chat_model_options(self) -> list[dict[str, str]]:
         try:
             from sqlalchemy import select
-            from sqlalchemy.orm import selectinload
 
             from backend.models.llm_model import LLMModelConfig
 
@@ -474,7 +492,6 @@ class LLMService:
             try:
                 rows = session.scalars(
                     select(LLMModelConfig)
-                    .options(selectinload(LLMModelConfig.quota_policy))
                     .where(LLMModelConfig.is_enabled.is_(True), LLMModelConfig.capability_text.is_(True))
                     .order_by(LLMModelConfig.is_primary.desc(), LLMModelConfig.sort_order.asc(), LLMModelConfig.id.asc())
                 ).all()
@@ -1212,12 +1229,16 @@ class LLMService:
 
     @staticmethod
     def _interactive_text_options(provider: ProviderState, *, deep_reasoning: bool = False) -> dict:
+        return LLMService._model_reasoning_options(provider.name, provider.model, deep_reasoning=deep_reasoning)
+
+    @staticmethod
+    def _model_reasoning_options(provider_name: str, model: str, *, deep_reasoning: bool) -> dict:
         # These deployed models otherwise spend the short answer budget on
         # hidden reasoning before giving the student any visible guidance.
-        if provider.model.lower() == "minimax-m3.1-flash":
+        if model.lower() == "minimax-m3.1-flash":
             return {"reasoning_effort": "high" if deep_reasoning else "low"}
-        if provider.model.lower() == "deepseek-v4-flash" or (
-            provider.name == "302ai" and provider.model.lower() == "glm-5.3-flash"
+        if model.lower() == "deepseek-v4-flash" or (
+            provider_name == "302ai" and model.lower() == "glm-5.3-flash"
         ):
             return {"thinking": {"type": "enabled" if deep_reasoning else "disabled"}}
         return {}

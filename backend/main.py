@@ -93,7 +93,7 @@ async def lifespan(_: FastAPI):
         warmup_task.cancel()
         ocr_warmup_task.cancel()
         from backend.services.background_chat_service import background_chat_service
-        await background_chat_service.shutdown()
+        await background_chat_service.shutdown(drain=True)
         try:
             stop_paddleocr_worker()
         finally:

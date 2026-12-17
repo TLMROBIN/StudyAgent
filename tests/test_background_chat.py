@@ -81,6 +81,33 @@ def test_explicit_stop_and_shutdown_release_producer():
     asyncio.run(scenario())
 
 
+def test_shutdown_drains_a_detached_job_when_requested():
+    async def scenario():
+        service = BackgroundChatService()
+        finish = asyncio.Event()
+
+        async def produce():
+            async def frames():
+                yield "meta"
+                await finish.wait()
+                yield "done"
+
+            return StreamingResponse(frames())
+
+        job = service.start(1, "request", "same", produce)
+        viewer = job.subscribe()
+        assert await anext(viewer) == "meta"
+        await viewer.aclose()
+        drain = asyncio.create_task(service.shutdown(drain=True))
+        await asyncio.sleep(0)
+        assert not drain.done()
+        finish.set()
+        await asyncio.wait_for(drain, 1)
+        assert job.frames == ["meta", "done"]
+
+    asyncio.run(scenario())
+
+
 def test_stop_before_post_prevents_late_generation():
     async def scenario():
         service = BackgroundChatService()
@@ -653,6 +680,22 @@ def test_explicit_retry_requires_confirmed_rejection_and_reuses_question(monkeyp
             assert len(db.scalars(select(Message)).all()) == 1
             assert not db.scalars(select(LLMUsageEvent)).all()
 
+        def full_queue():
+            raise chat.QueueFullError()
+
+        with monkeypatch.context() as queue_full:
+            queue_full.setattr(chat.queue_service, "ensure_available", full_queue)
+            with pytest.raises(HTTPException) as unavailable:
+                await post(student, "confirmed-retry", **params)
+        assert unavailable.value.status_code == 503
+        assert unavailable.value.detail["code"] == "chat_queue_admission_refused"
+        assert check() == {"user_message_id": original_message_id}
+        with factory() as db:
+            assert len(db.scalars(select(ChatRequestAttempt)).all()) == 1
+            assert len(db.scalars(select(Message)).all()) == 1
+            assert not db.scalars(select(LLMUsageEvent)).all()
+        assert len(calls) == 1
+
         concurrent_params = params
         if with_image:
             concurrent_params = legacy_params if image_form == "explicit" else {
@@ -790,5 +833,106 @@ def test_stopped_unanswered_question_is_replaced_and_answered_in_same_turn(monke
                 assert rows[0].attachment.original_filename == 'question.png'
                 assert image_reads == [image_bytes, image_bytes]
                 assert len(list(tmp_path.rglob('*.png'))) == 1
+
+    asyncio.run(scenario())
+
+
+def test_done_is_durable_before_suggestions_and_replays_without_cache(monkeypatch):
+    factory = _build_session_factory()
+    student, other = _create_student(factory), _create_student(factory)
+    key = "deepseek-v4-flash"
+    _create_request_count_model(factory, model_key=key, limit=2)
+    service = BackgroundChatService()
+    replay_store = MemoryStore()
+    monkeypatch.setattr(chat, "background_chat_service", service)
+    monkeypatch.setattr(chat.llm_service, "_session_factory", factory)
+    monkeypatch.setattr(chat.llm_quota_service, "store", MemoryStore())
+    monkeypatch.setattr(chat.request_replay_service, "store_backend", replay_store)
+    monkeypatch.setattr(chat.question_cache_service, "is_cacheable", lambda **kwargs: False)
+    monkeypatch.setattr(chat.rag_service, "retrieve", lambda *args, **kwargs: RetrievalResult(context="", chunks=[]))
+    calls = []
+
+    async def academic(*args, **kwargs):
+        return "academic"
+
+    async def provider(*args, **kwargs):
+        calls.append(True)
+        yield "先画受力图，再判断合力方向。"
+
+    async def suggestions(**kwargs):
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(chat.intent_classify_service, "classify_topic", academic)
+    monkeypatch.setattr(chat.llm_service, "stream_response", provider)
+    monkeypatch.setattr(chat, "_generate_suggested_replies", suggestions)
+    payload = ChatRequest(subject="物理", message="圆周运动如何判断受力", request_id="switch", llm_model=key)
+
+    async def parse(request):
+        return payload.model_copy(), None
+
+    monkeypatch.setattr(chat, "_parse_stream_request_payload", parse)
+
+    async def scenario():
+        request = Request({"type": "http", "headers": []})
+        with factory() as db:
+            response = await chat.stream_chat_endpoint(request, db, student)
+        async for frame in response.body_iterator:
+            if frame.startswith("event: done\n"):
+                break
+        await response.body_iterator.aclose()
+        with factory() as db:
+            attempt = chat._chat_attempt(db, student.id, payload.request_id)
+            assert attempt.status == "completed"
+            original = db.get(Message, attempt.user_message_id)
+            assert original.delivery_status == "completed"
+            conversation_id = original.conversation_id
+            usage = db.scalars(select(LLMUsageEvent)).one()
+            assert (usage.request_id, usage.message_id, usage.request_count) == (
+                payload.request_id, attempt.assistant_message_id, 1,
+            )
+        await service.shutdown()
+        assert not any(frame.startswith("event: error\n") for frame in service.jobs[(student.id, payload.request_id)].frames)
+        monkeypatch.setattr(chat, "background_chat_service", BackgroundChatService())
+
+        async def resume(user):
+            with factory() as db:
+                return await chat.resume_chat_request(payload.request_id, request, db, user)
+
+        async def assert_replay(response):
+            events = _parse_sse(await _read_streaming_response(response))
+            assert [event for event, _ in events] == ["meta", "done"]
+            assert events[0][1]["conversation_id"] == conversation_id
+
+        # A previous-version running row is replayable only with a matching success receipt.
+        with factory() as db:
+            chat._chat_attempt(db, student.id, payload.request_id).status = "running"
+            db.commit()
+        await assert_replay(await resume(student))
+        monkeypatch.setattr(chat.request_replay_service, "store_backend", MemoryStore())
+        with pytest.raises(HTTPException) as unconfirmed:
+            await resume(student)
+        assert unconfirmed.value.status_code == 404
+        with factory() as db:
+            chat._chat_attempt(db, student.id, payload.request_id).status = "completed"
+            db.commit()
+
+        await assert_replay(await resume(student))
+        with factory() as db:
+            await assert_replay(await chat.stream_chat_endpoint(request, db, student))
+        # Simulate another process so this probe uses the durable ownership/deletion check.
+        chat.background_chat_service.jobs.clear()
+        with pytest.raises(HTTPException) as foreign:
+            await resume(other)
+        assert foreign.value.status_code == 404
+        with factory() as db:
+            db.get(Conversation, conversation_id).deleted_by_student_at = datetime.now(UTC)
+            db.commit()
+        with pytest.raises(HTTPException) as deleted:
+            await resume(student)
+        assert deleted.value.status_code == 404
+        with factory() as db:
+            assert len(db.scalars(select(LLMUsageEvent)).all()) == 1
+            assert len(db.scalars(select(Message)).all()) == 2
+        assert len(calls) == 1
 
     asyncio.run(scenario())
