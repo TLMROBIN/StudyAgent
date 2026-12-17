@@ -5,6 +5,13 @@ export interface FormulaTemplate {
   after?: string
 }
 
+export type FormulaSelection = Pick<HTMLTextAreaElement, 'selectionStart' | 'selectionEnd' | 'selectionDirection'>
+
+export function readFormulaSelection(input: HTMLTextAreaElement): FormulaSelection {
+  const { selectionStart, selectionEnd, selectionDirection } = input
+  return { selectionStart, selectionEnd, selectionDirection }
+}
+
 export const formulaTemplates: FormulaTemplate[] = [
   { label: '行内公式', source: '$x$', before: '$', after: '$' },
   { label: '独立公式', source: '$$\nx\n$$', before: '$$\n', after: '\n$$' },

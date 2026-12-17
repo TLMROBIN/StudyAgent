@@ -1,28 +1,34 @@
 <script setup lang="ts">
 import { computed, nextTick, ref } from 'vue'
-import { copiedEquationTemplate, formulaExamples, formulaTemplates, insertFormulaTemplate, type FormulaTemplate } from '../utils/formulaEditor'
+import { copiedEquationTemplate, formulaExamples, formulaTemplates, insertFormulaTemplate, readFormulaSelection, type FormulaSelection, type FormulaTemplate } from '../utils/formulaEditor'
 import { renderRichText } from '../utils/richText'
 
-const props = defineProps<{ modelValue: string; disabled?: boolean }>()
-const emit = defineEmits<{ 'update:modelValue': [value: string]; finished: [] }>()
+const props = defineProps<{
+  modelValue: string
+  disabled?: boolean
+  composerComposing?: boolean
+  getComposerSelection: () => FormulaSelection | undefined
+}>()
+const emit = defineEmits<{ 'update:modelValue': [value: string]; finished: [selection: FormulaSelection] }>()
 const editorOpen = ref(false)
 const helpOpen = ref(false)
 const mobileTab = ref('edit')
 const textarea = ref<HTMLTextAreaElement | null>(null)
-const selection = ref({ start: 0, end: 0 })
+const selection = ref<FormulaSelection>({ selectionStart: 0, selectionEnd: 0, selectionDirection: 'none' })
 const composing = ref(false)
+const draft = computed({ get: () => props.modelValue, set: (value: string) => emit('update:modelValue', value) })
 const preview = computed(() => renderRichText(props.modelValue))
 const structures = [
   { label: '分式', fields: ['分子', '分母'], source: ([top, bottom]: string[]) => `\\frac{${top}}{${bottom}}` },
   { label: '根号', fields: ['根号内的内容'], source: ([value]: string[]) => `\\sqrt{${value}}` },
   { label: '上标', fields: ['底数', '上标'], source: ([base, exponent]: string[]) => `{${base}}^{${exponent}}` },
-  { label: '下标', fields: ['主体', '下标'], source: ([base, subscript]: string[]) => `{${base}}_{${subscript}}` },
-  { label: '上下标', fields: ['主体', '下标', '上标'], source: ([base, subscript, exponent]: string[]) => `{${base}}_{${subscript}}^{${exponent}}` },
+  { label: '下标', fields: ['主体', '下标'], subscript: true, source: ([base, subscript]: string[]) => `{${base}}_{${subscript}}` },
+  { label: '上下标', fields: ['主体', '下标', '上标'], subscript: true, source: ([base, subscript, exponent]: string[]) => `{${base}}_{${subscript}}^{${exponent}}` },
 ]
 const structure = ref<(typeof structures)[number] | null>(null)
 const structureFields = ref<string[]>([])
 const selectedEquation = computed(() => copiedEquationTemplate(
-  props.modelValue.slice(selection.value.start, selection.value.end),
+  props.modelValue.slice(selection.value.selectionStart, selection.value.selectionEnd),
 ))
 const structureSource = computed(() => {
   if (!structure.value) return ''
@@ -51,49 +57,57 @@ async function formatSelectedEquation() {
 }
 
 function rememberSelection() {
-  if (textarea.value) {
-    selection.value = { start: textarea.value.selectionStart, end: textarea.value.selectionEnd }
-  }
+  if (textarea.value && !composing.value) selection.value = readFormulaSelection(textarea.value)
 }
 function openEditor() {
+  if (props.disabled || props.composerComposing) return
   mobileTab.value = 'edit'
-  selection.value = { start: props.modelValue.length, end: props.modelValue.length }
+  const end = props.modelValue.length
+  selection.value = props.getComposerSelection() ?? { selectionStart: end, selectionEnd: end, selectionDirection: 'none' }
   editorOpen.value = true
 }
 async function focusEditor() {
   await nextTick()
-  textarea.value?.focus()
-  textarea.value?.setSelectionRange(selection.value.start, selection.value.end)
+  if (!editorOpen.value || helpOpen.value || mobileTab.value !== 'edit') return
+  const { selectionStart, selectionEnd, selectionDirection } = selection.value
+  textarea.value?.setSelectionRange(selectionStart, selectionEnd, selectionDirection)
+  textarea.value?.focus({ preventScroll: true })
+}
+function closeEditor() {
+  if (textarea.value === document.activeElement) rememberSelection()
+  structure.value = null
+  composing.value = false
+  emit('finished', selection.value)
 }
 async function insert(template: FormulaTemplate) {
-  if (props.disabled || composing.value) return
+  if (props.disabled || composing.value || props.composerComposing) return
   if (!editorOpen.value) openEditor()
-  const result = insertFormulaTemplate(props.modelValue, selection.value.start, selection.value.end, template)
+  const result = insertFormulaTemplate(props.modelValue, selection.value.selectionStart, selection.value.selectionEnd, template)
   emit('update:modelValue', result.text)
-  selection.value = { start: result.selectionStart, end: result.selectionEnd }
+  selection.value = { selectionStart: result.selectionStart, selectionEnd: result.selectionEnd, selectionDirection: 'none' }
   helpOpen.value = false
   mobileTab.value = 'edit'
   await focusEditor()
 }
-function updateText(event: Event) {
-  emit('update:modelValue', (event.target as HTMLTextAreaElement).value)
+function endComposition() {
+  composing.value = false
   rememberSelection()
 }
 </script>
 
 <template>
   <div class="formula-editor-actions">
-    <button type="button" class="ghost-button" :disabled="disabled" @click="openEditor">公式编辑</button>
-    <button type="button" class="ghost-button" @click="helpOpen = true">语法说明</button>
+    <button type="button" class="ghost-button" :disabled="disabled || composerComposing" @mousedown.prevent @click="openEditor">公式编辑</button>
+    <button type="button" class="ghost-button" :disabled="composerComposing" @mousedown.prevent @click="helpOpen = true">语法说明</button>
   </div>
-  <el-dialog v-model="editorOpen" title="Markdown 公式编辑" width="min(1100px, 96vw)" class="formula-editor-dialog" append-to-body :close-on-click-modal="false" @opened="focusEditor" @closed="emit('finished')">
+  <el-dialog v-model="editorOpen" title="Markdown 公式编辑" width="min(1100px, 96vw)" class="formula-editor-dialog" append-to-body :close-on-click-modal="false" :close-on-press-escape="!composing" :show-close="!composing" @opened="!structure && focusEditor()" @close-auto-focus="closeEditor">
     <div class="formula-editor-toolbar" aria-label="常用公式模板">
       <button v-for="item in formulaTemplates" :key="item.label" type="button" class="ghost-button" :disabled="disabled || composing" @mousedown.prevent @click="insert(item)">{{ item.label }}</button>
-      <button type="button" class="ghost-button" @click="rememberSelection(); helpOpen = true">语法说明</button>
+      <button type="button" class="ghost-button" :disabled="composing" @mousedown.prevent @click="rememberSelection(); helpOpen = true">语法说明</button>
     </div>
     <div class="formula-editor-tabs" role="tablist" aria-label="编辑和预览">
       <button id="formula-edit-tab" type="button" role="tab" aria-controls="formula-source-panel" :aria-selected="mobileTab === 'edit'" @click="mobileTab = 'edit'">编辑</button>
-      <button id="formula-preview-tab" type="button" role="tab" aria-controls="formula-preview-panel" :aria-selected="mobileTab === 'preview'" @click="rememberSelection(); mobileTab = 'preview'">预览</button>
+      <button id="formula-preview-tab" type="button" role="tab" aria-controls="formula-preview-panel" :aria-selected="mobileTab === 'preview'" :disabled="composing" @click="rememberSelection(); mobileTab = 'preview'">预览</button>
     </div>
     <div class="formula-editor-columns" :data-active-tab="mobileTab">
       <section id="formula-source-panel" class="formula-editor-source" aria-labelledby="formula-source-label">
@@ -105,18 +119,19 @@ function updateText(event: Event) {
           <div v-if="structure" class="formula-structure-form">
             <label v-for="(field, index) in structure.fields" :key="field">
               {{ field }}
-              <input v-model="structureFields[index]" :disabled="disabled" type="text" maxlength="80" />
+              <input v-model="structureFields[index]" :disabled="disabled" type="text" maxlength="80" @compositionstart="composing = true" @compositionend="composing = false" @change="composing = false" />
             </label>
             <p v-if="structureSource" class="message-body" v-html="renderRichText(structureSource)"></p>
+            <p v-else-if="structure.subscript">下标可填多个字符，如 12。手写示例 <code>$x_{12}$</code>。</p>
             <p v-else>填写各部分，可用字母、数字和运算符。</p>
             <div class="formula-editor-toolbar">
-              <button type="button" class="primary-button" :disabled="disabled || !structureSource" @click="insertStructure">插入公式</button>
-              <button type="button" class="ghost-button" @click="structure = null">取消</button>
+              <button type="button" class="primary-button" :disabled="disabled || composing || !structureSource" @click="insertStructure">插入公式</button>
+              <button type="button" class="ghost-button" :disabled="composing" @click="structure = null; focusEditor()">取消</button>
             </div>
           </div>
         </div>
         <label id="formula-source-label" for="formula-source">Markdown 源码</label>
-        <textarea id="formula-source" ref="textarea" :value="modelValue" :disabled="disabled" spellcheck="false" placeholder="输入文字和公式，例如：我认为 $F = ma$，但不知道如何确定加速度。" @input="updateText" @select="rememberSelection" @click="rememberSelection" @keyup="rememberSelection" @blur="rememberSelection" @compositionstart="composing = true" @compositionend="composing = false; updateText($event)" />
+        <textarea id="formula-source" ref="textarea" v-model="draft" :disabled="disabled" spellcheck="false" placeholder="输入文字和公式，例如：我认为 $F = ma$，但不知道如何确定加速度。" @input="rememberSelection" @select="rememberSelection" @click="rememberSelection" @keyup="rememberSelection" @blur="rememberSelection" @compositionstart="composing = true" @compositionend="endComposition" @change="endComposition" />
       </section>
       <section id="formula-preview-panel" class="formula-editor-preview" aria-label="渲染预览">
         <div class="formula-editor-panel-label">渲染预览</div>
@@ -126,7 +141,7 @@ function updateText(event: Event) {
     </div>
     <template #footer>
       <span class="formula-editor-note">修改自动保留在当前草稿中，完成后可在输入框发送。</span>
-      <button type="button" class="primary-button" @click="editorOpen = false">完成编辑</button>
+      <button type="button" class="primary-button" :disabled="composing" @click="editorOpen = false">完成编辑</button>
     </template>
   </el-dialog>
   <el-dialog v-model="helpOpen" title="Markdown 与公式语法说明" width="min(900px, 96vw)" class="formula-help-dialog" append-to-body @closed="editorOpen && focusEditor()">

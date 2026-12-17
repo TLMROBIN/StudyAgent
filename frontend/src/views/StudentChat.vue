@@ -6,6 +6,7 @@ import { useRouter } from 'vue-router'
 import { rememberConversation, recalledConversation } from '../utils/chatSession'
 
 import FormulaEditor from '../components/FormulaEditor.vue'
+import { readFormulaSelection, type FormulaSelection } from '../utils/formulaEditor'
 
 import { useAuthorizedAssets } from '../composables/useAuthorizedAssets'
 import { useAuthStore } from '../stores/auth'
@@ -180,6 +181,7 @@ const imagePreviewUrl = ref('')
 const imagePreviewError = ref('')
 const imagePreviewZoom = ref(1)
 const messageInputRef = ref<{ $el?: HTMLElement } | null>(null)
+const composerComposing = ref(false)
 const cameraInputRef = ref<HTMLInputElement | null>(null)
 const galleryInputRef = ref<HTMLInputElement | null>(null)
 const fileInputRef = ref<HTMLInputElement | null>(null)
@@ -778,6 +780,20 @@ function handleMessageInputFocus() {
   window.setTimeout(() => {
     if (followLatest.value) scrollToBottom()
   }, 300)
+}
+
+function getComposerSelection() {
+  const input = messageInputRef.value?.$el?.querySelector('textarea')
+  if (input?.value === form.message) return readFormulaSelection(input)
+}
+
+async function restoreComposerSelection(selection: FormulaSelection) {
+  const draftKey = buildDraftStorageKey()
+  await nextTick()
+  const input = messageInputRef.value?.$el?.querySelector('textarea')
+  if (!input || input.disabled || input.value !== form.message || draftKey !== buildDraftStorageKey()) return
+  input.setSelectionRange(selection.selectionStart, selection.selectionEnd, selection.selectionDirection)
+  input.focus({ preventScroll: true })
 }
 
 async function loadConversations() {
@@ -2705,11 +2721,17 @@ onMounted(async () => {
           :placeholder="composerLockMessage || '把题目发给我，也可以先说说你试过什么、卡在哪里'"
           aria-label="输入你的问题或当前思路"
           @focus="handleMessageInputFocus"
+          @compositionstart="composerComposing = true"
+          @compositionend="composerComposing = false"
+          @change="composerComposing = false"
         />
         <FormulaEditor
+          :key="buildDraftStorageKey()"
           v-model="form.message"
           :disabled="sending || composerLocked"
-          @finished="messageInputRef?.$el?.querySelector('textarea')?.focus()"
+          :composer-composing="composerComposing"
+          :get-composer-selection="getComposerSelection"
+          @finished="restoreComposerSelection"
         />
         <p v-if="sending" class="stream-hint">{{ stopping ? '正在停止生成…' : '正在陪你梳理思路，可随时停止。' }}</p>
         <p v-else-if="draftImageStatus === 'loading'" class="stream-hint" role="status">正在恢复草稿题图…</p>
