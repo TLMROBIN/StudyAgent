@@ -54,7 +54,7 @@ export interface ChatMessageRead {
   id?: number
   role: 'user' | 'assistant'
   content: string
-  delivery_status?: 'pending' | 'completed' | 'failed' | 'cancelled' | 'blocked'
+  delivery_status?: 'pending' | 'completed' | 'failed' | 'cancelled' | 'blocked' | 'unsettled'
   failure_reason?: string | null
   attachment?: ChatMessageAttachment | null
   assets?: KnowledgeAsset[]

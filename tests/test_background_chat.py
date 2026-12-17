@@ -936,3 +936,113 @@ def test_done_is_durable_before_suggestions_and_replays_without_cache(monkeypatc
         assert len(calls) == 1
 
     asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("failure", ["missing", "unknown"])
+def test_unsettled_answer_remains_readable_without_generation_or_accounting_retry(monkeypatch, failure):
+    factory = _build_session_factory()
+    student, other = _create_student(factory), _create_student(factory)
+    key = "deepseek-v4-flash"
+    _create_request_count_model(factory, model_key=key, limit=3)
+    quota_store = MemoryStore()
+    replay_store = MemoryStore()
+    monkeypatch.setattr(chat, "background_chat_service", BackgroundChatService())
+    monkeypatch.setattr(chat.llm_service, "_session_factory", factory)
+    monkeypatch.setattr(chat.llm_quota_service, "store", quota_store)
+    monkeypatch.setattr(chat.request_replay_service, "store_backend", replay_store)
+    monkeypatch.setattr(chat.question_cache_service, "is_cacheable", lambda **kwargs: False)
+    monkeypatch.setattr(chat.rag_service, "retrieve", lambda *args, **kwargs: RetrievalResult(context="", chunks=[]))
+    calls = []
+    outcomes = []
+
+    async def academic(*args, **kwargs):
+        return "academic"
+
+    async def provider(*args, **kwargs):
+        calls.append(True)
+        yield "先画受力图，再判断合力方向。"
+
+    async def suggestions(**kwargs):
+        return []
+
+    monkeypatch.setattr(chat.intent_classify_service, "classify_topic", academic)
+    monkeypatch.setattr(chat.llm_service, "stream_response", provider)
+    monkeypatch.setattr(chat, "_generate_suggested_replies", suggestions)
+    monkeypatch.setattr(chat, "finish_topic_audit", lambda attempt, outcome: outcomes.append((outcome, attempt["_quota_settlement"])))
+    payload = ChatRequest(subject="物理", message="圆周运动如何判断受力", request_id="unconfirmed-bill", llm_model=key)
+
+    async def parse(request):
+        return payload.model_copy(), None
+
+    monkeypatch.setattr(chat, "_parse_stream_request_payload", parse)
+
+    async def scenario():
+        request = Request({"type": "http", "headers": []})
+
+        async def submit():
+            with factory() as db:
+                return await chat.stream_chat_endpoint(request, db, student)
+
+        async def resume(user=student):
+            with factory() as db:
+                return await chat.resume_chat_request(payload.request_id, request, db, user)
+
+        async def assert_unsettled(reply):
+            events = _parse_sse(await _read_streaming_response(reply))
+            assert [event for event, _ in events] == ["meta", "chunk", "error"]
+            assert "先画受力图" in events[1][1]["content"]
+            assert events[-1][1]["code"] == chat.QUOTA_SETTLEMENT_CODE
+            assert not events[-1][1].get("retry_allowed")
+            return events[0][1]["conversation_id"]
+
+        reconcile = quota_store.reconcile_quota
+
+        def reject(reservation_key, actual):
+            if failure == "unknown":
+                # A lost reply can hide a settlement Redis already applied.
+                assert reconcile(reservation_key, actual).allowed
+                raise TimeoutError("settlement reply lost")
+            quota_store._quota_reservations.pop(reservation_key)
+            return reconcile(reservation_key, actual)
+
+        with monkeypatch.context() as broken_store:
+            broken_store.setattr(quota_store, "reconcile_quota", reject)
+            viewers = await asyncio.gather(submit(), submit())
+            conversation_id = await assert_unsettled(viewers[0])
+            assert await assert_unsettled(viewers[1]) == conversation_id
+
+        assert len(outcomes) == 1
+        outcome, quota_evidence = outcomes[0]
+        assert outcome == "unsettled"
+        assert quota_evidence == {
+            "billing_mode": "request_count", "reserved_amount": 1, "source": "request_count", "total_tokens": 0,
+            "reason": "Quota settlement refused" if failure == "missing" else "Quota settlement result unknown",
+        }
+        monkeypatch.setattr(chat, "background_chat_service", BackgroundChatService())
+        monkeypatch.setattr(chat.request_replay_service, "store_backend", MemoryStore())
+        assert await assert_unsettled(await resume()) == conversation_id
+        assert await assert_unsettled(await submit()) == conversation_id
+        with pytest.raises(HTTPException) as foreign:
+            await resume(other)
+        assert foreign.value.status_code == 404
+
+        with factory() as db:
+            attempt = chat._chat_attempt(db, student.id, payload.request_id)
+            assert attempt.status == "unsettled"
+            history = chat.get_conversation(conversation_id, db, student)
+            assert [(item.role, item.delivery_status) for item in history.messages] == [
+                (MessageRole.USER, "unsettled"), (MessageRole.ASSISTANT, "unsettled"),
+            ]
+            assert history.messages[0].content == payload.message
+            assert chat._assistant_message_for_turn(db, conversation_id, 1) is None
+            assert not db.scalars(select(LLMUsageEvent)).all()
+            assert len(db.scalars(select(Message)).all()) == 2
+            with pytest.raises(HTTPException) as not_retryable:
+                chat.check_chat_retry(
+                    payload.request_id, ChatRetryCheck(conversation_id=conversation_id, message=payload.message),
+                    db, student,
+                )
+            assert not_retryable.value.status_code == 409
+        assert len(calls) == 1
+
+    asyncio.run(scenario())

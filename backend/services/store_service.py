@@ -4,7 +4,6 @@ from abc import ABC, abstractmethod
 from collections import defaultdict, deque
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
-import json
 import logging
 from threading import Lock
 from time import time
@@ -238,26 +237,36 @@ class MemoryStore(BaseStore):
 
     def release_quota(self, reservation_key: str) -> None:
         with self._lock:
+            self._cleanup_reservation(reservation_key)
             record = self._quota_reservations.get(reservation_key)
             if not record or record.released or record.reconciled:
                 return
             for key in record.keys:
                 self._cleanup_quota_key(key)
-                self._quota_counters[key] = max(0, self._quota_counters[key] - record.amount)
+            if any(key not in self._quota_counters or self._quota_counters[key] < record.amount for key in record.keys):
+                return
+            for key in record.keys:
+                self._quota_counters[key] -= record.amount
             record.released = True
 
     def reconcile_quota(self, reservation_key: str, actual_amount: int) -> QuotaReservationResult:
         with self._lock:
+            self._cleanup_reservation(reservation_key)
             record = self._quota_reservations.get(reservation_key)
+            denied = QuotaReservationResult(False, reservation_key, actual_amount, exceeded_key=reservation_key)
             if not record or record.released:
-                return QuotaReservationResult(False, reservation_key, actual_amount, exceeded_key=reservation_key)
-            if record.reconciled:
-                keys = [QuotaCounterKey(key=key, limit=max(self._quota_counters.get(key, 0), actual_amount)) for key in record.keys]
-                return QuotaReservationResult(True, reservation_key, record.amount, snapshots=self._quota_snapshot_unlocked(keys))
-            delta = actual_amount - record.amount
+                return denied
             for key in record.keys:
                 self._cleanup_quota_key(key)
-                self._quota_counters[key] = max(0, self._quota_counters[key] + delta)
+            if any(key not in self._quota_counters or self._quota_counters[key] < record.amount for key in record.keys):
+                return denied
+            if record.reconciled:
+                if record.amount != actual_amount:
+                    return denied
+            else:
+                delta = actual_amount - record.amount
+                for key in record.keys:
+                    self._quota_counters[key] += delta
             record.amount = actual_amount
             record.reconciled = True
             keys = [QuotaCounterKey(key=key, limit=max(self._quota_counters.get(key, 0), actual_amount)) for key in record.keys]
@@ -337,6 +346,38 @@ class RedisStore(BaseStore):
     return {1, '', payload}
     """
 
+    _FINISH_QUOTA_SCRIPT = """
+    local reservation_key = KEYS[1]
+    local raw = redis.call('GET', reservation_key)
+    if not raw then return {0, 0} end
+    local record = cjson.decode(raw)
+    if record.released then return {0, 0} end
+    local releasing = ARGV[1] == 'release'
+    local amount = tonumber(ARGV[2])
+    if record.reconciled and releasing then return {0, 0} end
+    -- A missing or reset counter cannot prove the original reservation was applied.
+    for _, key in pairs(record.keys) do
+      local count = tonumber(redis.call('GET', key))
+      if not count or count < record.amount then return {0, 0} end
+    end
+    if record.reconciled then
+      if record.amount == amount then return {1, amount} end
+      return {0, 0}
+    end
+    local delta = amount - record.amount
+    for _, key in pairs(record.keys) do
+      redis.call('INCRBY', key, delta)
+    end
+    if releasing then
+      record.released = true
+    else
+      record.amount = amount
+      record.reconciled = true
+    end
+    redis.call('SET', reservation_key, cjson.encode(record), 'KEEPTTL')
+    return {1, amount}
+    """
+
     def __init__(self, redis_url: str, prefix: str, connect_timeout_seconds: float = 1.0) -> None:
         self.prefix = prefix
         self.client = redis.Redis.from_url(
@@ -347,6 +388,7 @@ class RedisStore(BaseStore):
         )
         self._rate_limit_script = self.client.register_script(self._RATE_LIMIT_SCRIPT)
         self._reserve_quota_script = self.client.register_script(self._RESERVE_QUOTA_SCRIPT)
+        self._finish_quota_script = self.client.register_script(self._FINISH_QUOTA_SCRIPT)
 
     def ping(self) -> None:
         self.client.ping()
@@ -404,44 +446,17 @@ class RedisStore(BaseStore):
         snapshots = self.quota_snapshot(keys)
         return QuotaReservationResult(allowed, reservation_key, amount, exceeded_key=exceeded_key, snapshots=snapshots)
 
-    def _reservation_payload(self, reservation_key: str) -> dict | None:
-        raw = self.client.get(self._key(reservation_key))
-        if not raw:
-            return None
-        return json.loads(str(raw))
-
-    def _write_reservation_payload(self, reservation_key: str, payload: dict) -> None:
-        ttl = self.client.ttl(self._key(reservation_key))
-        self.client.set(self._key(reservation_key), json.dumps(payload), ex=ttl if ttl and ttl > 0 else None)
-
     def release_quota(self, reservation_key: str) -> None:
-        payload = self._reservation_payload(reservation_key)
-        if not payload or payload.get("released") or payload.get("reconciled"):
-            return
-        amount = int(payload.get("amount") or 0)
-        pipe = self.client.pipeline()
-        for key in payload.get("keys") or []:
-            pipe.decrby(key, amount)
-        payload["released"] = True
-        self._write_reservation_payload(reservation_key, payload)
-        pipe.execute()
+        self._finish_quota_script(keys=[self._key(reservation_key)], args=["release", 0])
 
     def reconcile_quota(self, reservation_key: str, actual_amount: int) -> QuotaReservationResult:
-        payload = self._reservation_payload(reservation_key)
-        if not payload or payload.get("released"):
-            return QuotaReservationResult(False, reservation_key, actual_amount, exceeded_key=reservation_key)
-        if payload.get("reconciled"):
-            return QuotaReservationResult(True, reservation_key, int(payload.get("amount") or 0))
-        reserved_amount = int(payload.get("amount") or 0)
-        delta = actual_amount - reserved_amount
-        pipe = self.client.pipeline()
-        for key in payload.get("keys") or []:
-            pipe.incrby(key, delta)
-        payload["amount"] = actual_amount
-        payload["reconciled"] = True
-        self._write_reservation_payload(reservation_key, payload)
-        pipe.execute()
-        return QuotaReservationResult(True, reservation_key, actual_amount)
+        allowed, amount = self._finish_quota_script(
+            keys=[self._key(reservation_key)], args=["reconcile", actual_amount],
+        )
+        return QuotaReservationResult(
+            bool(allowed), reservation_key, amount if allowed else actual_amount,
+            exceeded_key=None if allowed else reservation_key,
+        )
 
     def quota_snapshot(self, keys: list[QuotaCounterKey]) -> list[QuotaCounterSnapshot]:
         if not keys:

@@ -104,6 +104,23 @@ try {
   await streamChat(payload, ({ event }) => recovered.push(event), { resumeRequestId: 'saved-request' })
   assert.deepEqual(recovered, ['meta', 'chunk', 'done'])
 
+  const savedWhileUnsettled: string[] = []
+  calls = 0
+  globalThis.fetch = async (url, options) => {
+    calls++
+    assert.equal(url, '/api/chat/stream/unconfirmed-request')
+    assert.equal(options?.method, 'GET')
+    return new Response('event: meta\ndata: {"conversation_id":42,"user_message_id":7}\n\n'
+      + 'event: chunk\ndata: {"content":"先圈出已知条件。"}\n\n'
+      + 'event: error\ndata: {"code":"quota_settlement_unconfirmed","message":"回答已保存，额度结算未确认。"}\n\n')
+  }
+  await assert.rejects(
+    streamChat(payload, ({ event }) => savedWhileUnsettled.push(event), { resumeRequestId: 'unconfirmed-request' }),
+    (error) => error instanceof StreamResponseError && error.code === 'quota_settlement_unconfirmed' && !error.retryAllowed,
+  )
+  assert.deepEqual(savedWhileUnsettled, ['meta', 'chunk'])
+  assert.equal(calls, 1)
+
   calls = 0
   globalThis.fetch = async () => {
     calls++

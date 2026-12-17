@@ -49,6 +49,10 @@ class QuotaSnapshot:
     message: str
 
 
+class QuotaSettlementError(RuntimeError):
+    """Paid usage could not be confirmed by the quota store."""
+
+
 class LLMQuotaService:
     def __init__(self, quota_store: BaseStore | None = None, *, store: BaseStore | None = None) -> None:
         self.store = quota_store or store or globals()["store"]
@@ -149,7 +153,8 @@ class LLMQuotaService:
         return self._deny(model_config, policy, reason, self._denial_message(reason))
 
     def release(self, reservation: QuotaReservation) -> None:
-        self.store.release_quota(reservation.reservation_key)
+        if reservation.billing_mode != QuotaBillingMode.FREE_LOCAL:
+            self.store.release_quota(reservation.reservation_key)
 
     def reconcile(
         self,
@@ -176,12 +181,16 @@ class LLMQuotaService:
         if existing_event is not None:
             return existing_event
 
-        if reservation.billing_mode == QuotaBillingMode.TOKEN_USAGE:
-            actual_total = max(0, total_tokens or prompt_tokens + completion_tokens or reservation.reserved_amount)
-            self.store.reconcile_quota(reservation.reservation_key, actual_total)
-        else:
-            # 按次计费不调整计数，但必须把预留标记为已结算，阻止同一 request_id 被免费复用
-            self.store.reconcile_quota(reservation.reservation_key, reservation.reserved_amount)
+        if reservation.billing_mode != QuotaBillingMode.FREE_LOCAL:
+            actual_amount = reservation.reserved_amount
+            if reservation.billing_mode == QuotaBillingMode.TOKEN_USAGE:
+                actual_amount = max(0, total_tokens or prompt_tokens + completion_tokens or actual_amount)
+            try:
+                result = self.store.reconcile_quota(reservation.reservation_key, actual_amount)
+            except Exception as exc:
+                raise QuotaSettlementError("Quota settlement result unknown") from exc
+            if not result.allowed or result.amount != actual_amount:
+                raise QuotaSettlementError("Quota settlement refused")
         event = LLMUsageEvent(
             user_id=user_id or reservation.user_id,
             conversation_id=conversation_id,

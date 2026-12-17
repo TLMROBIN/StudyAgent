@@ -264,4 +264,5 @@ def finish_topic_audit(attempt: dict, outcome: str) -> None:
         "output_rewrites": attempt.get("_output_rewrites", 0),
         "first_visible_ms": attempt.get("_first_visible_ms"),
         "request_elapsed_ms": round((perf_counter() - attempt["_started"]) * 1000, 3),
+        **({"quota_settlement": attempt["_quota_settlement"]} if "_quota_settlement" in attempt else {}),
     })

@@ -73,7 +73,7 @@ from backend.services.topic_decision_audit import (
 )
 from backend.services.first_refusal_audit import _redacted_question, log_first_refusal, record_model, trace_first_question
 from backend.services.filter_service import AMBIGUOUS_NUMERIC_RULES, FilterDecision, OutputValidation, filter_service
-from backend.services.llm_quota_service import QuotaDenied, QuotaReservation, llm_quota_service
+from backend.services.llm_quota_service import QuotaDenied, QuotaReservation, QuotaSettlementError, llm_quota_service
 from backend.services.llm_service import LLMCallError, MODEL_CALL_FAILED_MESSAGE, LeadingModeTagParser, LLMService, LLMStreamEvent, LLMUsage, closing_llm_stream, llm_service
 from backend.services.metrics_service import (
     chat_background_ready_wait_seconds,
@@ -123,6 +123,9 @@ from backend.services.conversation_context import image_context_record, stored_i
 
 router = APIRouter(prefix="/api/chat", tags=["chat"])
 logger = logging.getLogger(__name__)
+UNSETTLED_DELIVERY_STATUS = "unsettled"
+QUOTA_SETTLEMENT_CODE = "quota_settlement_unconfirmed"
+QUOTA_SETTLEMENT_MESSAGE = "回答已保存，额度结算未确认。请在学习记录中查看。"
 MAX_ACTIVE_CONVERSATIONS = 10
 BLOCKED_DELIVERY_STATUS = "blocked"
 
@@ -512,8 +515,10 @@ def _student_conversation_read(conversation: Conversation) -> ConversationRead:
     同一回合重试会留下多行相同 turn_index，配对反而会认错行。
     """
     read = ConversationRead.model_validate(conversation)
-    if read.messages:
-        read.messages = [item for item in read.messages if item.delivery_status != BLOCKED_DELIVERY_STATUS]
+    for item in read.messages:
+        if item.delivery_status == BLOCKED_DELIVERY_STATUS and item.failure_reason == QUOTA_SETTLEMENT_CODE:
+            item.delivery_status = UNSETTLED_DELIVERY_STATUS
+    read.messages = [item for item in read.messages if item.delivery_status != BLOCKED_DELIVERY_STATUS]
     return read
 
 
@@ -1028,6 +1033,7 @@ def _instant_stream(
     content: str,
     request: Request,
     user_message_id: int | None = None,
+    unsettled: bool = False,
     context_chunks: int = 0,
     assets: list[dict[str, Any]] | None = None,
     suggested_replies: list[str] | None = None,
@@ -1051,6 +1057,10 @@ def _instant_stream(
                     **(role_snapshot or ResolvedRoleSnapshot.none()).meta_payload(),
                 },
             )
+            if unsettled:
+                yield _sse_event("chunk", {"content": content})
+                yield _sse_event("error", {"code": QUOTA_SETTLEMENT_CODE, "message": QUOTA_SETTLEMENT_MESSAGE})
+                return
             yield _sse_event(
                 "done",
                 {
@@ -2196,7 +2206,7 @@ def _chat_attempt(db: DbSession, user_id: int, request_id: str) -> ChatRequestAt
 def _replay_persisted_chat(
     db: DbSession, request: Request, attempt: ChatRequestAttempt, request_id: str,
 ) -> StreamingResponse | None:
-    if attempt.status not in {"completed", "running"} or not attempt.assistant_message_id or not attempt.user_message_id:
+    if attempt.status not in {"completed", "running", UNSETTLED_DELIVERY_STATUS} or not attempt.assistant_message_id or not attempt.user_message_id:
         return None
     user_message = db.get(Message, attempt.user_message_id)
     assistant = db.get(Message, attempt.assistant_message_id)
@@ -2209,6 +2219,12 @@ def _replay_persisted_chat(
         return None
     conversation = db.get(Conversation, user_message.conversation_id)
     if conversation is None or conversation.student_id != attempt.user_id or conversation.deleted_by_student_at is not None:
+        return None
+    unsettled = attempt.status == UNSETTLED_DELIVERY_STATUS
+    if unsettled and (
+        user_message.delivery_status != UNSETTLED_DELIVERY_STATUS
+        or assistant.delivery_status != BLOCKED_DELIVERY_STATUS or assistant.failure_reason != QUOTA_SETTLEMENT_CODE
+    ):
         return None
     if attempt.status == "running":
         if user_message.delivery_status != "completed" or assistant.delivery_status != "completed":
@@ -2223,6 +2239,7 @@ def _replay_persisted_chat(
     return StreamingResponse(_instant_stream(
         conversation_id=conversation.id,
         user_message_id=user_message.id,
+        unsettled=unsettled,
         guidance_stage=assistant.guidance_stage.value,
         content=assistant.content,
         assets=list(assistant.assets or []),
@@ -2408,7 +2425,7 @@ async def stream_chat_endpoint(request: Request, db: DbSession, current_user: Cu
                         frame = await anext(original_iterator, None)
                     if frame is None:
                         if attempt is not None:
-                            attempt.status = getattr(background_request.state, "chat_terminal_status", "running")
+                            attempt.status = getattr(background_request.state, "chat_terminal_status", attempt.status)
                             task_db.commit()
                         if retry_frame is not None:
                             data = json.loads(retry_frame.split("data: ", 1)[1])
@@ -3880,39 +3897,43 @@ async def _stream_chat(
             nonlocal usage_recorded
             if quota_reservation is not None and provider_stream_started and not usage_recorded:
                 usage_recorded = True
+                token_billed = quota_reservation.billing_mode == QuotaBillingMode.TOKEN_USAGE
                 if quota_usage is not None:
-                    llm_quota_service.reconcile(
-                        db=db,
-                        reservation=quota_reservation,
-                        prompt_tokens=quota_usage.prompt_tokens,
-                        completion_tokens=quota_usage.completion_tokens,
-                        total_tokens=quota_usage.total_tokens,
-                        reasoning_tokens=quota_usage.reasoning_tokens,
-                        prompt_cache_hit_tokens=quota_usage.prompt_cache_hit_tokens,
-                        prompt_cache_miss_tokens=quota_usage.prompt_cache_miss_tokens,
-                        source="provider_usage",
-                        estimated=False,
-                        user_id=current_user.id,
-                        conversation_id=conversation.id,
-                        message_id=assistant_message_id,
-                        request_id=payload.request_id,
-                    )
+                    source = "provider_usage"
+                    estimated = False
+                    usages = {
+                        "prompt_tokens": quota_usage.prompt_tokens,
+                        "completion_tokens": quota_usage.completion_tokens,
+                        "total_tokens": quota_usage.total_tokens,
+                        "reasoning_tokens": quota_usage.reasoning_tokens,
+                        "prompt_cache_hit_tokens": quota_usage.prompt_cache_hit_tokens,
+                        "prompt_cache_miss_tokens": quota_usage.prompt_cache_miss_tokens,
+                    }
                 else:
+                    source = "local_estimate" if token_billed else "request_count"
+                    estimated = token_billed
+                    usages = {"total_tokens": quota_reservation.reserved_amount if token_billed else 0}
+                try:
                     llm_quota_service.reconcile(
                         db=db,
                         reservation=quota_reservation,
-                        total_tokens=quota_reservation.reserved_amount
-                        if quota_reservation.billing_mode == QuotaBillingMode.TOKEN_USAGE
-                        else 0,
-                        source="local_estimate"
-                        if quota_reservation.billing_mode == QuotaBillingMode.TOKEN_USAGE
-                        else "request_count",
-                        estimated=quota_reservation.billing_mode == QuotaBillingMode.TOKEN_USAGE,
+                        source=source,
+                        estimated=estimated,
                         user_id=current_user.id,
                         conversation_id=conversation.id,
                         message_id=assistant_message_id,
                         request_id=payload.request_id,
+                        **usages,
                     )
+                except QuotaSettlementError as exc:
+                    request.state.topic_audit["_quota_settlement"] = {
+                        "billing_mode": quota_reservation.billing_mode.value,
+                        "reserved_amount": quota_reservation.reserved_amount,
+                        "source": source,
+                        "reason": str(exc),
+                        **usages,
+                    }
+                    raise
             elif quota_reservation is not None and not usage_recorded:
                 usage_recorded = True
                 llm_quota_service.release(quota_reservation)
@@ -4151,18 +4172,9 @@ async def _stream_chat(
             if should_send_done:
                 emitted_text = emitted_text.strip()
                 await release_ticket_once()
-                conversation.subject = subject
-                conversation.guidance_stage = prompt.stage
-                practice_review_persisted = practice_review_turn and bool(emitted_text)
-                if practice_review_persisted:
-                    conversation.active_practice = None
-                db.add(conversation)
-                existing_assistant = _assistant_message_for_turn(db, conversation.id, user_turn_index)
-                if existing_assistant:
-                    emitted_text = existing_assistant.content
-                    suggested_replies = list(existing_assistant.suggested_replies or [])
-                    assistant_message_id = existing_assistant.id
-                else:
+                assistant_message = _assistant_message_for_turn(db, conversation.id, user_turn_index)
+                new_assistant = assistant_message is None
+                if assistant_message is None:
                     assistant_message = Message(
                         conversation_id=conversation.id,
                         role=MessageRole.ASSISTANT,
@@ -4176,34 +4188,65 @@ async def _stream_chat(
                     )
                     db.add(assistant_message)
                     db.flush()
-                    assistant_message_id = assistant_message.id
-                    incentive_grant = _record_turn_incentives(
-                        db,
-                        student_id=current_user.id,
-                        conversation_id=conversation.id,
-                        turn_index=user_turn_index,
-                        subject=subject,
-                        followup_answered=followup_context is not None,
-                        practice_review_turn=practice_review_turn,
-                        response_text=emitted_text,
-                        incentive_params=incentive_params,
-                        llm_quality=quality_filter.signal if quality_filter is not None else None,
-                    )
-                    guidance_stage_total.labels(stage=prompt.stage.value).inc()
+                else:
+                    emitted_text = assistant_message.content
+                    suggested_replies = list(assistant_message.suggested_replies or [])
+                assistant_message_id = assistant_message.id
+                user_message_id = getattr(request.state, "chat_user_message_id", None)
                 if chat_attempt is not None:
                     chat_attempt.assistant_message_id = assistant_message_id
-                    chat_attempt.status = "completed"
-                try:
+                if (
+                    quota_reservation is not None and provider_stream_started
+                    and quota_reservation.billing_mode != QuotaBillingMode.FREE_LOCAL
+                ):
+                    # Old backends exclude blocked assistants from same-turn lookup.
+                    # The reason lets the new history API expose this saved answer.
+                    assistant_message.delivery_status = BLOCKED_DELIVERY_STATUS
+                    assistant_message.failure_reason = QUOTA_SETTLEMENT_CODE
                     _update_user_message_delivery_status(
-                        db, getattr(request.state, "chat_user_message_id", None), "completed", None,
+                        db, user_message_id, UNSETTLED_DELIVERY_STATUS, QUOTA_SETTLEMENT_CODE,
                     )
+                    if chat_attempt is not None:
+                        chat_attempt.status = UNSETTLED_DELIVERY_STATUS
+                    db.commit()
+                    turn_persisted = True
+                    request.state.chat_settlement_unconfirmed = True
+
+                try:
+                    conversation.subject = subject
+                    conversation.guidance_stage = prompt.stage
+                    if practice_review_turn:
+                        conversation.active_practice = None
+                    if new_assistant:
+                        incentive_grant = _record_turn_incentives(
+                            db,
+                            student_id=current_user.id,
+                            conversation_id=conversation.id,
+                            turn_index=user_turn_index,
+                            subject=subject,
+                            followup_answered=followup_context is not None,
+                            practice_review_turn=practice_review_turn,
+                            response_text=emitted_text,
+                            incentive_params=incentive_params,
+                            llm_quality=quality_filter.signal if quality_filter is not None else None,
+                        )
+                    assistant_message.delivery_status = "completed"
+                    assistant_message.failure_reason = None
+                    if chat_attempt is not None:
+                        chat_attempt.status = "completed"
+                    _update_user_message_delivery_status(db, user_message_id, "completed", None)
                     settle_usage()
                     db.commit()
                 except Exception:
                     db.rollback()
-                    emitted_text = ""
+                    if not turn_persisted:
+                        emitted_text = ""
                     raise
+                request.state.chat_settlement_unconfirmed = False
                 turn_persisted = True
+                practice_review_persisted = practice_review_turn
+                if new_assistant:
+                    guidance_stage_total.labels(stage=prompt.stage.value).inc()
                 chat_body_completed_seconds.observe(perf_counter() - started)
                 yield _sse_event("done", {
                     "content": emitted_text, "assets": [], "suggested_replies": [],
@@ -4227,6 +4270,14 @@ async def _stream_chat(
                     or incentive_grant.get("level_up")
                 ):
                     yield _sse_event("incentive", incentive_grant)
+        except QuotaSettlementError:
+            should_send_done = False
+            request.state.topic_audit["_exit_kind"] = QUOTA_SETTLEMENT_CODE
+            yield _sse_event("error", {
+                "code": QUOTA_SETTLEMENT_CODE,
+                "message": QUOTA_SETTLEMENT_MESSAGE,
+                "request_id": payload.request_id,
+            })
         except LLMCallError as exc:
             should_send_done = False
             request.state.chat_retryable_rejection = (
@@ -4311,8 +4362,10 @@ async def _stream_chat(
                             "subject": subject,
                         },
                     )
-                settle_usage()
-                if emitted_text and (should_send_done or turn_persisted or disconnected):
+                settlement_unconfirmed = getattr(request.state, "chat_settlement_unconfirmed", False)
+                if not settlement_unconfirmed:
+                    settle_usage()
+                if emitted_text and (should_send_done or turn_persisted or disconnected) and not settlement_unconfirmed:
                     if should_send_done and cache_lookup.cache_key and not has_image_turn:
                         question_cache_service.store_answer(cache_lookup.cache_key, emitted_text)
                     if payload.request_id:
@@ -4478,7 +4531,10 @@ async def stream_chat(
                         db.commit()
                     delivery_status = "completed"
                 elif frame_text.startswith("event: error\n") and delivery_status is None:
-                    delivery_status = "failed"
+                    delivery_status = (
+                        UNSETTLED_DELIVERY_STATUS if getattr(request.state, "chat_settlement_unconfirmed", False)
+                        else "failed"
+                    )
                     try:
                         failure_reason = json.loads(frame_text.split("data: ", 1)[1].splitlines()[0]).get("message")
                     except (ValueError, IndexError, AttributeError):
@@ -4505,8 +4561,11 @@ async def stream_chat(
                 failure_reason = _exception_reason(exc)
             raise
         finally:
+            if getattr(request.state, "chat_settlement_unconfirmed", False):
+                delivery_status = UNSETTLED_DELIVERY_STATUS
+                attempt["_exit_kind"] = QUOTA_SETTLEMENT_CODE
             finish_topic_audit(attempt, delivery_status or "cancelled")
-            if delivery_status != "completed":
+            if delivery_status not in {"completed", UNSETTLED_DELIVERY_STATUS}:
                 _set_user_message_delivery_status(
                     db,
                     message_id=getattr(request.state, "chat_user_message_id", None),

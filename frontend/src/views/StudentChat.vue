@@ -1311,6 +1311,7 @@ async function stopStreaming() {
 }
 
 function messageDeliveryLabel(item: ChatMessageRead): string {
+  if (item.role === 'assistant' && item.delivery_status === 'unsettled') return '回答已保存，额度结算未确认。'
   if (item.role !== 'user') return ''
   if (item.delivery_status === 'failed') return '本次答疑未完成'
   if (item.delivery_status === 'cancelled') return '已停止'
@@ -1804,6 +1805,7 @@ function openChatBanAppeal() {
 function chatFailureMessage(error: unknown): string {
   const message = requestErrorMessage(error)
   if (error instanceof StreamResponseError) {
+    if (error.code === 'quota_settlement_unconfirmed') return message
     if (error.code === 'upstream_busy') return '答疑服务暂时繁忙，请稍后重试。'
     if (error.code === 'upstream_quota') return '所选模型暂时不可用，请切换模型或联系老师。'
     if (error.code === 'upstream_connection_failed') return '答疑服务连接中断或超时，请稍后重试。'
@@ -2313,16 +2315,21 @@ async function runMessage(
     const retryAdmissionRefused = Boolean(retry && error instanceof StreamResponseError
       && error.code === 'chat_queue_admission_refused')
     const resumeUnavailable = error instanceof StreamResponseError && error.code === 'chat_resume_not_found'
+    const settlementUnconfirmed = error instanceof StreamResponseError && error.code === 'quota_settlement_unconfirmed'
     const outcomeUnknown = resumeUnavailable || status === null || status === 408 || status === 502 || status === 504
     if (status !== null) {
       savePendingChat(null)
-      if ((recovery || retry || resumeUnavailable) && pending.conversationId && await openConversation(pending.conversationId)) {
+      if ((recovery || retry || resumeUnavailable || settlementUnconfirmed)
+        && pending.conversationId && await openConversation(pending.conversationId)) {
         const index = messages.value.findIndex(item =>
-          item.role === 'user' && item.id === pending.userMessageId && item.delivery_status === 'completed',
+          item.role === 'user' && item.id === pending.userMessageId
+          && item.delivery_status === (settlementUnconfirmed ? 'unsettled' : 'completed'),
         )
         if (index >= 0 && messages.value[index + 1]?.role === 'assistant') {
           if (!revision) clearSubmittedDraft(submissionDraftKey)
-          screenReaderAnnouncement.value = '上次回复已从学习记录恢复。'
+          screenReaderAnnouncement.value = settlementUnconfirmed
+            ? '回答已从学习记录恢复，额度结算未确认。'
+            : '上次回复已从学习记录恢复。'
           return
         }
       }

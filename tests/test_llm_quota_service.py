@@ -1,3 +1,8 @@
+import os
+from concurrent.futures import ThreadPoolExecutor
+from uuid import uuid4
+
+import pytest
 from sqlalchemy import create_engine
 from sqlalchemy.orm import Session, sessionmaker
 from sqlalchemy.pool import StaticPool
@@ -8,8 +13,8 @@ from backend.models.llm_account import AccountBillingType, LLMProviderAccount
 from backend.models.llm_model import LLMModelConfig, LLMQuotaPolicy, QuotaBillingMode
 from backend.models.llm_usage import LLMUsageEvent
 from backend.models.user import User, UserRole
-from backend.services.llm_quota_service import LLMQuotaService, QuotaDenied
-from backend.services.store_service import MemoryStore, QuotaCounterKey
+from backend.services.llm_quota_service import LLMQuotaService, QuotaDenied, QuotaSettlementError
+from backend.services.store_service import MemoryStore, QuotaCounterKey, RedisStore
 
 
 def _build_session_factory():
@@ -331,3 +336,76 @@ def test_llm_quota_service_request_id_reservation_is_scoped_per_user():
         assert other_snapshot.remaining_requests == 1
     finally:
         session.close()
+
+@pytest.mark.parametrize("billing_mode", [QuotaBillingMode.REQUEST_COUNT, QuotaBillingMode.TOKEN_USAGE])
+def test_paid_reconcile_without_reservation_does_not_create_usage(billing_mode):
+    with _build_session_factory()() as db:
+        student = _create_student(db)
+        model, _ = _create_model(db, billing_mode=billing_mode)
+        store = MemoryStore()
+        service = LLMQuotaService(store=store)
+        reservation = service.check_and_reserve(
+            db=db, user=student, model_config=model, request_id="lost", prompt_messages=[],
+        )
+        assert reservation.allowed
+        store._quota_reservations.pop(reservation.reservation_key)
+        with pytest.raises(QuotaSettlementError, match="refused"):
+            service.record_usage_event(db=db, reservation=reservation, source="provider_usage", user_id=student.id)
+        assert db.query(LLMUsageEvent).count() == 0
+
+
+def test_free_local_reconcile_needs_no_quota_reservation():
+    with _build_session_factory()() as db:
+        student = _create_student(db)
+        model, _ = _create_model(db, billing_mode=QuotaBillingMode.FREE_LOCAL)
+        service = LLMQuotaService(store=MemoryStore())
+        reservation = service.check_and_reserve(
+            db=db, user=student, model_config=model, request_id="free", prompt_messages=[],
+        )
+        event = service.record_usage_event(db=db, reservation=reservation, source="local", user_id=student.id)
+        assert event.request_count == 0
+        assert db.query(LLMUsageEvent).count() == 1
+
+
+def test_real_redis_quota_settlement_is_atomic_and_refuses_missing_state():
+    url = os.environ.get("STUDYAGENT_TEST_REDIS_URL")
+    if not url:
+        pytest.skip("Set STUDYAGENT_TEST_REDIS_URL to an isolated Redis instance")
+    prefix = f"qa-quota-{uuid4().hex}"
+    store = RedisStore(url, prefix)
+    counter = QuotaCounterKey("daily", 100)
+    try:
+        assert store.reserve_quota([counter], "reservation", amount=20, ttl_seconds=60).allowed
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            outcomes = list(pool.map(lambda _: store.reconcile_quota("reservation", 12), range(16)))
+        assert all(item.allowed and item.amount == 12 for item in outcomes)
+        assert store.quota_snapshot([counter])[0].used == 12
+        assert not store.reconcile_quota("reservation", 11).allowed
+        assert 0 < store.client.ttl(store._key("reservation")) <= 60
+        store.release_quota("reservation")
+        assert store.quota_snapshot([counter])[0].used == 12
+
+        assert store.reserve_quota([counter], "lost-reservation", amount=5, ttl_seconds=60).allowed
+        store.delete("lost-reservation")
+        assert not store.reconcile_quota("lost-reservation", 2).allowed
+        assert store.quota_snapshot([counter])[0].used == 17
+
+        assert store.reserve_quota([counter], "lost-counter", amount=20, ttl_seconds=60).allowed
+        store.delete(counter.key)
+        assert not store.reconcile_quota("lost-counter", 12).allowed
+        assert not store.client.exists(store._key(counter.key))
+        assert not store.reconcile_quota("reservation", 12).allowed
+
+        race_counter = QuotaCounterKey("race", 100)
+        assert store.reserve_quota([race_counter], "race-reservation", amount=20, ttl_seconds=60).allowed
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            refund = pool.submit(store.release_quota, "race-reservation")
+            settle = pool.submit(store.reconcile_quota, "race-reservation", 12)
+            refund.result()
+            settled = settle.result()
+        assert store.quota_snapshot([race_counter])[0].used == (12 if settled.allowed else 0)
+    finally:
+        owned_keys = list(store.client.scan_iter(match=f"{prefix}:*"))
+        if owned_keys:
+            store.client.delete(*owned_keys)
+        store.client.close()
