@@ -18,6 +18,7 @@ from dataclasses import dataclass
 
 from backend.config import get_settings
 
+from backend.services.chat_routing_service import ChatModelAssignments, load_chat_assignments
 from backend.services.first_refusal_audit import classifier_provenance, record_model
 from backend.services.topic_decision_audit import record_topic_context
 from backend.services.llm_service import LLMService, llm_service
@@ -143,6 +144,7 @@ class IntentClassifyService:
         if not normalized:
             return TopicVerdict("off_topic")
         shadow_task: asyncio.Task | None = None
+        assignments = None
         shadow_kind = kind
         shadow_context = context
         if followup_prompt is not None:
@@ -163,7 +165,9 @@ class IntentClassifyService:
             and (allow_fast_accept or self.topic_model.mode != "accept_only")
         ):
             if self.topic_model.mode == "accept_only":
-                cached = self._cached_topic(self._topic_cache_key(kind, subject, normalized))
+                assignments = load_chat_assignments() if kind == "input" else None
+                cache_key = self._with_topic_route(self._topic_cache_key(kind, subject, normalized), assignments)
+                cached = self._cached_topic(cache_key)
                 if cached is not None:
                     record_model(source="cache")
                     return TopicVerdict(cached, verified_by_llm=True)
@@ -187,7 +191,7 @@ class IntentClassifyService:
                 question=question, subject=subject, normalized=normalized,
                 model_key=model_key, timeout_seconds=timeout_seconds, kind=kind,
                 context=context if followup_prompt is not None else None,
-                followup_prompt=followup_prompt, strict_model=strict_model,
+                followup_prompt=followup_prompt, strict_model=strict_model, assignments=assignments,
             )
         except BaseException:
             if shadow_task is not None:
@@ -255,6 +259,13 @@ class IntentClassifyService:
             return cached
         return None
 
+    @staticmethod
+    def _with_topic_route(cache_key: str, assignments: ChatModelAssignments | None) -> str:
+        if assignments and assignments.topic_primary_key:
+            route = "|".join(assignments.topic_keys(get_settings()))
+            return cache_key + ":" + hashlib.sha256(route.encode()).hexdigest()
+        return cache_key
+
     async def _classify_topic_llm(
         self,
         *,
@@ -267,6 +278,7 @@ class IntentClassifyService:
         context: str | None,
         followup_prompt: str | None,
         strict_model: bool = False,
+        assignments: ChatModelAssignments | None = None,
     ) -> str | None:
         if followup_prompt is None:
             cache_key = self._topic_cache_key(kind, subject, normalized)
@@ -275,6 +287,9 @@ class IntentClassifyService:
             followup_prompt = _topic_followup_excerpt(followup_prompt)
             fingerprint = json.dumps([subject, question[:1200], context, followup_prompt], ensure_ascii=False)
             cache_key = self.CACHE_PREFIX + "topic:followup-v3:" + hashlib.sha256(fingerprint.encode()).hexdigest()
+        if kind == "input" and assignments is None:
+            assignments = load_chat_assignments()
+        cache_key = self._with_topic_route(cache_key, assignments)
         cached = self._cached_topic(cache_key)
         if cached is not None:
             record_model(source="cache")
@@ -310,11 +325,7 @@ class IntentClassifyService:
         if isinstance(timeout_seconds, (int, float)) and not isinstance(timeout_seconds, bool) and timeout_seconds > 0:
             timeout = min(float(timeout_seconds), self.MAX_TIMEOUT_SECONDS)
         if kind == "input":
-            settings = get_settings()
-            model_keys = tuple(dict.fromkeys(filter(None, (
-                settings.topic_classifier_primary_model_key.strip(),
-                settings.topic_classifier_fallback_model_key.strip(),
-            ))))
+            model_keys = assignments.topic_keys(get_settings())
             timeout = min(timeout, self.INPUT_TOPIC_TOTAL_TIMEOUT_SECONDS / 2)
         else:
             model_keys = (model_key,)
@@ -329,7 +340,11 @@ class IntentClassifyService:
                         max_completion_tokens=96 if kind == "input" and key == "minimax-m3-1-flash" else 8,
                         temperature=0.0,
                         use_fallback_providers=kind != "input",
-                        **({"strict_model": True} if strict_model and kind == "output" else {}),
+                        **({"input_topic": True} if kind == "input" else {}),
+                        **({"strict_model": True} if (
+                            strict_model and kind == "output"
+                            or assignments is not None and key == assignments.topic_primary_key
+                        ) else {}),
                     ),
                     timeout=timeout,
                 )

@@ -2608,6 +2608,12 @@ textarea {
   accent-color: var(--primary, #0f766e);
 }
 .deep-reasoning-control .composer-helper { display: inline; }
+.deep-reasoning-control .reasoning-default {
+  display: block;
+  color: var(--muted);
+  font-size: 0.75rem;
+  white-space: normal;
+}
 .reasoning-progress {
   margin: 8px 0 12px;
   color: var(--muted, #617287);

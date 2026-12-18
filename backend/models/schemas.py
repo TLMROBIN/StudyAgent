@@ -299,6 +299,7 @@ class ChatModelOptionRead(BaseModel):
     name: str
     description: str
     supports_deep_reasoning: bool = False
+    reasoning_defaults_to_low: bool = False
     billing_mode: Literal["request_count", "token_usage", "free_local"] = "request_count"
     quota: ChatModelQuotaRead = Field(default_factory=ChatModelQuotaRead)
 

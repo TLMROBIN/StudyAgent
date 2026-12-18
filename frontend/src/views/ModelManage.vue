@@ -10,6 +10,7 @@ import {
   deleteLLMProviderAccount,
   fetchLLMModelConfigs,
   fetchLLMModelRouting,
+  updateLLMModelRouting,
   probeLLMModel,
   type LLMModelRouting,
   type LLMModelProbe,
@@ -40,6 +41,14 @@ const modelError = ref('')
 const accountError = ref('')
 const activeTab = ref('models')
 const routing = ref<LLMModelRouting | null>(null)
+const routingRestricted = ref(false)
+const studentModelKeys = ref<string[]>([])
+const topicPrimaryKey = ref<string | null>(null)
+const savingRouting = ref(false)
+const routingError = ref('')
+const eligibleRoutingModels = computed(() => models.value.filter(model =>
+  routing.value?.direct_text_keys.includes(model.model_key),
+))
 const probeResults = reactive<Record<number, LLMModelProbe>>({})
 const probeErrors = reactive<Record<number, string>>({})
 const probing = reactive<Record<number, boolean>>({})
@@ -104,7 +113,7 @@ function routeLabels(item: LLMModelConfig) {
   if (visionRank >= 0) roles.push(`拍照候选 ${visionRank + 1}`)
   if (active.image_first_keys.includes(key)) roles.push('选中时视觉优先')
   const topicRank = active.topic_keys.indexOf(key)
-  if (topicRank >= 0 && active.student_keys.includes(key)) roles.push(topicRank === 0 ? '话题识别首选' : '话题识别备用')
+  if (topicRank >= 0) roles.push(topicRank === 0 ? '学科判断主模型' : '学科判断备用')
   return roles.length ? roles : ['用途未分配']
 }
 
@@ -121,11 +130,36 @@ async function loadData() {
     accounts.value = nextAccounts
     models.value = nextModels
     usage.value = nextUsage
-    routing.value = nextRouting
+    setRouting(nextRouting)
   } catch {
     ElMessage.error('模型管理数据加载失败，请刷新重试')
   } finally {
     loading.value = false
+  }
+}
+
+function setRouting(next: LLMModelRouting) {
+  routing.value = next
+  routingRestricted.value = next.assignments?.student_keys != null
+  studentModelKeys.value = (next.assignments?.student_keys ?? []).filter(key => key !== next.default_key)
+  topicPrimaryKey.value = next.assignments?.topic_primary_key ?? null
+}
+
+async function saveRouting() {
+  savingRouting.value = true
+  routingError.value = ''
+  try {
+    setRouting(await updateLLMModelRouting({
+      student_keys: routingRestricted.value && routing.value
+        ? [routing.value.default_key, ...studentModelKeys.value] : null,
+      topic_primary_key: topicPrimaryKey.value || null,
+    }))
+    ElMessage.success('模型用途已更新')
+  } catch (error) {
+    const detail = isAxiosError(error) ? error.response?.data?.detail : null
+    routingError.value = typeof detail === 'string' ? detail : '无法保存模型用途，请刷新后重试'
+  } finally {
+    savingRouting.value = false
   }
 }
 
@@ -338,7 +372,11 @@ async function submitModel() {
     await loadData()
   } catch (error) {
     const response = isAxiosError(error) ? error.response : undefined
-    if (response?.status === 409) return showModelError('模型 Key 已存在，请更换后重试', 'model_key')
+    if (response?.status === 409 && typeof response.data?.detail === 'string') {
+      return response.data.detail === 'Model key already exists'
+        ? showModelError('模型 Key 已存在，请更换后重试', 'model_key')
+        : showModelError(response.data.detail)
+    }
     if (response?.status === 404) return showModelError('供应商账户或模型配置已不存在，请刷新后重试', 'provider_account_id')
     if (response?.status === 422) {
       const location = Array.isArray(response.data?.detail) ? response.data.detail[0]?.loc : undefined
@@ -416,7 +454,13 @@ async function deleteModel(item: LLMModelConfig) {
     return
   }
 
-  await deleteLLMModelConfig(item.id)
+  try {
+    await deleteLLMModelConfig(item.id)
+  } catch (error) {
+    const detail = isAxiosError(error) ? error.response?.data?.detail : null
+    ElMessage.error(typeof detail === 'string' ? detail : '无法删除模型，请刷新后重试')
+    return
+  }
   delete probeResults[item.id]
   delete probeErrors[item.id]
   if (editingModelId.value === item.id) {
@@ -446,6 +490,7 @@ onMounted(() => {
       <span><b>默认答疑</b> {{ modelName(routing.default_key) }}<template v-if="routing.builtin_default">（内置入口）</template><template v-else-if="!routing.direct_text_keys.includes(routing.default_key)">（直连配置不可用）</template></span>
       <span v-if="routing.default_uses_generic"><b>通用答疑</b> {{ routing.generic_models.join(' → ') || '未分配' }}</span>
       <span v-else><b>答疑备用</b> {{ routing.fallback_keys.filter(key => key !== routing?.default_key).map(modelName).join(' → ') || '未分配' }}</span>
+      <span><b>学科判断</b> {{ routing.topic_keys.map(modelName).join(' → ') || '未分配' }}</span>
       <span><b>拍照候选</b> {{ routing.image_keys.slice(0, 2).map(modelName).join(' → ') || '未分配' }}<template v-if="routing.image_keys.length > 2"> · 共 {{ routing.image_keys.length }} 个</template></span>
       <button v-if="lastDefault && lastDefault !== routing.default_key && (modelNames.has(lastDefault) || models.some(model => model.id === lastDefaultModelId))" class="ghost-button restore-button" type="button" @click="restoreDefault">恢复默认为 {{ modelName(lastDefault) }}</button>
     </div>
@@ -487,11 +532,29 @@ onMounted(() => {
           </li>
         </ul>
         <p v-else-if="!loading" class="model-note">暂无模型配置。先在供应商页保存账户，再添加模型。</p>
+        <form v-if="routing" class="route-notes route-settings" @submit.prevent="saveRouting">
+          <h3>模型用途</h3>
+          <label>
+            <input v-model="routingRestricted" type="checkbox" :disabled="savingRouting" />
+            限定学生可选模型
+          </label>
+          <p>默认答疑 {{ modelName(routing.default_key) }} 始终显示。勾选后，可额外开放以下模型。</p>
+          <el-select v-if="routingRestricted" v-model="studentModelKeys" multiple aria-label="学生可选模型" :disabled="savingRouting">
+            <el-option v-for="model in eligibleRoutingModels.filter(item => item.model_key !== routing?.default_key)"
+              :key="model.model_key" :label="model.display_name" :value="model.model_key" />
+          </el-select>
+          <label for="topic-primary">学科判断主模型</label>
+          <el-select id="topic-primary" v-model="topicPrimaryKey" clearable placeholder="沿用环境配置" :disabled="savingRouting">
+            <el-option v-for="model in eligibleRoutingModels" :key="model.model_key" :label="model.display_name" :value="model.model_key" />
+          </el-select>
+          <p>仅在规则和本地模型未判定时使用。备用沿用环境配置。</p>
+          <button type="submit" class="primary-button" :disabled="loading || savingRouting">保存模型用途</button>
+          <p v-if="routingError" role="alert" class="danger-text">{{ routingError }}</p>
+        </form>
         <details v-if="routing" class="route-notes">
           <summary>路由条件</summary>
           <p>未指定模型时使用默认答疑，学生原有选择可优先。答疑备用仅在已选模型有可用直连路由且未输出时尝试，已选备用不会再次调用自己。</p>
           <p>拍照优先尝试选中的可用视觉模型，其余候选按顺序补位。支持视觉优先的模型可在选中后优先尝试视觉；图片处理也可能使用本地 OCR。</p>
-          <p>话题识别由环境配置控制<span v-if="routing.topic_keys.length">，依次配置为 {{ routing.topic_keys.map(key => routing?.student_keys.includes(key) || key === routing?.default_key ? modelName(key) : `${key}（当前入口不可选）`).join(' → ') }}</span>。</p>
         </details>
       </el-tab-pane>
 
@@ -619,4 +682,11 @@ onMounted(() => {
   .model-controls { grid-column: 1 / -1; }
   .model-editor-fields { grid-template-columns: 1fr; }
 }
+.route-settings {
+  display: grid;
+  gap: 0.6rem;
+  justify-items: start;
+}
+.route-settings h3, .route-settings p { margin: 0; }
+.route-settings .el-select { width: min(100%, 28rem); }
 </style>

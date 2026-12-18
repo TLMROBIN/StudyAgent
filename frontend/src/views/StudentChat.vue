@@ -869,6 +869,7 @@ function restoreChatModelChoice() {
 
 function chooseChatModel(model: ChatModelOption | null) {
   if (sending.value || (model && modelProblem(model, true))) return
+  if (selectedModel.value?.key !== (model ?? defaultModel.value)?.key) form.deepReasoning = false
   chosenModel.value = model
   if (model) {
     writeDraftStorageValue(modelChoiceStorageKey(), JSON.stringify({ key: model.key, name: model.name }))
@@ -2827,6 +2828,7 @@ onMounted(async () => {
             aria-haspopup="dialog"
             :aria-expanded="modelPickerOpen"
             :disabled="sending"
+            :title="selectedModel?.name"
             @click="openModelPicker"
           >
             <strong>
@@ -2838,8 +2840,11 @@ onMounted(async () => {
           </button>
           <label class="deep-reasoning-control">
             <input v-model="form.deepReasoning" type="checkbox" :disabled="sending || composerLocked || !canUseDeepReasoning" />
-            <span>深度推理</span>
-            <span class="composer-helper">{{ canUseDeepReasoning ? '复杂题可开启，等待更久' : '当前模型不支持' }}</span>
+            <span>
+              深度推理
+              <small v-if="selectedModel?.reasoning_defaults_to_low" class="reasoning-default">未勾选用低档</small>
+            </span>
+            <span v-if="!selectedModel?.reasoning_defaults_to_low" class="composer-helper">{{ canUseDeepReasoning ? '复杂题可开启，等待更久' : '当前模型不支持' }}</span>
           </label>
           <div class="chat-primary-actions">
             <button v-if="sending" type="button" class="ghost-button" :disabled="stopping" @click="stopStreaming">停止生成</button>
@@ -2873,14 +2878,6 @@ onMounted(async () => {
       >
         <div class="chat-model-options">
           <button
-            type="button"
-            :aria-current="!chosenModel ? 'true' : undefined"
-            @click="chooseChatModel(null)"
-          >
-            <strong>默认模型<template v-if="defaultModel"> · {{ defaultModel.name }}</template></strong>
-            <small>{{ modelQuotaLabel(defaultModel) }}<template v-if="modelProblem(defaultModel)"> · {{ modelProblem(defaultModel) }}</template></small>
-          </button>
-          <button
             v-for="model in chatModels"
             :key="model.key"
             type="button"
@@ -2888,13 +2885,17 @@ onMounted(async () => {
             :disabled="!!modelProblem(model, true)"
             @click="chooseChatModel(model)"
           >
-            <strong>{{ model.name }}</strong>
+            <strong>{{ model.name }}<template v-if="model.key === defaultModel?.key">（默认）</template></strong>
             <small>
               {{ modelQuotaLabel(model) }}<template v-if="modelProblem(model, true)"> · {{ modelProblem(model, true) }}</template>
               <template v-if="model.supports_deep_reasoning"> · 支持深度推理</template>
             </small>
           </button>
         </div>
+        <template #footer>
+          <button type="button" class="ghost-button" :aria-current="!chosenModel ? 'true' : undefined"
+            @click="chooseChatModel(null)">默认模型自动选择<template v-if="!chosenModel">（当前）</template></button>
+        </template>
       </el-dialog>
 
       <section v-if="SHOW_RECOMMENDATION_PANEL" class="recommendation-panel">

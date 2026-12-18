@@ -868,6 +868,7 @@ def test_student_model_list_includes_database_quota_snapshot():
             "name": "MiniMax M2.7",
             "description": "高速答疑模型",
             "supports_deep_reasoning": False,
+            "reasoning_defaults_to_low": False,
             "billing_mode": "request_count",
             "quota": {
                 "daily_request_limit": 20,
@@ -2105,6 +2106,7 @@ def test_chat_stream_passes_selected_model_to_image_understanding(monkeypatch):
             must_short_circuit=False,
         )
 
+    monkeypatch.setattr(chat_router.llm_service, "chat_model_options", lambda: [{"key": "deepseek-v4-flash"}])
     monkeypatch.setattr(chat_router.llm_service, "stream_response", fake_stream_response)
     monkeypatch.setattr(chat_router.chat_image_understanding_service, "understand", fake_understand)
     monkeypatch.setattr(

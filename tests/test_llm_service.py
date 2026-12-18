@@ -441,6 +441,7 @@ def test_stream_response_fails_when_provider_only_emits_usage(monkeypatch):
     async def fake_stream_events(*args, **kwargs):
         yield LLMStreamEvent(type="usage", usage=LLMUsage(prompt_tokens=12, completion_tokens=0, total_tokens=12))
 
+    monkeypatch.setattr(service, "chat_model_options", lambda: [{"key": "deepseek-v4-flash"}])
     monkeypatch.setattr(service, "_providers_for_chat_model", lambda model_key: [provider])
     monkeypatch.setattr(service, "_stream_openai_compatible_events", fake_stream_events)
 

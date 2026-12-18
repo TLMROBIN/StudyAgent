@@ -121,6 +121,7 @@ export interface ChatModelOption {
   name: string
   description: string
   supports_deep_reasoning?: boolean
+  reasoning_defaults_to_low?: boolean
   billing_mode?: 'request_count' | 'token_usage' | 'free_local'
   quota?: ChatModelQuota
 }
@@ -227,6 +228,11 @@ export interface LLMUsageSummary {
   total_tokens: number
 }
 
+export interface ChatModelAssignments {
+  student_keys: string[] | null
+  topic_primary_key: string | null
+}
+
 export interface LLMModelRouting {
   default_key: string
   builtin_default: boolean
@@ -238,6 +244,7 @@ export interface LLMModelRouting {
   image_keys: string[]
   image_first_keys: string[]
   topic_keys: string[]
+  assignments: ChatModelAssignments
 }
 
 export interface LLMProbeCheck {
@@ -655,6 +662,11 @@ export async function fetchLLMModelConfigs(): Promise<LLMModelConfig[]> {
 
 export async function fetchLLMModelRouting(): Promise<LLMModelRouting> {
   const { data } = await api.get<LLMModelRouting>('/llm-providers/models/routing')
+  return data
+}
+
+export async function updateLLMModelRouting(assignments: ChatModelAssignments): Promise<LLMModelRouting> {
+  const { data } = await api.put<LLMModelRouting>('/llm-providers/models/routing', assignments)
   return data
 }
 

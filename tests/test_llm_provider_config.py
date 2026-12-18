@@ -480,7 +480,7 @@ def test_provider_account_delete_protects_prior_model_configuration():
     created = client.post("/api/llm-providers/models", json=_esm_model_payload(old_id))
     assert created.status_code == 201
     model_path = f"/api/llm-providers/models/{created.json()['id']}"
-    assert client.put(model_path, json=_esm_model_payload(target_id)).status_code == 200
+    assert client.put(model_path, json={**_esm_model_payload(target_id), "is_enabled": False}).status_code == 200
     assert client.delete(model_path).status_code == 204
     for account_id in (old_id, target_id):
         blocked = client.delete(f"/api/llm-providers/accounts/{account_id}")
@@ -539,7 +539,7 @@ def test_provider_account_delete_serializes_against_model_writes(tmp_path, monke
     engine.dispose()
 
 
-def test_admin_can_delete_model_config_with_usage_events():
+def test_admin_cannot_delete_model_config_with_usage_history():
     session_factory = _build_session_factory()
     admin = _create_admin(session_factory)
     client = _build_provider_test_client(session_factory, admin)
@@ -564,7 +564,7 @@ def test_admin_can_delete_model_config_with_usage_events():
             "provider_account_id": account_response.json()["id"],
             "provider_model": "MiniMax-M2.7-highspeed",
             "is_enabled": True,
-            "is_primary": True,
+            "is_primary": False,
             "is_fallback": False,
             "sort_order": 10,
             "quota_policy": {
@@ -597,8 +597,10 @@ def test_admin_can_delete_model_config_with_usage_events():
 
     delete_response = client.delete(f"/api/llm-providers/models/{model_id}")
 
-    assert delete_response.status_code == 204
-    assert client.get("/api/llm-providers/models").json() == []
+    assert delete_response.status_code == 409
+    assert client.get("/api/llm-providers/models").json()[0]["id"] == model_id
+    with session_factory() as db:
+        assert db.scalar(select(LLMUsageEvent.id)) is not None
 
 
 def test_empty_provider_account_api_key_is_rejected_on_create_and_ignored_on_update():

@@ -74,6 +74,7 @@ from backend.services.topic_decision_audit import (
 from backend.services.first_refusal_audit import _redacted_question, log_first_refusal, record_model, trace_first_question
 from backend.services.filter_service import AMBIGUOUS_NUMERIC_RULES, FilterDecision, OutputValidation, filter_service
 from backend.services.llm_quota_service import QuotaDenied, QuotaReservation, QuotaSettlementError, llm_quota_service
+from backend.services.chat_routing_service import read_chat_assignments
 from backend.services.llm_service import LLMCallError, MODEL_CALL_FAILED_MESSAGE, LeadingModeTagParser, LLMService, LLMStreamEvent, LLMUsage, chat_model_menu_query, closing_llm_stream, llm_service
 from backend.services.metrics_service import (
     chat_background_ready_wait_seconds,
@@ -1703,6 +1704,7 @@ def _persist_user_turn(
     conversation: Conversation,
     student_id: int,
     content: str,
+    model_key: str,
     turn_index: int,
     stored_attachment: StoredChatAttachment | None,
     edited_message: Message | None = None,
@@ -1721,6 +1723,7 @@ def _persist_user_turn(
         user_message.delivery_status = "pending"
         user_message.failure_reason = None
         user_message.guidance_stage = conversation.guidance_stage
+    user_message.llm_model_key = model_key
     attachment_record = edited_message.attachment if edited_message else None
     try:
         db.add(user_message)
@@ -1888,14 +1891,15 @@ def _build_image_grounded_fallback(
     return f"我识别到这张{subject}题图里主要有：{summary}\n\n{fallback_text}"
 
 
-def _chat_model_read_from_config(db: DbSession, current_user: User, model: LLMModelConfig, supports_reasoning: bool) -> ChatModelOptionRead:
+def _chat_model_read_from_config(db: DbSession, current_user: User, model: LLMModelConfig, reasoning_options: dict) -> ChatModelOptionRead:
     policy = model.quota_policy
     snapshot = llm_quota_service.quota_snapshot_for_user(db=db, user=current_user, model_config=model)
     return ChatModelOptionRead(
         key=model.model_key,
         name=model.display_name,
         description=model.description,
-        supports_deep_reasoning=supports_reasoning,
+        supports_deep_reasoning=bool(reasoning_options),
+        reasoning_defaults_to_low="reasoning_effort" in reasoning_options,
         billing_mode=(policy.billing_mode.value if policy else QuotaBillingMode.FREE_LOCAL.value),
         quota=ChatModelQuotaRead(**snapshot.__dict__),
     )
@@ -1909,13 +1913,16 @@ def list_chat_models(db: DbSession, current_user: CurrentUser) -> list[ChatModel
             selectinload(LLMModelConfig.quota_policy),
             selectinload(LLMModelConfig.provider_account).load_only(
                 LLMProviderAccount.provider_name, LLMProviderAccount.is_enabled,
+                LLMProviderAccount.base_url,
             ),
         )
     ).all()
+    assignments = read_chat_assignments(db)
     if configured:
+        visible = [model for model in configured if assignments.allows_student_model(model.model_key)]
         return [
-            _chat_model_read_from_config(db, current_user, model, supports_reasoning)
-            for model, supports_reasoning in zip(configured, llm_service.chat_menu_reasoning(configured), strict=True)
+            _chat_model_read_from_config(db, current_user, model, reasoning_options)
+            for model, reasoning_options in zip(visible, llm_service.chat_menu_reasoning(visible), strict=True)
         ]
     return [
         ChatModelOptionRead(
@@ -1923,13 +1930,17 @@ def list_chat_models(db: DbSession, current_user: CurrentUser) -> list[ChatModel
             supports_deep_reasoning=llm_service.supports_deep_reasoning(item["key"]),
             quota=ChatModelQuotaRead(quota_exhausted=False, message="默认模型"),
         )
-        for item in llm_service.chat_model_options()
+        for item in llm_service.chat_model_options() if assignments.allows_student_model(item["key"])
     ]
 
 
 @router.get("/models/status", response_model=list[ChatModelStatusRead], response_model_exclude_none=True)
-async def list_chat_model_statuses(current_user: CurrentUser) -> list[ChatModelStatusRead]:
-    return [ChatModelStatusRead(**item) for item in await llm_service.chat_model_statuses()]
+async def list_chat_model_statuses(db: DbSession, current_user: CurrentUser) -> list[ChatModelStatusRead]:
+    assignments = read_chat_assignments(db)
+    return [
+        ChatModelStatusRead(**item) for item in await llm_service.chat_model_statuses()
+        if assignments.allows_student_model(item["key"])
+    ]
 
 
 @router.get("/subjects", response_model=list[ChatSubjectOptionRead])
@@ -2313,6 +2324,30 @@ def _retry_chat_parent(
     return parent
 
 
+def _retry_original_model(db: DbSession, user_id: int, payload: ChatRequest, original: Message) -> str | None:
+    if original.llm_model_key:
+        return original.llm_model_key
+
+    # Pre-upgrade turns only retained the resolved route in the replay fingerprint.
+    replay = request_replay_service.load(user_id=user_id, request_id=payload.retry_of)
+    if replay is None or replay.conversation_id != original.conversation_id or replay.turn_index != original.turn_index:
+        return None
+    candidates = [payload.llm_model] if payload.llm_model else db.scalars(
+        chat_model_menu_query().with_only_columns(LLMModelConfig.model_key),
+    ).all()
+    for key in candidates:
+        for conversation_id, edit_message_id in ((None, None), (original.conversation_id, None),
+                                                  (original.conversation_id, original.id)):
+            if replay.question_hash == request_replay_service.fingerprint(
+                subject=replay.subject, question=original.content, conversation_id=conversation_id,
+                image_sha256=original.attachment.sha256 if original.attachment else None,
+                llm_model=key, requested_role_id=payload.role_id, deep_reasoning=payload.deep_reasoning,
+                edit_message_id=edit_message_id, explicit_model=payload.explicit_model,
+            ):
+                return key
+    return None
+
+
 @router.post("/requests/{request_id}/retry-check")
 def check_chat_retry(request_id: str, draft: ChatRetryCheck, db: DbSession, current_user: CurrentUser):
     ensure_chat_allowed(current_user)
@@ -2369,6 +2404,7 @@ async def stream_chat_endpoint(request: Request, db: DbSession, current_user: Cu
                 existing = _chat_attempt(task_db, user_id, payload.request_id)
                 attempt = None
                 parent = None
+                original_model = None
                 if existing is None:
                     if payload.retry_of:
                         parent = _retry_chat_parent(
@@ -2379,6 +2415,13 @@ async def stream_chat_endpoint(request: Request, db: DbSession, current_user: Cu
                             ),
                             allow_implicit_image=implicit_retry_image,
                         )
+                    if parent:
+                        original = task_db.get(Message, parent.user_message_id)
+                        original_model = _retry_original_model(task_db, user_id, payload, original)
+                        if payload.llm_model and payload.llm_model != original_model:
+                            assignments = read_chat_assignments(task_db)
+                            if not assignments.allows_student_model(payload.llm_model):
+                                raise HTTPException(422, "当前模型未开放给学生，请重新选择答疑模型。")
                     attempt = ChatRequestAttempt(
                         user_id=user_id,
                         request_id_hash=sha256(payload.request_id.encode()).hexdigest(),
@@ -2408,7 +2451,13 @@ async def stream_chat_endpoint(request: Request, db: DbSession, current_user: Cu
                             "code": "chat_replay_unavailable", "message": "原请求已无法续接，请先查看学习记录。",
                         })
                 else:
-                    chat_payload = payload.model_copy(update={"edit_message_id": parent.user_message_id}) if parent else payload
+                    chat_payload = payload
+                    if parent:
+                        chat_payload = payload.model_copy(update={
+                            "edit_message_id": parent.user_message_id,
+                            "llm_model": payload.llm_model or original_model,
+                        })
+                        background_request.state.chat_original_retry_model = original_model
                     background_request.state.chat_attempt = attempt
                     try:
                         response = await stream_chat(
@@ -2683,6 +2732,14 @@ async def _stream_chat(
     if replay_state and conversation is None:
         replay_state = None
 
+    assignments = read_chat_assignments(db)
+    original_model_retry = (
+        payload.retry_of and chat_attempt and chat_attempt.previous_attempt_id
+        and getattr(request.state, "chat_original_retry_model", None) == selected_model_key
+    )
+    if not original_model_retry and not assignments.allows_student_model(selected_model_key):
+        raise HTTPException(422, "当前模型未开放给学生，请重新选择答疑模型。")
+
     # Reattaching to a completed request consumes no model capacity or quota.
     if selected_model_config is not None:
         quota_preflight = llm_quota_service.preflight(
@@ -2801,6 +2858,7 @@ async def _stream_chat(
                 conversation=conversation,
                 student_id=current_user.id,
                 content=user_message_content,
+                model_key=selected_model_key,
                 turn_index=user_turn_index,
                 stored_attachment=stored_attachment,
                 edited_message=edited_message,
@@ -3084,6 +3142,7 @@ async def _stream_chat(
             conversation=conversation,
             student_id=current_user.id,
             content=user_message_content,
+            model_key=selected_model_key,
             turn_index=user_turn_index,
             stored_attachment=stored_attachment,
             attempt=chat_attempt,

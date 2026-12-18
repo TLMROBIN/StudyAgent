@@ -99,6 +99,14 @@ chat_topic_classify_total = Counter(
     "Topic safety classification outcomes",
     ["result"],
 )
+chat_topic_provider_requests_total = Counter(
+    "chat_topic_provider_requests_total", "Remote input classification provider requests",
+    ["provider", "model_key", "result"],
+)
+chat_topic_provider_tokens_total = Counter(
+    "chat_topic_provider_tokens_total", "Provider-reported tokens for remote input classification",
+    ["provider", "model_key", "kind"],
+)
 # 本地话题模型：result=ok/timeout/error；agreement 仅 shadow 模式记录与 LLM 判定是否一致。
 chat_topic_model_total = Counter(
     "chat_topic_model_total",

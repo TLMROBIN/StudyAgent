@@ -22,6 +22,8 @@ from backend.config import get_settings
 from backend.database import SessionLocal
 from backend.services.metrics_service import (
     chat_image_vision_call_failures_total,
+    chat_topic_provider_requests_total,
+    chat_topic_provider_tokens_total,
     llm_stream_provider_failure_total,
 )
 from backend.subjects import DIRECT_IMAGE_SUBJECT_GUIDANCE
@@ -208,6 +210,7 @@ class ProviderState:
     failures: int = 0
     open_until: datetime | None = None
     model_key: str | None = None
+    account_id: int | None = None
 
     @property
     def available(self) -> bool:
@@ -387,7 +390,7 @@ class LLMService:
             return False
         return bool(providers and self._interactive_text_options(providers[0], deep_reasoning=True))
 
-    def chat_menu_reasoning(self, models: list[LLMModelConfig]) -> list[bool]:
+    def chat_menu_reasoning(self, models: list[LLMModelConfig]) -> list[dict]:
         # Capability depends on the first candidate only. An enabled selected
         # account wins; an unavailable account falls back to the runtime list.
         runtime_providers = None
@@ -395,12 +398,14 @@ class LLMService:
         for model in models:
             account = model.provider_account
             if account and account.is_enabled:
-                options = self._model_reasoning_options(account.provider_name, model.provider_model, deep_reasoning=True)
+                options = self._model_reasoning_options(
+                    account.provider_name, account.base_url, model.provider_model, deep_reasoning=True,
+                )
             else:
                 if runtime_providers is None:
                     runtime_providers = self._runtime_providers()
-                options = runtime_providers and self._interactive_text_options(runtime_providers[0], deep_reasoning=True)
-            result.append(bool(options))
+                options = self._interactive_text_options(runtime_providers[0], deep_reasoning=True) if runtime_providers else {}
+            result.append(options)
         return result
 
     async def chat_model_statuses(self, *, force_refresh: bool = False) -> list[dict[str, str]]:
@@ -621,6 +626,7 @@ class LLMService:
                             api_key=account.api_key,
                             model=item.provider_model,
                             model_key=item.model_key,
+                            account_id=account.id,
                         )
                     )
                 return providers
@@ -733,18 +739,31 @@ class LLMService:
         temperature: float = 0.2,
         use_fallback_providers: bool = True,
         strict_model: bool = False,
+        input_topic: bool = False,
     ) -> str:
-        selected_model_key = (model_key or "") if strict_model else self.normalize_chat_model_key(model_key)
-        providers = (
-            self._database_providers_for_model(selected_model_key, strict_model=True) if strict_model
-            else self._providers_for_chat_model(selected_model_key)
-        )
+        selected_model_key = (model_key or "") if strict_model or input_topic else self.normalize_chat_model_key(model_key)
+        if strict_model or input_topic:
+            providers = self._database_providers_for_model(selected_model_key, strict_model=True)
+            if input_topic:
+                providers = [provider for provider in providers if provider.model_key == selected_model_key]
+            if not providers and input_topic and not strict_model and selected_model_key == self.DEFAULT_CHAT_MODEL_KEY:
+                # A legacy installation may have only the built-in model and env providers.
+                if not self._database_chat_model_options():
+                    providers = self._runtime_providers()
+        else:
+            providers = self._providers_for_chat_model(selected_model_key)
         if not use_fallback_providers:
             providers = providers[:1]
         for provider in providers:
             if not provider.available or not provider.base_url or not provider.api_key:
                 continue
+            metric_labels = {"provider": provider.name, "model_key": provider.model_key or selected_model_key}
             try:
+                if input_topic:
+                    if not self._allow_topic_provider_request(provider):
+                        chat_topic_provider_requests_total.labels(**metric_labels, result="quota_denied").inc()
+                        continue
+                    chat_topic_provider_requests_total.labels(**metric_labels, result="attempted").inc()
                 text = await self._complete_openai_compatible(
                     provider,
                     messages,
@@ -752,13 +771,28 @@ class LLMService:
                     temperature=temperature,
                     timeout_seconds=self.settings.llm_request_timeout_seconds,
                     client_kind="chat",
+                    **({"topic_usage_labels": metric_labels} if input_topic else {}),
                 )
+                if input_topic:
+                    chat_topic_provider_requests_total.labels(
+                        **metric_labels, result="response" if text.strip() else "empty",
+                    ).inc()
                 if text.strip():
                     self._reset_provider(provider)
                     record_model(classifier_model=provider.model)
                     return text.strip()
                 self._mark_provider_failure(provider)
+            except asyncio.CancelledError:
+                if input_topic:
+                    chat_topic_provider_requests_total.labels(**metric_labels, result="cancelled").inc()
+                raise
             except Exception as exc:
+                if input_topic:
+                    chat_topic_provider_requests_total.labels(**metric_labels, result="error").inc()
+                    logger.warning("topic_provider_failed provider=%s model_key=%s error_type=%s",
+                                   provider.name, selected_model_key, type(exc).__name__)
+                    self._mark_provider_failure(provider)
+                    continue
                 logger.warning(
                     "llm_completion_provider_failure provider=%s model=%s model_key=%s error_type=%s error=%s",
                     provider.name,
@@ -769,6 +803,22 @@ class LLMService:
                 )
                 self._mark_provider_failure(provider)
         return fallback_text.strip()
+
+    def _allow_topic_provider_request(self, provider: ProviderState) -> bool:
+        if provider.account_id is None:
+            return True
+        from backend.models.llm_model import LLMModelConfig
+        from backend.services.llm_quota_service import llm_quota_service
+
+        with self._session_factory() as db:
+            model = db.scalar(select(LLMModelConfig).where(
+                LLMModelConfig.model_key == provider.model_key,
+                LLMModelConfig.provider_account_id == provider.account_id,
+                LLMModelConfig.provider_model == provider.model,
+                LLMModelConfig.is_enabled.is_(True),
+                LLMModelConfig.capability_text.is_(True),
+            ))
+            return model is not None and llm_quota_service.allow_classifier_provider_request(model)
 
     async def stream_response(
         self,
@@ -807,6 +857,8 @@ class LLMService:
         all_attempts_rejected = True
         for index, provider in enumerate(providers):
             if not provider.available or not provider.base_url or not provider.api_key:
+                continue
+            if deep_reasoning and not self._interactive_text_options(provider, deep_reasoning=True):
                 continue
             try:
                 yielded_text = False
@@ -1296,6 +1348,7 @@ class LLMService:
         temperature: float = 0.1,
         timeout_seconds: float | None = None,
         client_kind: Literal["chat", "vision"] = "vision",
+        topic_usage_labels: dict[str, str] | None = None,
     ) -> str:
         headers = {"Authorization": f"Bearer {provider.api_key}", "Content-Type": "application/json"}
         payload = {
@@ -1307,7 +1360,9 @@ class LLMService:
         if max_completion_tokens:
             payload["max_completion_tokens"] = max_completion_tokens
         if client_kind == "chat" or provider.model.lower() == "minimax-m3.1-flash":
-            payload.update(self._interactive_text_options(provider))
+            options = self._interactive_text_options(provider)
+            options.pop("enable_thinking", None)  # ESM was verified on the streaming endpoint.
+            payload.update(options)
         url = self._chat_completions_url(provider.base_url)
         timeout = httpx.Timeout(timeout_seconds or self.settings.effective_chat_image_vision_timeout_seconds)
         client = (
@@ -1318,18 +1373,37 @@ class LLMService:
         response = await client.post(url, headers=headers, json=payload, timeout=timeout)
         response.raise_for_status()
         body = response.json()
+        if topic_usage_labels is not None:
+            try:
+                usage = self._parse_usage(body)
+            except (TypeError, ValueError):
+                usage = None
+            if usage is not None:
+                for kind in ("prompt", "completion", "reasoning"):
+                    chat_topic_provider_tokens_total.labels(**topic_usage_labels, kind=kind).inc(
+                        max(0, getattr(usage, f"{kind}_tokens")),
+                    )
+            else:
+                chat_topic_provider_requests_total.labels(**topic_usage_labels, result="usage_missing").inc()
         message = body.get("choices", [{}])[0].get("message", {})
         return _content_text(message.get("content", ""))
 
     @staticmethod
     def _interactive_text_options(provider: ProviderState, *, deep_reasoning: bool = False) -> dict:
-        return LLMService._model_reasoning_options(provider.name, provider.model, deep_reasoning=deep_reasoning)
+        return LLMService._model_reasoning_options(
+            provider.name, provider.base_url, provider.model, deep_reasoning=deep_reasoning,
+        )
 
     @staticmethod
-    def _model_reasoning_options(provider_name: str, model: str, *, deep_reasoning: bool) -> dict:
+    def _model_reasoning_options(provider_name: str, base_url: str | None, model: str, *, deep_reasoning: bool) -> dict:
+        if (
+            provider_name.casefold() == "esm" and model == "qwen/qwen3.7-plus/v2"
+            and LLMService._chat_completions_url(base_url or "") == "https://model-router.edu-aliyun.com/v1/chat/completions"
+        ):
+            return {"enable_thinking": deep_reasoning}
         # These deployed models otherwise spend the short answer budget on
         # hidden reasoning before giving the student any visible guidance.
-        if model.lower() == "minimax-m3.1-flash":
+        if provider_name.casefold() == "minimax" and model.lower() == "minimax-m3.1-flash":
             return {"reasoning_effort": "high" if deep_reasoning else "low"}
         if model.lower() == "deepseek-v4-flash" or (
             provider_name == "302ai" and model.lower() == "glm-5.3-flash"

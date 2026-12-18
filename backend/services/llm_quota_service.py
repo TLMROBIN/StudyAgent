@@ -297,21 +297,7 @@ class LLMQuotaService:
                 keys.append(QuotaCounterKey(self._user_request_day_key(user.id, model_config.model_key), policy.user_daily_request_limit))
             if policy.school_daily_request_limit:
                 keys.append(QuotaCounterKey(self._school_request_day_key(model_config.model_key), policy.school_daily_request_limit))
-            if policy.provider_rolling_5h_request_limit:
-                keys.append(
-                    QuotaCounterKey(
-                        f"quota:req:provider:{model_config.provider_account_id}:model:{model_config.model_key}:rolling5h",
-                        policy.provider_rolling_5h_request_limit,
-                    )
-                )
-            if policy.provider_weekly_request_limit:
-                iso = datetime.now(UTC).isocalendar()
-                keys.append(
-                    QuotaCounterKey(
-                        f"quota:req:provider:{model_config.provider_account_id}:model:{model_config.model_key}:week:{iso.year}-W{iso.week}",
-                        policy.provider_weekly_request_limit,
-                    )
-                )
+            keys.extend(self._provider_request_keys(model_config, policy))
             return keys, 1, 7 * 24 * 3600
 
         estimate = self._estimate_prompt_tokens(prompt_messages) + int(policy.max_completion_tokens or 0)
@@ -321,6 +307,36 @@ class LLMQuotaService:
         if policy.school_daily_token_limit:
             keys.append(QuotaCounterKey(self._school_token_day_key(model_config.model_key), policy.school_daily_token_limit))
         return keys, max(1, estimate), 24 * 3600
+
+    def allow_classifier_provider_request(self, model: LLMModelConfig) -> bool:
+        policy = model.quota_policy
+        keys = self._provider_request_keys(model, policy) if policy else []
+        if not keys:
+            return True
+        reservation = f"quota:reservation:classifier:{uuid4().hex}"
+        # An attempted provider call can consume quota even when its response times out.
+        result = self.store.reserve_quota(keys, reservation, amount=1, ttl_seconds=7 * 24 * 3600)
+        return result.allowed
+
+    @staticmethod
+    def _provider_request_keys(model_config: LLMModelConfig, policy: LLMQuotaPolicy) -> list[QuotaCounterKey]:
+        keys: list[QuotaCounterKey] = []
+        if policy.provider_rolling_5h_request_limit:
+            keys.append(
+                QuotaCounterKey(
+                    f"quota:req:provider:{model_config.provider_account_id}:model:{model_config.model_key}:rolling5h",
+                    policy.provider_rolling_5h_request_limit,
+                )
+            )
+        if policy.provider_weekly_request_limit:
+            iso = datetime.now(UTC).isocalendar()
+            keys.append(
+                QuotaCounterKey(
+                    f"quota:req:provider:{model_config.provider_account_id}:model:{model_config.model_key}:week:{iso.year}-W{iso.week}",
+                    policy.provider_weekly_request_limit,
+                )
+            )
+        return keys
 
     @staticmethod
     def _estimate_prompt_tokens(prompt_messages: list[dict[str, Any]]) -> int:
