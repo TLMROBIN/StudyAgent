@@ -111,7 +111,6 @@ const MODEL_STATUS_REFRESH_MS = 300000
 const form = reactive({
   subject: '物理',
   message: '',
-  llmModel: '',
   deepReasoning: false,
   roleId: null as number | null,
 })
@@ -203,6 +202,11 @@ const chatSubjects = ref<ChatSubjectOption[]>([])
 const chatSubjectsLoading = ref(false)
 const chatSubjectsError = ref(false)
 const chatModels = ref<ChatModelOption[]>(DEFAULT_CHAT_MODELS)
+const modelPickerOpen = ref(false)
+const modelPickerTrigger = ref<HTMLButtonElement | null>(null)
+const chosenModel = shallowRef<ChatModelOption | null>(null)
+const modelCatalogLoaded = ref(false)
+let modelCatalogRequest = 0
 const agentRoles = ref<AgentRolePublic[]>([])
 const chatModelStatuses = ref<Record<string, ChatModelStatus>>({})
 const modelStatusLoading = ref(false)
@@ -289,10 +293,13 @@ const visibleRecommendations = computed(() => (
   recommendationPool.value.slice(recommendationOffset.value, recommendationOffset.value + RECOMMENDATION_PAGE_SIZE)
 ))
 
-const selectedModelStatus = computed(() => chatModelStatuses.value[form.llmModel]?.status || 'unknown')
-const selectedModel = computed(() => chatModels.value.find((item) => item.key === form.llmModel) || null)
+const defaultModel = computed(() => chatModels.value[0])
+const selectedModel = computed(() => chosenModel.value
+  ? chatModels.value.find(item => item.key === chosenModel.value?.key) ?? chosenModel.value
+  : defaultModel.value)
 const canUseDeepReasoning = computed(() => Boolean(selectedModel.value?.supports_deep_reasoning))
-const selectedModelQuotaExhausted = computed(() => Boolean(selectedModel.value?.quota?.quota_exhausted))
+const selectedModelProblem = computed(() => modelProblem(selectedModel.value))
+const selectedModelQuota = computed(() => modelQuotaLabel(selectedModel.value))
 const selectedSubject = computed(() => chatSubjects.value.find((item) => item.name === form.subject))
 const subjectUnavailableMessage = computed(() => {
   if (chatSubjectsError.value) return '学科列表暂时无法加载，请重试。'
@@ -312,15 +319,6 @@ const showCompletionAction = computed(() => Boolean(
   currentConversationId.value
   && (currentConversationResolved.value || studentMessageCount.value >= 2),
 ))
-const serviceStatusLabel = computed(() => {
-  if (selectedModelQuotaExhausted.value || selectedModelStatus.value === 'unavailable') {
-    return '正在切换可用服务'
-  }
-  if (selectedModelStatus.value === 'available') {
-    return '答疑服务可用'
-  }
-  return modelStatusLoading.value ? '正在检测答疑服务' : '答疑服务状态待确认'
-})
 const sessionStageLabel = computed(() => (
   currentConversationResolved.value ? '已完成本次思考' : stageLabel(guidanceStage.value)
 ))
@@ -379,8 +377,7 @@ const canRetryQuestion = computed(() => Boolean(
 ))
 const canSendToSelectedModel = computed(() => (
   !composerLocked.value
-  && selectedModelStatus.value !== 'unavailable'
-  && !selectedModelQuotaExhausted.value
+  && !selectedModelProblem.value
 ))
 const hasRecommendations = computed(() => visibleRecommendations.value.length > 0)
 const canRequestRecommendations = computed(() => {
@@ -839,17 +836,73 @@ function refreshSubjectsOnFocus() {
 }
 
 async function loadChatModels() {
+  const request = ++modelCatalogRequest
   try {
     const models = await fetchChatModels()
-    chatModels.value = models.length ? models : DEFAULT_CHAT_MODELS
-    if (!chatModels.value.some((item) => item.key === form.llmModel)) {
-      form.llmModel = chatModels.value[0]?.key || 'glm-5.3-flash-chat'
-    }
-    selectBestAvailableModel()
+    if (request !== modelCatalogRequest) return
+    chatModels.value = models
+    modelCatalogLoaded.value = true
   } catch {
-    chatModels.value = DEFAULT_CHAT_MODELS
-    selectBestAvailableModel()
+    if (request !== modelCatalogRequest) return
+    chatModels.value = chatModels.value.map(model => ({ ...model, quota: undefined }))
   }
+}
+
+function openModelPicker() {
+  modelPickerOpen.value = true
+  void loadChatModels()
+  void refreshChatModelStatuses()
+}
+
+function modelChoiceStorageKey() {
+  return `studyagent:chat-model:${authStore.user?.id ?? 'student'}`
+}
+
+function restoreChatModelChoice() {
+  try {
+    const saved = JSON.parse(readDraftStorageValue(modelChoiceStorageKey()) || 'null')
+    if (typeof saved?.key === 'string' && typeof saved.name === 'string') {
+      chosenModel.value = { key: saved.key, name: saved.name, description: '' }
+    }
+  } catch { /* An invalid session value leaves the default route selected. */ }
+}
+
+function chooseChatModel(model: ChatModelOption | null) {
+  if (sending.value || (model && modelProblem(model))) return
+  chosenModel.value = model
+  if (model) {
+    writeDraftStorageValue(modelChoiceStorageKey(), JSON.stringify({ key: model.key, name: model.name }))
+  } else {
+    removeDraftStorageValue(modelChoiceStorageKey())
+  }
+  modelPickerOpen.value = false
+}
+
+const MODEL_UNAVAILABLE = '模型暂不可用'
+const MODEL_QUOTA_EXHAUSTED = '今日额度已用完'
+
+function modelProblem(model?: ChatModelOption): string {
+  if (!model) return modelCatalogLoaded.value ? MODEL_UNAVAILABLE : ''
+  if (modelCatalogLoaded.value && !chatModels.value.some(item => item.key === model.key)) return MODEL_UNAVAILABLE
+  if (model.quota?.quota_exhausted) return MODEL_QUOTA_EXHAUSTED
+  return chatModelStatuses.value[model.key]?.status === 'unavailable' ? MODEL_UNAVAILABLE : ''
+}
+
+function modelQuotaLabel(model?: ChatModelOption): string {
+  const quota = chatModels.value.find(item => item.key === model?.key)?.quota
+  if (!quota) return '今日额度未知'
+  if (model?.billing_mode === 'free_local') return '今日额度不限'
+  const tokens = model?.billing_mode === 'token_usage'
+  const unit = tokens ? 'Token' : '次'
+  const limit = tokens ? quota.daily_token_limit : quota.daily_request_limit
+  const remaining = tokens ? quota.remaining_tokens : quota.remaining_requests
+  if (typeof limit === 'number' && typeof remaining === 'number') {
+    return `今日剩余 ${remaining.toLocaleString('zh-CN')} / ${limit.toLocaleString('zh-CN')} ${unit}`
+  }
+  if (limit == null && (quota.message === '不限次数' || quota.message === '不限 tokens')) {
+    return `今日不限${tokens ? ' Token' : '次数'}`
+  }
+  return '今日额度未知'
 }
 
 async function loadAgentRoles(subject = form.subject) {
@@ -871,39 +924,15 @@ async function loadAgentRoles(subject = form.subject) {
 }
 
 async function refreshChatModelStatuses() {
+  if (modelStatusLoading.value) return
   modelStatusLoading.value = true
   try {
     const statuses = await fetchChatModelStatuses()
     chatModelStatuses.value = Object.fromEntries(statuses.map((item) => [item.key, item]))
-    selectBestAvailableModel()
   } catch {
     chatModelStatuses.value = {}
   } finally {
     modelStatusLoading.value = false
-  }
-}
-
-function chatModelStatus(modelKey: string): ChatModelStatus {
-  return chatModelStatuses.value[modelKey] || {
-    key: modelKey,
-    status: modelStatusLoading.value ? 'unknown' : 'unknown',
-    message: modelStatusLoading.value ? '检测中' : '状态未知',
-  }
-}
-
-function isChatModelUnavailable(modelKey: string): boolean {
-  const model = chatModels.value.find((item) => item.key === modelKey)
-  return chatModelStatus(modelKey).status === 'unavailable' || Boolean(model?.quota?.quota_exhausted)
-}
-
-function selectBestAvailableModel() {
-  const current = chatModels.value.find((item) => item.key === form.llmModel)
-  if (current && !isChatModelUnavailable(current.key)) {
-    return
-  }
-  const next = chatModels.value.find((item) => !isChatModelUnavailable(item.key))
-  if (next) {
-    form.llmModel = next.key
   }
 }
 
@@ -1207,6 +1236,7 @@ interface PendingChat {
   conversationId: number | null
   historyLength: number
   deepReasoning: boolean
+  modelKey?: string | null
   editMessageId?: number | null
   hadImage?: boolean
   userMessageId?: number
@@ -1323,6 +1353,7 @@ async function stopStreaming() {
   } finally {
     stopping.value = false
     sending.value = false
+    void loadChatModels()
   }
 }
 
@@ -1823,10 +1854,10 @@ function chatFailureMessage(error: unknown): string {
   if (error instanceof StreamResponseError) {
     if (error.code === 'quota_settlement_unconfirmed') return message
     if (error.code === 'upstream_busy') return '答疑服务暂时繁忙，请稍后重试。'
-    if (error.code === 'upstream_quota') return '所选模型暂时不可用，请切换模型或联系老师。'
+    if (error.code === 'upstream_quota') return `${MODEL_UNAVAILABLE}，可以切换模型。草稿已保留。`
     if (error.code === 'upstream_connection_failed') return '答疑服务连接中断或超时，请稍后重试。'
     if (error.code === 'chat_resume_not_found') return '暂时无法确认上次回复，请先在学习记录中查看。'
-    if (error.code === 'llm_quota_exhausted' && error.status === 429) return message
+    if (error.code === 'llm_quota_exhausted' && error.status === 429) return `${message} 可以切换模型。草稿已保留。`
     if (error.code === 'llm_quota_unavailable' && error.status === 503) return '暂时无法检查本站额度，请稍后重试。'
   }
   if (message === '模型调用失败，请联系管理员老师或稍后再试。'
@@ -2130,6 +2161,7 @@ async function runMessage(
     conversationId: currentConversationId.value,
     historyLength: messages.value.length,
     deepReasoning: form.deepReasoning && canUseDeepReasoning.value,
+    modelKey: chosenModel.value?.key ?? null,
     editMessageId: revision?.messageId,
     hadImage: Boolean(attachment),
     userMessageId: retry?.userMessageId,
@@ -2164,8 +2196,8 @@ async function runMessage(
         message,
         conversation_id: currentConversationId.value,
         edit_message_id: revision?.messageId,
-        llm_model: form.llmModel,
-        deep_reasoning: form.deepReasoning && canUseDeepReasoning.value,
+        llm_model: pending.modelKey,
+        deep_reasoning: pending.deepReasoning,
         role_id: form.roleId,
         request_id: pending.requestId,
         retry_of: retry?.requestId,
@@ -2328,6 +2360,13 @@ async function runMessage(
     console.error(error)
     // A lost connection keeps its pointer so reopening can attach again.
     const status = requestStatus(error)
+    if (pending.userMessageId || retry || status === 422 || (error instanceof StreamResponseError
+      && ['llm_quota_exhausted', 'llm_quota_unavailable', 'upstream_quota'].includes(error.code ?? ''))) {
+      void loadChatModels()
+    }
+    if (status === 422 || (error instanceof StreamResponseError && error.code === 'upstream_quota')) {
+      void refreshChatModelStatuses()
+    }
     const retryAdmissionRefused = Boolean(retry && error instanceof StreamResponseError
       && error.code === 'chat_queue_admission_refused')
     const resumeUnavailable = error instanceof StreamResponseError && error.code === 'chat_resume_not_found'
@@ -2402,6 +2441,9 @@ async function runMessage(
     if (retryAdmissionRefused && retry?.userMessageId) {
       retryMessageId.value = retry.userMessageId
     }
+    const quotaRejectedBeforeTurn = !pending.userMessageId && error instanceof StreamResponseError
+      && ['llm_quota_exhausted', 'llm_quota_unavailable'].includes(error.code ?? '')
+    if (quotaRejectedBeforeTurn) messages.value.splice(pending.historyLength)
     const failedUser = messages.value[pending.historyLength]
     if (failedUser?.role === 'user') {
       failedUser.id = pending.userMessageId
@@ -2411,7 +2453,7 @@ async function runMessage(
         retryMessageId.value = pending.userMessageId
       }
     }
-    if (last && last.role === 'assistant') {
+    if (last?.role === 'assistant' && !quotaRejectedBeforeTurn) {
       last.error = failureMessage
       last.suggested_replies = []
     }
@@ -2443,6 +2485,7 @@ onBeforeUnmount(() => {
 })
 
 onMounted(async () => {
+  restoreChatModelChoice()
   void refreshChatPermissionNotice()
   void loadNotifications()
   document.addEventListener('visibilitychange', refreshSubjectsOnFocus)
@@ -2527,7 +2570,7 @@ onMounted(async () => {
             </button>
             <template #dropdown>
               <el-dropdown-menu>
-                <el-dropdown-item command="settings">
+                <el-dropdown-item v-if="agentRoles.length" command="settings">
                   {{ settingsOpen ? '收起引导设置' : '引导设置' }}
                 </el-dropdown-item>
                 <el-dropdown-item command="guide">
@@ -2547,18 +2590,12 @@ onMounted(async () => {
 
       <section
         v-if="settingsOpen"
+        v-show="agentRoles.length > 0"
         id="study-session-settings"
         class="study-session-settings"
         aria-label="答疑引导设置"
       >
-        <div class="study-service-status" role="status" aria-live="polite">
-          <span class="study-service-dot" :data-status="selectedModelStatus"></span>
-          <div>
-            <strong>{{ serviceStatusLabel }}</strong>
-            <span>系统会自动选择当前最合适的答疑服务。</span>
-          </div>
-        </div>
-        <label v-if="agentRoles.length" class="study-setting-field">
+        <label class="study-setting-field">
           <span>引导方式（可选）</span>
           <el-select
             v-model="form.roleId"
@@ -2775,6 +2812,22 @@ onMounted(async () => {
             </el-dropdown>
             <span class="composer-helper">先检查题图完整，再发送（一次 1 张）</span>
           </div>
+          <button
+            ref="modelPickerTrigger"
+            type="button"
+            class="ghost-button chat-model-trigger"
+            aria-haspopup="dialog"
+            :aria-expanded="modelPickerOpen"
+            :disabled="sending"
+            @click="openModelPicker"
+          >
+            <strong>
+              <span class="sr-only">答疑模型 · </span>
+              {{ selectedModel?.name || '默认答疑' }}<template v-if="!chosenModel && selectedModel">（默认）</template>
+              <span aria-hidden="true">⌄</span>
+            </strong>
+            <small>{{ selectedModelQuota }}<template v-if="selectedModelProblem"> · {{ selectedModelProblem }}</template></small>
+          </button>
           <label class="deep-reasoning-control">
             <input v-model="form.deepReasoning" type="checkbox" :disabled="sending || composerLocked || !canUseDeepReasoning" />
             <span>深度推理</span>
@@ -2797,8 +2850,44 @@ onMounted(async () => {
             </button>
           </div>
         </div>
+        <p class="sr-only" role="status" aria-atomic="true">
+          {{ selectedModel?.name }}，{{ selectedModelQuota }}{{ selectedModelProblem ? `，${selectedModelProblem}` : '' }}
+        </p>
         <p class="sr-only" aria-live="polite" aria-atomic="true">{{ screenReaderAnnouncement }}</p>
       </div>
+
+      <el-dialog
+        v-model="modelPickerOpen"
+        title="选择答疑模型"
+        width="min(460px, calc(100vw - 32px))"
+        append-to-body
+        @closed="modelPickerTrigger?.focus()"
+      >
+        <div class="chat-model-options">
+          <button
+            type="button"
+            :aria-current="!chosenModel ? 'true' : undefined"
+            @click="chooseChatModel(null)"
+          >
+            <strong>默认模型<template v-if="defaultModel"> · {{ defaultModel.name }}</template></strong>
+            <small>{{ modelQuotaLabel(defaultModel) }}<template v-if="modelProblem(defaultModel)"> · {{ modelProblem(defaultModel) }}</template></small>
+          </button>
+          <button
+            v-for="model in chatModels"
+            :key="model.key"
+            type="button"
+            :aria-current="chosenModel?.key === model.key ? 'true' : undefined"
+            :disabled="!!modelProblem(model)"
+            @click="chooseChatModel(model)"
+          >
+            <strong>{{ model.name }}</strong>
+            <small>
+              {{ modelQuotaLabel(model) }}<template v-if="modelProblem(model)"> · {{ modelProblem(model) }}</template>
+              <template v-if="model.supports_deep_reasoning"> · 支持深度推理</template>
+            </small>
+          </button>
+        </div>
+      </el-dialog>
 
       <section v-if="SHOW_RECOMMENDATION_PANEL" class="recommendation-panel">
         <div class="panel-header panel-header--stack">
