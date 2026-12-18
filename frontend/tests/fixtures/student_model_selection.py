@@ -51,12 +51,13 @@ with factory() as db:
         ('retry', '实验答疑', 'request_count', 3),
         ('offline', '离线答疑', 'request_count', 5),
         ('local', '本地答疑', 'free_local', None),
+        ('backup', '备用答疑', 'request_count', 6),
         ('vision', '仅拍照识别', 'free_local', None),
     ]):
         model = LLMModelConfig(model_key=key, display_name=name,
             provider_account_id=(offline if key == 'offline' else account).id,
             provider_model='deepseek-v4-flash' if key == 'reasoning' else key,
-            sort_order=order, is_primary=order == 0,
+            sort_order=order, is_primary=order == 0, is_fallback=key == "backup",
             capability_text=(key != 'vision'), capability_vision=(key == 'vision'))
         model.quota_policy = LLMQuotaPolicy(billing_mode=QuotaBillingMode(mode),
             user_daily_request_limit=limit if mode == 'request_count' else None,
@@ -82,7 +83,7 @@ chat.suggested_reply_service.generate = suggestions
 async def simulate_provider(provider, messages, **kwargs):
     calls[provider.model] += 1
     await asyncio.sleep(.35)
-    if provider.model == 'retry' and calls[provider.model] == 1:
+    if (provider.model in {'basic', 'retry'}) and calls[provider.model] == 1:
         raise LLMCallError(code='upstream_busy', rejected_before_output=True)
     yield LLMStreamEvent('chunk', content='你能先说说题目给出了哪些已知条件吗？',
                          provider_name=provider.name, provider_model=provider.model)

@@ -40,6 +40,7 @@ class RequestReplayService:
         requested_role_id: int | None = None,
         deep_reasoning: bool = False,
         edit_message_id: int | None = None,
+        explicit_model: bool = False,
     ) -> str:
         payload = {
             "subject": subject.strip(),
@@ -51,6 +52,8 @@ class RequestReplayService:
         }
         if deep_reasoning:
             payload["deep_reasoning"] = True
+        if explicit_model:
+            payload["explicit_model"] = True
         if edit_message_id is not None:
             payload["edit_message_id"] = edit_message_id
         return sha256(json.dumps(payload, ensure_ascii=False, sort_keys=True).encode("utf-8")).hexdigest()

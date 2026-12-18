@@ -73,7 +73,11 @@ try {
   await page.keyboard.press('Escape')
   await closed()
   await expect(composer).toHaveValue('函数奇偶性怎么判断？')
-  assert.equal((await submission()).form.get('llm_model'), null)
+  const auto = await submission()
+  assert.equal(auto.form.get('llm_model'), null)
+  assert.equal(auto.form.get('explicit_model'), null)
+  await expect(page.getByText('默认答疑已改用备用模型。', { exact: true }).filter({ visible: true }).last()).toBeVisible()
+  await shot(page, 'desktop-default-fallback')
   await expect(trigger).toContainText('3 / 4 次')
 
   await composer.fill('圆周运动的向心力怎么判断？')
@@ -89,6 +93,7 @@ try {
   await expect(composer).toHaveValue('圆周运动的向心力怎么判断？')
   const quick = await submission()
   assert.equal(quick.form.get('llm_model'), 'quick')
+  assert.equal(quick.form.get('explicit_model'), 'true')
   await expect(trigger).toBeDisabled()
   await expect(trigger).toContainText('0 / 1 次')
   await expect(trigger).toContainText('今日额度已用完')
@@ -117,6 +122,7 @@ try {
   const retried = await submission(retry)
   assert.equal(retried.form.get('retry_of'), failed.form.get('request_id'))
   assert.equal(retried.form.get('llm_model'), 'retry')
+  assert.equal(retried.form.get('explicit_model'), 'true')
   await expect(trigger).toContainText('2 / 3 次')
 
   const replay = await context.request.post(retried.request.url(), {
@@ -157,7 +163,7 @@ try {
   await closed()
   await expect(trigger).toContainText('推理答疑')
   const finalEvidence = await (await context.request.get('/api/__fixture__/evidence')).json()
-  assert.deepEqual(finalEvidence.calls, { basic: 1, quick: 1, retry: 2, 'deepseek-v4-flash': 1 })
+  assert.deepEqual(finalEvidence.calls, { basic: 1, backup: 1, quick: 1, retry: 2, 'deepseek-v4-flash': 1 })
   assert.equal(finalEvidence.ledger.length, 4)
   assert.deepEqual(errors, [])
   console.log('PASS desktop', JSON.stringify(finalEvidence))

@@ -298,7 +298,7 @@ const selectedModel = computed(() => chosenModel.value
   ? chatModels.value.find(item => item.key === chosenModel.value?.key) ?? chosenModel.value
   : defaultModel.value)
 const canUseDeepReasoning = computed(() => Boolean(selectedModel.value?.supports_deep_reasoning))
-const selectedModelProblem = computed(() => modelProblem(selectedModel.value))
+const selectedModelProblem = computed(() => modelProblem(selectedModel.value, !!chosenModel.value))
 const selectedModelQuota = computed(() => modelQuotaLabel(selectedModel.value))
 const selectedSubject = computed(() => chatSubjects.value.find((item) => item.name === form.subject))
 const subjectUnavailableMessage = computed(() => {
@@ -868,7 +868,7 @@ function restoreChatModelChoice() {
 }
 
 function chooseChatModel(model: ChatModelOption | null) {
-  if (sending.value || (model && modelProblem(model))) return
+  if (sending.value || (model && modelProblem(model, true))) return
   chosenModel.value = model
   if (model) {
     writeDraftStorageValue(modelChoiceStorageKey(), JSON.stringify({ key: model.key, name: model.name }))
@@ -881,11 +881,13 @@ function chooseChatModel(model: ChatModelOption | null) {
 const MODEL_UNAVAILABLE = '模型暂不可用'
 const MODEL_QUOTA_EXHAUSTED = '今日额度已用完'
 
-function modelProblem(model?: ChatModelOption): string {
+function modelProblem(model?: ChatModelOption, explicit = false): string {
   if (!model) return modelCatalogLoaded.value ? MODEL_UNAVAILABLE : ''
   if (modelCatalogLoaded.value && !chatModels.value.some(item => item.key === model.key)) return MODEL_UNAVAILABLE
   if (model.quota?.quota_exhausted) return MODEL_QUOTA_EXHAUSTED
-  return chatModelStatuses.value[model.key]?.status === 'unavailable' ? MODEL_UNAVAILABLE : ''
+  const status = chatModelStatuses.value[model.key]
+  const availability = explicit ? status?.explicit_status ?? status?.status : status?.status
+  return availability === 'unavailable' ? MODEL_UNAVAILABLE : ''
 }
 
 function modelQuotaLabel(model?: ChatModelOption): string {
@@ -1853,6 +1855,7 @@ function chatFailureMessage(error: unknown): string {
   const message = requestErrorMessage(error)
   if (error instanceof StreamResponseError) {
     if (error.code === 'quota_settlement_unconfirmed') return message
+    if (error.code === 'selected_model_unavailable') return `${message} 草稿已保留。`
     if (error.code === 'upstream_busy') return '答疑服务暂时繁忙，请稍后重试。'
     if (error.code === 'upstream_quota') return `${MODEL_UNAVAILABLE}，可以切换模型。草稿已保留。`
     if (error.code === 'upstream_connection_failed') return '答疑服务连接中断或超时，请稍后重试。'
@@ -2197,6 +2200,7 @@ async function runMessage(
         conversation_id: currentConversationId.value,
         edit_message_id: revision?.messageId,
         llm_model: pending.modelKey,
+        explicit_model: Boolean(pending.modelKey),
         deep_reasoning: pending.deepReasoning,
         role_id: form.roleId,
         request_id: pending.requestId,
@@ -2245,6 +2249,10 @@ async function runMessage(
             }
             void loadAgentRoles()
           }
+        }
+        if (event === 'model_route' && data.fallback === true) {
+          screenReaderAnnouncement.value = '默认答疑已改用备用模型。'
+          ElMessage.info('默认答疑已改用备用模型。')
         }
         if (event === 'restart') {
           const last = messages.value[messages.value.length - 1]
@@ -2877,12 +2885,12 @@ onMounted(async () => {
             :key="model.key"
             type="button"
             :aria-current="chosenModel?.key === model.key ? 'true' : undefined"
-            :disabled="!!modelProblem(model)"
+            :disabled="!!modelProblem(model, true)"
             @click="chooseChatModel(model)"
           >
             <strong>{{ model.name }}</strong>
             <small>
-              {{ modelQuotaLabel(model) }}<template v-if="modelProblem(model)"> · {{ modelProblem(model) }}</template>
+              {{ modelQuotaLabel(model) }}<template v-if="modelProblem(model, true)"> · {{ modelProblem(model, true) }}</template>
               <template v-if="model.supports_deep_reasoning"> · 支持深度推理</template>
             </small>
           </button>

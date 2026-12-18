@@ -207,6 +207,7 @@ class ProviderState:
     model: str
     failures: int = 0
     open_until: datetime | None = None
+    model_key: str | None = None
 
     @property
     def available(self) -> bool:
@@ -230,6 +231,8 @@ class LLMStreamEvent:
     usage: LLMUsage | None = None
     provider_name: str = ""
     provider_model: str = ""
+    model_key: str | None = None
+    used_fallback: bool = False
 
 
 MODEL_CALL_FAILED_MESSAGE = "模型调用失败，请联系管理员老师或稍后再试。"
@@ -255,6 +258,7 @@ class LLMCallError(RuntimeError):
 
 
 _CHAT_FAILURE_MESSAGES = {
+    "selected_model_unavailable": "所选模型暂不可用，可以重试或切换模型。",
     "upstream_busy": "答疑服务暂时繁忙，请稍后重试。",
     "upstream_quota": "所选模型暂时不可用，请切换模型或联系老师。",
     "upstream_connection_failed": "答疑服务连接中断或超时，请稍后重试。",
@@ -415,6 +419,10 @@ class LLMService:
                 if force_refresh
                 else self._configured_chat_model_status(key)
             )
+            candidates = self._database_providers_for_model(key, strict_model=True)
+            status["explicit_status"] = (
+                "available" if any(p.available and p.base_url and p.api_key for p in candidates) else "unavailable"
+            )
             self._model_status_cache[key] = (datetime.now(UTC), status)
             statuses.append(status)
         return statuses
@@ -564,7 +572,7 @@ class LLMService:
         except Exception:
             return []
 
-    def _database_providers_for_model(self, model_key: str) -> list[ProviderState]:
+    def _database_providers_for_model(self, model_key: str, *, strict_model: bool = False) -> list[ProviderState]:
         try:
             from sqlalchemy import select
             from sqlalchemy.orm import selectinload
@@ -582,7 +590,7 @@ class LLMService:
                         LLMModelConfig.capability_text.is_(True),
                     )
                 )
-                if not selected or not selected.provider_account or not selected.provider_account.is_enabled:
+                if not selected or not selected.provider_account or (not strict_model and not selected.provider_account.is_enabled):
                     return []
                 fallback_rows = session.scalars(
                     select(LLMModelConfig)
@@ -600,12 +608,19 @@ class LLMService:
                     account = item.provider_account
                     if not account or not account.is_enabled:
                         continue
+                    if strict_model and (
+                        account.provider_name != selected.provider_account.provider_name
+                        or item.provider_model != selected.provider_model
+                        or (item.id != selected.id and item.provider_account_id == selected.provider_account_id)
+                    ):
+                        continue
                     providers.append(
                         ProviderState(
                             name=account.provider_name,
                             base_url=account.base_url,
                             api_key=account.api_key,
                             model=item.provider_model,
+                            model_key=item.model_key,
                         )
                     )
                 return providers
@@ -717,9 +732,13 @@ class LLMService:
         max_completion_tokens: int | None = None,
         temperature: float = 0.2,
         use_fallback_providers: bool = True,
+        strict_model: bool = False,
     ) -> str:
-        selected_model_key = self.normalize_chat_model_key(model_key)
-        providers = self._providers_for_chat_model(selected_model_key)
+        selected_model_key = (model_key or "") if strict_model else self.normalize_chat_model_key(model_key)
+        providers = (
+            self._database_providers_for_model(selected_model_key, strict_model=True) if strict_model
+            else self._providers_for_chat_model(selected_model_key)
+        )
         if not use_fallback_providers:
             providers = providers[:1]
         for provider in providers:
@@ -773,12 +792,20 @@ class LLMService:
         temperature: float | None = None,
         top_p: float | None = None,
         deep_reasoning: bool = False,
+        strict_model: bool = False,
     ) -> AsyncIterator[LLMStreamEvent]:
-        selected_model_key = self.normalize_chat_model_key(model_key)
+        selected_model_key = (model_key or "") if strict_model else self.normalize_chat_model_key(model_key)
+        providers = (
+            self._database_providers_for_model(selected_model_key, strict_model=True) if strict_model
+            else self._providers_for_chat_model(selected_model_key)
+        )
         fallback_reason = "no_available_provider"
-        terminal_error = LLMCallError()
+        terminal_error = (
+            LLMCallError(code="selected_model_unavailable", rejected_before_output=True) if strict_model
+            else LLMCallError()
+        )
         all_attempts_rejected = True
-        for provider in self._providers_for_chat_model(selected_model_key):
+        for index, provider in enumerate(providers):
             if not provider.available or not provider.base_url or not provider.api_key:
                 continue
             try:
@@ -796,6 +823,8 @@ class LLMService:
                                 content=chunk,
                                 provider_name=provider.name,
                                 provider_model=provider.model,
+                                model_key=provider.model_key,
+                                used_fallback=index > 0,
                             )
                 else:
                     async with closing_llm_stream(self._stream_openai_compatible_events(
@@ -819,6 +848,8 @@ class LLMService:
                             if not event.content:
                                 continue
                             yielded_text = True
+                            event.model_key = provider.model_key
+                            event.used_fallback = index > 0
                             yield event
                             if pending_usage_events:
                                 for usage_event in pending_usage_events:
@@ -843,6 +874,8 @@ class LLMService:
                     selected_model_key,
                 )
                 self._mark_provider_failure(provider)
+                if strict_model:
+                    break
             except Exception as exc:
                 fallback_reason = "provider_exception"
                 if isinstance(exc, LLMCallError):
@@ -853,6 +886,11 @@ class LLMService:
                     )
                 else:
                     terminal_error = _chat_provider_failure(provider.name, http_status=self._http_status_code(exc))
+                if strict_model and (terminal_error.code == "upstream_quota" or terminal_error.http_status in {401, 403, 404}):
+                    terminal_error = LLMCallError(
+                        code="selected_model_unavailable", rejected_before_output=True,
+                        http_status=terminal_error.http_status, business_code=terminal_error.business_code,
+                    )
                 all_attempts_rejected &= terminal_error.rejected_before_output and not yielded_text
                 terminal_error.rejected_before_output = all_attempts_rejected
                 llm_stream_provider_failure_total.labels(
@@ -873,8 +911,8 @@ class LLMService:
                     terminal_error.business_code,
                 )
                 self._mark_provider_failure(provider)
-                if yielded_text:
-                    # A second provider must not append a new answer to a partial one.
+                if yielded_text or (strict_model and not terminal_error.rejected_before_output):
+                    # An unconfirmed attempt may already be generating or billing upstream.
                     if terminal_error is exc:
                         raise
                     raise terminal_error from exc

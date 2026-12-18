@@ -16,6 +16,7 @@ _OPERATION = re.compile(rf"({_NUMBER})\s*([+*/−×÷-])\s*({_NUMBER})")
 
 async def math_step_evidence(
     student_text: str, history: list[tuple[str, str]], image_context: str, model_key: str,
+    *, strict_model: bool = False,
 ) -> str:
     submission = _SUBMISSION.fullmatch(student_text.strip())
     if not submission or not history or history[-1][0] != "assistant":
@@ -39,7 +40,9 @@ async def math_step_evidence(
     ]
     try:
         raw = await asyncio.wait_for(
-            llm_service.complete_response(messages, model_key=model_key, max_completion_tokens=128), timeout=6,
+            llm_service.complete_response(
+                messages, model_key=model_key, max_completion_tokens=128, strict_model=strict_model,
+            ), timeout=6,
         )
         data = json.loads(raw.strip().removeprefix("```json").removesuffix("```").strip())
     except (TimeoutError, ValueError):
@@ -75,7 +78,7 @@ async def math_step_evidence(
     )
 
 async def confirms_intermediate_step(
-    messages: list[dict[str, str]], candidate: str, model_key: str,
+    messages: list[dict[str, str]], candidate: str, model_key: str, *, strict_model: bool = False,
 ) -> bool:
     """Review a complete reply only when its only rule hits are ambiguous numerical forms."""
     instructions = (
@@ -89,7 +92,7 @@ async def confirms_intermediate_step(
         verdict = await asyncio.wait_for(llm_service.complete_response(
             [{"role": "system", "content": instructions}, {"role": "user", "content": json.dumps(
                 {"task_and_history": messages, "candidate": candidate}, ensure_ascii=False)}],
-            model_key=model_key, max_completion_tokens=20, temperature=0,
+            model_key=model_key, max_completion_tokens=20, temperature=0, strict_model=strict_model,
         ), timeout=7)
     except TimeoutError:
         return False

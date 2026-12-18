@@ -316,9 +316,10 @@ async def _stream_llm_events(
     temperature: float | None = None,
     top_p: float | None = None,
     deep_reasoning: bool = False,
+    strict_model: bool = False,
 ):
     stream_response_func = getattr(llm_service.stream_response, "__func__", None)
-    if stream_response_func is not LLMService.stream_response:
+    if not strict_model and stream_response_func is not LLMService.stream_response:
         async with closing_llm_stream(_stream_llm_response(messages, fallback_text, model_key=model_key)) as stream:
             async for chunk in stream:
                 yield LLMStreamEvent(type="chunk", content=chunk)
@@ -331,6 +332,7 @@ async def _stream_llm_events(
         temperature=temperature,
         top_p=top_p,
         deep_reasoning=deep_reasoning,
+        strict_model=strict_model,
     )) as stream:
         async for event in stream:
             yield event
@@ -373,6 +375,7 @@ async def _classify_subject_mode(
     has_image_turn: bool,
     practice_review_turn: bool,
     model_key: str | None,
+    strict_model: bool = False,
 ) -> SubjectTeachingMode | None:
     """混合式意图识别：规则快路径 + 低置信时 LLM 分类兜底。
 
@@ -402,6 +405,7 @@ async def _classify_subject_mode(
         subject=subject,
         model_key=model_key,
         timeout_seconds=intent_cfg.get("timeout_seconds"),
+        **({"strict_model": True} if strict_model else {}),
     )
 
 
@@ -531,6 +535,7 @@ async def _validate_stream_answer(
     model_key: str,
     check_topic: bool = False,
     math_context: list[dict[str, str]] | None = None,
+    strict_model: bool = False,
 ):
     started = perf_counter()
     try:
@@ -540,7 +545,9 @@ async def _validate_stream_answer(
             remaining = filter_service.validate_answer(
                 text, subject=subject, question=question, reviewed_math_calculation=True,
             )
-            if remaining.allowed and await confirms_intermediate_step(math_context, text, model_key):
+            if remaining.allowed and await confirms_intermediate_step(
+                math_context, text, model_key, **({"strict_model": True} if strict_model else {}),
+            ):
                 logger.info("math_intermediate_step_verified rule=%s", validation.rule_id)
                 validation = remaining
                 check_topic = True
@@ -550,6 +557,7 @@ async def _validate_stream_answer(
                 subject=subject,
                 model_key=model_key,
                 kind="output",
+                **({"strict_model": True} if strict_model else {}),
             )
             if verdict == "off_topic":
                 return OutputValidation(False, ["off_topic_output"])
@@ -564,6 +572,7 @@ async def _validate_stream_answer(
 
 async def _repair_math_followup(
     messages: list[dict[str, str]], *, visible: str, question: str, model_key: str, token_limit: int,
+    strict_model: bool = False,
 ) -> str:
     """Generate at most one replacement from the original task, history and image evidence."""
     instruction = (
@@ -580,6 +589,7 @@ async def _repair_math_followup(
     try:
         answer = await asyncio.wait_for(llm_service.complete_response(
             repair_messages, model_key=model_key, max_completion_tokens=min(token_limit, 400),
+            **({"strict_model": True} if strict_model else {}),
         ), timeout=15)
     except (TimeoutError, LLMCallError):
         answer = ""
@@ -590,7 +600,7 @@ async def _repair_math_followup(
         combined = f"{visible}\n\n{answer}" if visible else answer
         checked = await _validate_stream_answer(
             combined, subject="数学", question=question, model_key=model_key,
-            skip_direct_answer=False, check_topic=True, math_context=messages,
+            skip_direct_answer=False, check_topic=True, math_context=messages, strict_model=strict_model,
         )
         if checked.allowed:
             logger.info("math_followup_repair outcome=accepted")
@@ -1090,6 +1100,7 @@ async def _generate_suggested_replies(
     assistant_response: str,
     history_pairs: list[tuple[str, str]],
     model_key: str | None,
+    strict_model: bool = False,
 ) -> list[str]:
     started = perf_counter()
     try:
@@ -1101,6 +1112,7 @@ async def _generate_suggested_replies(
                 assistant_response=assistant_response,
                 history=history_pairs,
                 model_key=model_key,
+                **({"strict_model": True} if strict_model else {}),
             ),
             timeout=SUGGESTED_REPLIES_TIMEOUT_SECONDS,
         )
@@ -1786,6 +1798,7 @@ async def _parse_stream_request_payload(request: Request) -> tuple[ChatRequest, 
                     "retry_of": str(form.get("retry_of") or "").strip() or None,
                     **({"retry_image_message_id": retry_image_refs[0]} if retry_image_refs else {}),
                     "llm_model": str(form.get("llm_model") or "").strip() or None,
+                    "explicit_model": str(form.get("explicit_model") or "false"),
                     "deep_reasoning": str(form.get("deep_reasoning") or "false"),
                     "role_id": role_id_raw or None,
                 }
@@ -1914,7 +1927,7 @@ def list_chat_models(db: DbSession, current_user: CurrentUser) -> list[ChatModel
     ]
 
 
-@router.get("/models/status", response_model=list[ChatModelStatusRead])
+@router.get("/models/status", response_model=list[ChatModelStatusRead], response_model_exclude_none=True)
 async def list_chat_model_statuses(current_user: CurrentUser) -> list[ChatModelStatusRead]:
     return [ChatModelStatusRead(**item) for item in await llm_service.chat_model_statuses()]
 
@@ -2329,6 +2342,8 @@ async def stream_chat_endpoint(request: Request, db: DbSession, current_user: Cu
     # Keep legacy fingerprints stable, and distinguish an explicit null on a retry.
     implicit_retry_image = "retry_image_message_id" not in payload.model_fields_set
     excluded = set()
+    if not payload.explicit_model:
+        excluded.add("explicit_model")
     if payload.retry_of is None:
         excluded.update(("retry_of", "retry_image_message_id"))
     elif implicit_retry_image:
@@ -2564,6 +2579,8 @@ async def _stream_chat(
     chat_request_total.inc()
     has_image_turn = image_upload is not None
     chat_attempt = getattr(request.state, "chat_attempt", None)
+    if payload.explicit_model and not (payload.llm_model or "").strip():
+        raise HTTPException(422, "手选答疑需要指定模型。")
     selected_model_key = _chat_model_key_or_422(payload.llm_model)
     if payload.deep_reasoning and not llm_service.supports_deep_reasoning(selected_model_key):
         raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail="当前模型不支持手动深度推理，请切换模型或关闭深度推理")
@@ -2612,6 +2629,7 @@ async def _stream_chat(
         requested_role_id=payload.role_id,
         deep_reasoning=payload.deep_reasoning,
         edit_message_id=payload.edit_message_id,
+        explicit_model=payload.explicit_model,
     )
 
     replay_state = request_replay_service.load(user_id=current_user.id, request_id=payload.request_id)
@@ -3390,6 +3408,7 @@ async def _stream_chat(
             has_image_turn=has_image_turn,
             practice_review_turn=practice_review_turn,
             model_key=selected_model_key,
+            strict_model=payload.explicit_model,
         )
     finally:
         chat_intent_classify_seconds.observe(perf_counter() - intent_started)
@@ -3714,7 +3733,8 @@ async def _stream_chat(
     )
     safe_rewrite = prompt.fallback_text if history_pairs and not has_image_turn else None
     cache_lookup = QuestionCacheLookup(cache_key=None, answer=None)
-    if not payload.deep_reasoning and not practice_review_turn and question_cache_service.is_cacheable(
+    # Legacy cached answers may have been produced by another model on the fallback route.
+    if not payload.explicit_model and not payload.deep_reasoning and not practice_review_turn and question_cache_service.is_cacheable(
         history_pairs=history_pairs,
         question=retrieval_query,
         has_image_turn=has_image_turn,
@@ -3870,6 +3890,8 @@ async def _stream_chat(
         hold_for_validation = False
         stop_streaming = False
         provider_stream_started = False
+        actual_model_key = None
+        actual_provider_model = None
         usage_recorded = False
         ticket_released = False
         suggested_replies: list[str] = []
@@ -3921,6 +3943,8 @@ async def _stream_chat(
                         conversation_id=conversation.id,
                         message_id=assistant_message_id,
                         request_id=payload.request_id,
+                        actual_model_key=actual_model_key,
+                        actual_provider_model=actual_provider_model,
                         **usages,
                     )
                 except QuotaSettlementError as exc:
@@ -3958,7 +3982,9 @@ async def _stream_chat(
             subject_max_tokens = subject_llm_params.get("max_tokens")
             candidate_max_tokens = [value for value in (quota_max_tokens, subject_max_tokens) if value]
             if math_followup:
-                evidence = await math_step_evidence(payload.message, history_pairs, historical_images, selected_model_key)
+                evidence = await math_step_evidence(
+                    payload.message, history_pairs, historical_images, selected_model_key, strict_model=payload.explicit_model,
+                )
                 if evidence:
                     prompt.messages[0]["content"] += "\n" + evidence
             llm_stream = _stream_llm_events(
@@ -3969,6 +3995,7 @@ async def _stream_chat(
                 temperature=subject_llm_params.get("temperature"),
                 top_p=subject_llm_params.get("top_p"),
                 deep_reasoning=payload.deep_reasoning,
+                strict_model=payload.explicit_model,
             )
             reasoning_started = perf_counter()
             if payload.deep_reasoning:
@@ -4006,7 +4033,16 @@ async def _stream_chat(
                     continue
 
                 provider_chunk = provider_event.content
-                provider_stream_started = provider_stream_started or bool(provider_chunk)
+                if provider_chunk and not provider_stream_started:
+                    provider_stream_started = True
+                    actual_model_key = provider_event.model_key
+                    actual_provider_model = provider_event.provider_model or None
+                    if not payload.explicit_model and (provider_event.used_fallback or (
+                        actual_provider_model and selected_model_config is not None
+                        and (actual_provider_model != selected_model_config.provider_model
+                             or provider_event.provider_name != selected_model_config.provider_account.provider_name)
+                    )):
+                        yield _sse_event("model_route", {"fallback": True})
                 if mode_parser is not None and resolved_mode is None:
                     parsed_mode, provider_chunk = mode_parser.feed(provider_chunk)
                     if parsed_mode is not None:
@@ -4061,6 +4097,7 @@ async def _stream_chat(
                         question=prompt_question,
                         model_key=selected_model_key,
                         check_topic=check_topic,
+                        strict_model=payload.explicit_model,
                     )
                     if check_topic:
                         next_topic_check_at = max(len(candidate_text), 180) + 240
@@ -4135,6 +4172,7 @@ async def _stream_chat(
                         model_key=selected_model_key,
                         check_topic=check_topic,
                         math_context=prompt.messages if math_followup else None,
+                        strict_model=payload.explicit_model,
                     )
                     if check_topic:
                         next_topic_check_at = max(len(candidate_text), 180) + 240
@@ -4145,6 +4183,7 @@ async def _stream_chat(
                             rewritten_text = await _repair_math_followup(
                                 prompt.messages, visible=emitted_text, question=prompt_question,
                                 model_key=selected_model_key, token_limit=min(candidate_max_tokens or [400]),
+                                strict_model=payload.explicit_model,
                             )
                         else:
                             rewritten_text = _compose_safe_rewrite(
@@ -4254,6 +4293,7 @@ async def _stream_chat(
                     subject=subject, guidance_stage=prompt.stage,
                     current_question=prompt_question, assistant_response=emitted_text,
                     history_pairs=history_pairs, model_key=selected_model_key,
+                    strict_model=payload.explicit_model,
                 )
                 if suggested_replies:
                     persisted_assistant = db.get(Message, assistant_message_id)
@@ -4279,7 +4319,8 @@ async def _stream_chat(
         except LLMCallError as exc:
             should_send_done = False
             request.state.chat_retryable_rejection = (
-                exc.code == "upstream_busy" and exc.rejected_before_output and not provider_stream_started
+                exc.code in {"upstream_busy", "selected_model_unavailable"}
+                and exc.rejected_before_output and not provider_stream_started
             )
             # Do not persist, reward, cache or replay incomplete/fabricated answers.
             emitted_text = ""

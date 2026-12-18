@@ -110,6 +110,7 @@ export interface StreamChatRequest {
   retry_of?: string | null
   retry_image_message_id?: number
   llm_model?: string | null
+  explicit_model?: boolean
   deep_reasoning?: boolean
   role_id?: number | null
   image?: File | null
@@ -136,6 +137,7 @@ export interface ChatModelQuota {
 export interface ChatModelStatus {
   key: string
   status: 'available' | 'unavailable' | 'unknown'
+  explicit_status?: ChatModelStatus['status']
   message: string
 }
 
@@ -865,7 +867,7 @@ export async function streamChat(
             const code = typeof parsedEvent.data.code === 'string' ? parsedEvent.data.code : undefined
             throw new StreamResponseError(
               parsedEvent.data.message || '模型调用失败，请联系管理员老师或稍后再试。',
-              502, code, code === 'upstream_busy' && parsedEvent.data.retry_allowed === true,
+              502, code, (code === 'upstream_busy' || code === 'selected_model_unavailable') && parsedEvent.data.retry_allowed === true,
             )
           }
           if (event === 'done') {
@@ -941,6 +943,7 @@ function buildStreamChatFormData(payload: StreamChatRequest): FormData {
   if (typeof payload.llm_model === 'string' && payload.llm_model) {
     formData.append('llm_model', payload.llm_model)
   }
+  if (payload.explicit_model) formData.append('explicit_model', 'true')
   formData.append('deep_reasoning', String(Boolean(payload.deep_reasoning)))
 
   if (typeof payload.role_id === 'number') {

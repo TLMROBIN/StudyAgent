@@ -51,6 +51,7 @@ class SuggestedReplyService:
         assistant_response: str,
         history: list[tuple[str, str]],
         model_key: str | None = None,
+        strict_model: bool = False,
     ) -> list[str]:
         if not self._should_offer(assistant_response):
             return []
@@ -74,6 +75,7 @@ class SuggestedReplyService:
             model_key=model_key,
             max_completion_tokens=220,
             temperature=0.35,
+            **({"strict_model": True} if strict_model else {}),
         )
         replies = self._normalize_options(raw_text, subject=subject)
         if len(replies) < MIN_REPLY_COUNT:

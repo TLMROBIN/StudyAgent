@@ -52,6 +52,15 @@ try {
   await assert.rejects(streamChat(payload, () => {}), (error) =>
     error instanceof StreamResponseError && error.code === 'upstream_connection_failed' && !error.retryAllowed)
 
+  globalThis.fetch = async (_url, options) => {
+    const body = options?.body as FormData
+    assert.equal(body.get('llm_model'), 'chosen')
+    assert.equal(body.get('explicit_model'), 'true')
+    return new Response('event: error\ndata: {"code":"selected_model_unavailable","retry_allowed":true}\n\n')
+  }
+  await assert.rejects(streamChat({ ...payload, llm_model: 'chosen', explicit_model: true }, () => {}), (error) =>
+    error instanceof StreamResponseError && error.code === 'selected_model_unavailable' && error.retryAllowed)
+
   globalThis.fetch = async () => Response.json({
     detail: { code: 'llm_quota_exhausted', message: '今日额度已用完' },
   }, { status: 429 })

@@ -4771,3 +4771,227 @@ def test_unrecognized_physics_explanation_requires_context_review(monkeypatch):
     assert not decision.allowed
     assert history[-1][1] in seen[0]["context"]
     assert seen[0]["allow_fast_accept"] is False
+
+
+def test_explicit_chat_model_routes_and_settles_without_cross_model_fallback(monkeypatch, tmp_path):
+    import httpx
+
+    from backend.services.llm_service import LLMService
+    from backend.services.question_cache_service import QuestionCacheLookup
+
+    factory = _build_session_factory()
+    student = _create_student(factory)
+    service = LLMService()
+    service._session_factory = factory
+    with factory() as db:
+        accounts = []
+        for name in ("selected", "backup", "same-model"):
+            account = LLMProviderAccount(
+                provider_name="minimax", display_name=name, base_url=f"https://{name}.example.invalid/v1",
+                api_key="synthetic", account_billing_type=AccountBillingType.TOKEN_PLAN,
+            )
+            db.add(account)
+            accounts.append(account)
+        db.flush()
+        for key, provider_model, account, mode, limit in (
+            ("chosen", "chosen", accounts[0], QuotaBillingMode.REQUEST_COUNT, 12),
+            ("backup", "backup", accounts[1], QuotaBillingMode.REQUEST_COUNT, 12),
+            ("same-model", "chosen", accounts[2], QuotaBillingMode.REQUEST_COUNT, 12),
+            ("tokens", "tokens", accounts[0], QuotaBillingMode.TOKEN_USAGE, 16000),
+            ("vision", "vision", accounts[1], QuotaBillingMode.FREE_LOCAL, None),
+        ):
+            model = LLMModelConfig(
+                model_key=key, display_name=key, provider_account_id=account.id, provider_model=provider_model,
+                is_primary=key == "chosen", is_fallback=key == "backup",
+                capability_text=key != "vision", capability_vision=key == "vision",
+            )
+            model.quota_policy = LLMQuotaPolicy(
+                billing_mode=mode, user_daily_request_limit=limit if mode == QuotaBillingMode.REQUEST_COUNT else None,
+                user_daily_token_limit=limit if mode == QuotaBillingMode.TOKEN_USAGE else None,
+            )
+            db.add(model)
+        db.commit()
+
+    calls = []
+    rejected = {("selected.example.invalid", "chosen")}
+    uncertain = False
+    unsafe_output = False
+
+    def upstream(request):
+        payload = json.loads(request.content)
+        model = payload["model"]
+        calls.append((request.url.host, model, payload.get("stream", False)))
+        if model == "vision":
+            summary = {
+                "is_academic": True, "subject_guess": "物理",
+                "question_text": "地面上有一个质量为2千克的物体，已知物体受水平拉力和摩擦力，求合力方向。",
+                "known_conditions": ["物体质量为2千克", "物体受水平拉力和摩擦力"],
+                "printed_answer": "印刷参考答案 D",
+            }
+            return httpx.Response(200, json={"choices": [{"message": {"content": json.dumps(summary)}}]})
+        assert payload["stream"]
+        if uncertain:
+            raise httpx.ReadTimeout("synthetic transport result unknown", request=request)
+        if (request.url.host, model) in rejected:
+            return httpx.Response(429, json={"base_resp": {"status_code": 1002}})
+        answer = "最终答案是 D。" if unsafe_output else "你能先说说研究对象受到了哪些力吗？"
+        frames = [
+            {"choices": [{"delta": {"content": answer}}]},
+            {"choices": [], "usage": {"prompt_tokens": 90, "completion_tokens": 10, "total_tokens": 100}},
+        ]
+        return httpx.Response(200, text="".join(f"data: {json.dumps(frame)}\n\n" for frame in frames) + "data: [DONE]\n\n")
+
+    async def academic(**kwargs):
+        return "academic"
+
+    async def no_suggestions(**kwargs):
+        return []
+
+    service._chat_http_client = httpx.AsyncClient(transport=httpx.MockTransport(upstream))
+    service._vision_http_client = service._chat_http_client
+    monkeypatch.setattr(chat_router, "llm_service", service)
+    monkeypatch.setattr("backend.services.chat_image_understanding_service.llm_service", service)
+    monkeypatch.setattr(chat_router.chat_attachment_service, "base_dir", tmp_path)
+    monkeypatch.setattr(chat_router.llm_quota_service, "store", MemoryStore())
+    monkeypatch.setattr(chat_router.request_replay_service, "store_backend", MemoryStore())
+    monkeypatch.setattr(chat_router.rag_service, "retrieve", lambda *args, **kwargs: RetrievalResult(context="", chunks=[]))
+    monkeypatch.setattr(chat_router.intent_classify_service, "classify_topic", academic)
+    monkeypatch.setattr(chat_router.suggested_reply_service, "generate", no_suggestions)
+    monkeypatch.setattr(chat_router.question_cache_service, "lookup", lambda **kwargs: QuestionCacheLookup(None, None))
+
+    def submit(request_id, **kwargs):
+        with _build_chat_test_client(factory, student) as client:
+            response = client.post(
+                "/api/chat/stream/retry" if "retry_of" in kwargs else "/api/chat/stream",
+                json={"subject": "物理", "message": "牛顿第二定律如何分析受力？", "request_id": request_id, **kwargs},
+            )
+            assert response.status_code == 200, response.text
+            return dict(_parse_sse(response.text))
+
+    def ledger(request_id):
+        with factory() as db:
+            return db.scalars(select(LLMUsageEvent).where(LLMUsageEvent.request_id == request_id)).all()
+
+    def remaining(model_key):
+        with factory() as db:
+            model = db.scalar(select(LLMModelConfig).where(LLMModelConfig.model_key == model_key))
+            return chat_router.llm_quota_service.quota_snapshot_for_user(db=db, user=student, model_config=model)
+
+    try:
+        # Legacy explicit keys and omitted keys must retain their existing main/backup policy.
+        for request_id, options in (("auto", {}), ("legacy", {"llm_model": "chosen"})):
+            result = submit(request_id, **options)
+            assert result["model_route"] == {"fallback": True}
+            assert calls[-2:] == [("selected.example.invalid", "chosen", True), ("backup.example.invalid", "backup", True)]
+            usage, = ledger(request_id)
+            assert (usage.model_key, usage.actual_model_key, usage.actual_provider_model, usage.request_count) == (
+                "chosen", "backup", "backup", 1,
+            )
+
+        calls.clear()
+        explicit = {"llm_model": "chosen", "explicit_model": True}
+        result = submit("manual", **explicit)
+        assert result["error"]["code"] == "upstream_busy"
+        assert result["error"]["retry_allowed"] is True
+        with _build_chat_test_client(factory, student) as client:
+            duplicate = client.post("/api/chat/stream", json={
+                "subject": "物理", "message": "牛顿第二定律如何分析受力？", "request_id": "manual", **explicit,
+            })
+            assert duplicate.status_code in {200, 409}
+        assert calls == [("selected.example.invalid", "chosen", True)]
+        assert ledger("manual") == []
+        assert remaining("chosen").remaining_requests == 10
+        assert remaining("backup").remaining_requests == 12
+
+        # A retry deliberately keeps the chosen route. Replaying a successful child must not generate again.
+        rejected.clear()
+        retry = {**explicit, "retry_of": "manual", "conversation_id": result["meta"]["conversation_id"]}
+        assert "done" in submit("manual-child", **retry)
+        # Each client uses a new event loop. Drop the replay cache as well to exercise the durable attempt.
+        monkeypatch.setattr(chat_router.request_replay_service, "store_backend", MemoryStore())
+        with _build_chat_test_client(factory, student) as client:
+            replayed = client.get("/api/chat/stream/manual-child")
+            assert replayed.status_code == 200 and "done" in dict(_parse_sse(replayed.text))
+        assert "done" in submit("manual-child", **retry)
+        assert calls == [("selected.example.invalid", "chosen", True)] * 2
+        usage, = ledger("manual-child")
+        assert (usage.actual_model_key, usage.request_count) == ("chosen", 1)
+        assert remaining("chosen").remaining_requests == 9
+        with _build_chat_test_client(factory, student) as client:
+            assert client.post("/api/chat/stream", json={
+                "subject": "物理", "message": "牛顿第二定律如何分析受力？", "request_id": "legacy",
+                "llm_model": "chosen", "explicit_model": True,
+            }).status_code == 409
+
+        calls.clear()
+        token_result = submit("manual-token", llm_model="tokens", explicit_model=True)
+        assert "done" in token_result
+        token_usage, = ledger("manual-token")
+        assert (token_usage.actual_model_key, token_usage.request_count, token_usage.total_tokens) == ("tokens", 0, 100)
+        assert remaining("tokens").remaining_tokens == 15900
+        assert calls == [("selected.example.invalid", "tokens", True)]
+
+        # A separate account for the exact same provider model is a permitted candidate.
+        with factory() as db:
+            db.scalar(select(LLMModelConfig).where(LLMModelConfig.model_key == "same-model")).is_fallback = True
+            db.commit()
+        calls.clear()
+        rejected.add(("selected.example.invalid", "chosen"))
+        assert "model_route" not in submit("same-model-candidate", **explicit)
+        assert calls == [("selected.example.invalid", "chosen", True), ("same-model.example.invalid", "chosen", True)]
+        usage, = ledger("same-model-candidate")
+        assert (usage.model_key, usage.actual_model_key, usage.actual_provider_model) == ("chosen", "same-model", "chosen")
+        assert remaining("same-model").remaining_requests == 12
+
+        calls.clear()
+        uncertain = True
+        ambiguous = submit("manual-unknown", **explicit)
+        assert ambiguous["error"]["code"] == "upstream_connection_failed"
+        assert not ambiguous["error"].get("retry_allowed")
+        assert ledger("manual-unknown") == []
+        assert calls == [("selected.example.invalid", "chosen", True)]
+        uncertain = False
+
+        # An image retry keeps the original attachment and existing vision post-processing.
+        calls.clear()
+        with factory() as db:
+            db.scalar(select(LLMModelConfig).where(LLMModelConfig.model_key == "same-model")).is_fallback = False
+            db.commit()
+        image_payload = {"subject": "物理", "message": "牛顿第二定律如何分析受力？", "request_id": "manual-image",
+                         "llm_model": "chosen", "explicit_model": "true"}
+        with _build_chat_test_client(factory, student) as client:
+            image = client.post("/api/chat/stream", data=image_payload,
+                                files={"image": ("synthetic.png", _make_test_image_bytes(), "image/png")})
+            assert image.status_code == 200, image.text
+            image_events = dict(_parse_sse(image.text))
+            assert image_events["error"]["retry_allowed"] is True
+        assert calls == [("backup.example.invalid", "vision", False), ("selected.example.invalid", "chosen", True)]
+        assert ledger("manual-image") == []
+
+        rejected.clear()
+        unsafe_output = True
+        image_retry = {**explicit, "retry_of": "manual-image", "conversation_id": image_events["meta"]["conversation_id"],
+                       "retry_image_message_id": image_events["meta"]["user_message_id"]}
+        answer = submit("image-child", **image_retry)
+        assert "最终答案是 D" not in answer["done"]["content"] and "印刷参考答案 D" not in answer["done"]["content"]
+        assert "done" in submit("image-child", **image_retry)
+        assert calls == [("backup.example.invalid", "vision", False), ("selected.example.invalid", "chosen", True)] * 2
+        usage, = ledger("image-child")
+        assert (usage.actual_model_key, usage.request_count) == ("chosen", 1)
+
+        calls.clear()
+        with factory() as db:
+            db.scalar(select(LLMProviderAccount).where(LLMProviderAccount.display_name == "selected")).api_key = ""
+            db.commit()
+        with _build_chat_test_client(factory, student) as client:
+            statuses = client.get("/api/chat/models/status").json()
+            chosen_status = next(item for item in statuses if item["key"] == "chosen")
+            assert chosen_status["status"] == "available"
+            assert chosen_status["explicit_status"] == "unavailable"
+        offline = submit("manual-offline", **explicit)
+        assert offline["error"]["code"] == "selected_model_unavailable"
+        assert offline["error"]["retry_allowed"] is True
+        assert calls == []
+        assert ledger("manual-offline") == []
+    finally:
+        asyncio.run(service.aclose())

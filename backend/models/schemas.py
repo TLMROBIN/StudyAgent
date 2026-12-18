@@ -276,6 +276,7 @@ class ChatRequest(BaseModel):
     llm_model: str | None = Field(default=None, max_length=64)
     deep_reasoning: bool = False
     role_id: int | None = Field(default=None, gt=0)
+    explicit_model: bool = False
 
 
 class ChatRetryCheck(BaseModel):
@@ -306,6 +307,7 @@ class ChatModelStatusRead(BaseModel):
     key: str
     status: Literal["available", "unavailable", "unknown"]
     message: str = ""
+    explicit_status: Literal["available", "unavailable", "unknown"] | None = None
 
 
 class EnabledSubjectsWrite(BaseModel):

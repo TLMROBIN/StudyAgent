@@ -113,10 +113,12 @@ class IntentClassifyService:
         context: str | None = None,
         kind: str = "input",
         allow_fast_accept: bool = True,
+        strict_model: bool = False,
     ) -> str | None:
         verdict = await self.classify_topic_with_source(
             question=question, subject=subject, model_key=model_key,
             timeout_seconds=timeout_seconds, context=context, kind=kind, allow_fast_accept=allow_fast_accept,
+            **({"strict_model": True} if strict_model else {}),
         )
         return verdict.label
 
@@ -132,6 +134,7 @@ class IntentClassifyService:
         followup_prompt: str | None = None,
         allow_fast_accept: bool = True,
         contextual_model_eligible: bool = False,
+        strict_model: bool = False,
     ) -> TopicVerdict:
         """Return the verdict and whether the existing classifier verified it."""
         if kind == "input":
@@ -184,7 +187,7 @@ class IntentClassifyService:
                 question=question, subject=subject, normalized=normalized,
                 model_key=model_key, timeout_seconds=timeout_seconds, kind=kind,
                 context=context if followup_prompt is not None else None,
-                followup_prompt=followup_prompt,
+                followup_prompt=followup_prompt, strict_model=strict_model,
             )
         except BaseException:
             if shadow_task is not None:
@@ -263,6 +266,7 @@ class IntentClassifyService:
         kind: str,
         context: str | None,
         followup_prompt: str | None,
+        strict_model: bool = False,
     ) -> str | None:
         if followup_prompt is None:
             cache_key = self._topic_cache_key(kind, subject, normalized)
@@ -325,6 +329,7 @@ class IntentClassifyService:
                         max_completion_tokens=96 if kind == "input" and key == "minimax-m3-1-flash" else 8,
                         temperature=0.0,
                         use_fallback_providers=kind != "input",
+                        **({"strict_model": True} if strict_model and kind == "output" else {}),
                     ),
                     timeout=timeout,
                 )
@@ -366,6 +371,7 @@ class IntentClassifyService:
         subject: str,
         model_key: str | None = None,
         timeout_seconds: float | None = None,
+        strict_model: bool = False,
     ) -> SubjectTeachingMode | None:
         rules = SUBJECT_STRATEGY_RULES.get(subject)
         if not rules:
@@ -416,6 +422,7 @@ class IntentClassifyService:
                     model_key=model_key,
                     max_completion_tokens=16,
                     temperature=0.0,
+                    **({"strict_model": True} if strict_model else {}),
                 ),
                 timeout=timeout,
             )
