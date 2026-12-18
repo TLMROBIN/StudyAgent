@@ -225,6 +225,30 @@ export interface LLMUsageSummary {
   total_tokens: number
 }
 
+export interface LLMModelRouting {
+  default_key: string
+  builtin_default: boolean
+  default_uses_generic: boolean
+  generic_models: string[]
+  student_keys: string[]
+  direct_text_keys: string[]
+  fallback_keys: string[]
+  image_keys: string[]
+  image_first_keys: string[]
+  topic_keys: string[]
+}
+
+export interface LLMProbeCheck {
+  status: 'passed' | 'failed' | 'untested'
+  detail: string
+  elapsed_ms: number | null
+}
+
+export interface LLMModelProbe {
+  text: LLMProbeCheck
+  vision: LLMProbeCheck
+}
+
 export type AuthorizedAssetResource = KnowledgeAsset | ChatMessageAttachment | FeedbackAttachment
 
 export interface QuestionRecommendationRequest {
@@ -624,6 +648,16 @@ export async function deleteLLMProviderAccount(id: number): Promise<void> {
 
 export async function fetchLLMModelConfigs(): Promise<LLMModelConfig[]> {
   const { data } = await api.get<LLMModelConfig[]>('/llm-providers/models')
+  return data
+}
+
+export async function fetchLLMModelRouting(): Promise<LLMModelRouting> {
+  const { data } = await api.get<LLMModelRouting>('/llm-providers/models/routing')
+  return data
+}
+
+export async function probeLLMModel(id: number): Promise<LLMModelProbe> {
+  const { data } = await api.post<LLMModelProbe>(`/llm-providers/models/${id}/probe`)
   return data
 }
 

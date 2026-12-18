@@ -23,6 +23,7 @@ from backend.models.user import User, UserRole
 from backend.routers import llm_provider
 from backend.services import llm_service as llm_service_module
 from backend.services.llm_service import LLMService
+from backend.services.store_service import MemoryStore
 
 
 def _build_session_factory():
@@ -337,6 +338,106 @@ def test_esm_model_routes_text_stream_and_image_to_exact_upstream_code():
     assert [body["model"] for _, body in requests] == ["qwen/qwen4-max/v1"] * 2
     assert requests[0][1]["stream_options"] == {"include_usage": True}
     assert requests[1][1]["messages"][0]["content"][1]["image_url"]["url"].startswith("data:image/png;base64,")
+
+
+def test_model_routing_reports_actual_menu_backup_and_image_order():
+    factory = _build_session_factory()
+    client = _build_provider_test_client(factory, _create_admin(factory))
+    account_id = _create_esm_account(client)
+    disabled_id = _create_esm_account(client)
+    with factory() as db:
+        db.get(LLMProviderAccount, disabled_id).is_enabled = False
+        db.commit()
+    path = "/api/llm-providers/models"
+    assert client.get(f"{path}/routing").json()["builtin_default"] is True
+    for key, fields in (
+        ("default-text", {"is_primary": True, "sort_order": 5}),
+        ("backup-image", {"is_fallback": True, "capability_vision": True, "sort_order": 2}),
+        ("image-only", {"capability_text": False, "capability_vision": True, "sort_order": 1}),
+        ("disabled-account", {"provider_account_id": disabled_id, "capability_vision": True, "vision_understanding_priority": True}),
+        ("disabled-model", {"is_enabled": False, "capability_vision": True}),
+    ):
+        assert client.post(path, json={**_esm_model_payload(account_id), "model_key": key, **fields}).status_code == 201
+    summary = client.get(f"{path}/routing").json()
+    assert summary["default_key"] == "default-text"
+    assert summary["student_keys"] == ["default-text", "backup-image", "disabled-account"]
+    assert summary["direct_text_keys"] == ["default-text", "backup-image"]
+    assert summary["fallback_keys"] == ["backup-image"]
+    assert summary["image_keys"] == ["image-only", "backup-image"]
+    assert summary["image_first_keys"] == ["disabled-account"]
+
+
+@pytest.mark.parametrize(("scenario", "expected"), [
+    ("ok", "已验证"),
+    (401, "认证失败"),
+    (429, "限流"),
+    ("timeout", "超时"),
+    ("no-image", "未识别"),
+])
+def test_admin_model_probe_is_bounded_and_never_uses_backup(monkeypatch, scenario, expected):
+    factory = _build_session_factory()
+    admin = _create_admin(factory)
+    client = _build_provider_test_client(factory, admin)
+    account_id = _create_esm_account(client)
+    path = "/api/llm-providers/models"
+    assert client.post(path, json={
+        **_esm_model_payload(account_id), "model_key": "backup", "provider_model": "backup-only", "is_fallback": True,
+    }).status_code == 201
+    model = client.post(path, json={
+        **_esm_model_payload(account_id), "capability_vision": True, "is_enabled": False,
+    })
+    assert model.status_code == 201
+    model_id = model.json()["id"]
+    sent = []
+
+    def upstream(request):
+        body = json.loads(request.content)
+        sent.append(body)
+        assert str(request.url) == "https://model-router.edu-aliyun.com/v1/chat/completions"
+        assert body["model"] == "qwen/qwen4-max/v1"
+        assert request.headers["Authorization"] == "Bearer synthetic-only"
+        if scenario == "timeout":
+            raise httpx.ReadTimeout("mock timeout")
+        if isinstance(scenario, int):
+            return httpx.Response(scenario, json={"error": {"message": "provider-echo-must-not-leak"}})
+        if body["stream"]:
+            return httpx.Response(200, text='data: {"choices":[{"delta":{"content":"OK"}}]}\n\ndata: [DONE]\n\n')
+        assert body["messages"][0]["content"][1]["image_url"]["url"].startswith("data:image/png;base64,")
+        return httpx.Response(200, json={"choices": [{"message": {"content": "blue" if scenario == "ok" else "red"}}]})
+
+    async def http_client():
+        return httpx.AsyncClient(transport=httpx.MockTransport(upstream))
+
+    service = llm_provider.llm_service
+    # Mock only the transport-facing clients so both real request paths are exercised.
+    with factory() as db:
+        snapshot_before = db.scalars(select(LLMUsageEvent)).all()
+    monkeypatch.setattr(llm_provider, "store", MemoryStore())
+    with TestClient(client.app) as active:
+        http = active.portal.call(http_client)
+        async def mock_client():
+            return http
+        monkeypatch.setattr(service, "_get_chat_http_client", mock_client)
+        monkeypatch.setattr(service, "_get_vision_http_client", mock_client)
+        probe_path = f"{path}/{model_id}/probe"
+        denied = _build_provider_test_client(factory, User(id=99, role=UserRole.TEACHER))
+        assert denied.post(probe_path).status_code == 403
+        response = active.post(probe_path)
+        assert response.status_code == 200
+        result = response.json()
+        if scenario == "ok":
+            assert result["text"]["status"] == result["vision"]["status"] == "passed"
+        elif scenario == "no-image":
+            assert result["text"]["status"] == "passed" and expected in result["vision"]["detail"]
+        else:
+            assert result["text"]["status"] == result["vision"]["status"] == "failed"
+            assert expected in result["text"]["detail"] and expected in result["vision"]["detail"]
+        assert "synthetic-only" not in response.text and "provider-echo-must-not-leak" not in response.text
+        assert active.post(probe_path).status_code == 429
+        active.portal.call(http.aclose)
+    assert len(sent) == 2
+    with factory() as db:
+        assert db.scalars(select(LLMUsageEvent)).all() == snapshot_before == []
 
 
 def test_provider_account_delete_protects_history_and_checks_admin():

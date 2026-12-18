@@ -4,6 +4,8 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from base64 import b64encode
+import asyncio
+from io import BytesIO
 import json
 import logging
 import re
@@ -12,6 +14,8 @@ from typing import TYPE_CHECKING, AsyncIterator, Literal
 
 import httpx
 from anyio import CancelScope
+from PIL import Image
+from sqlalchemy import select
 
 from backend.services.first_refusal_audit import record_model
 from backend.config import get_settings
@@ -26,6 +30,16 @@ if TYPE_CHECKING:
     from backend.models.llm_model import LLMModelConfig
 
 logger = logging.getLogger(__name__)
+
+
+def chat_model_menu_query():
+    from backend.models.llm_model import LLMModelConfig
+
+    return (
+        select(LLMModelConfig)
+        .where(LLMModelConfig.is_enabled.is_(True), LLMModelConfig.capability_text.is_(True))
+        .order_by(LLMModelConfig.is_primary.desc(), LLMModelConfig.sort_order.asc(), LLMModelConfig.id.asc())
+    )
 
 OPEN_THINK_TAG = "<think>"
 CLOSE_THINK_TAG = "</think>"
@@ -269,6 +283,20 @@ def _chat_provider_failure(
     )
 
 
+def legacy_chat_providers(db) -> list[ProviderState]:
+    from backend.models.llm_provider import LLMProviderConfig
+
+    items = db.scalars(
+        select(LLMProviderConfig)
+        .where(LLMProviderConfig.is_active.is_(True) | LLMProviderConfig.is_fallback.is_(True))
+        .order_by(LLMProviderConfig.is_active.desc(), LLMProviderConfig.id.asc())
+    ).all()
+    return [
+        ProviderState(name=item.name, base_url=item.base_url, api_key=item.api_key, model=item.model)
+        for item in items
+    ]
+
+
 class LLMService:
     DEFAULT_CHAT_MODEL_KEY = "glm-5.3-flash-chat"
 
@@ -455,28 +483,64 @@ class LLMService:
         except httpx.HTTPError:
             return False, "连接失败或服务未运行"
 
+    async def probe_saved_model(self, provider: ProviderState, *, text: bool, vision: bool) -> dict:
+        async def run_probe(mode: str, enabled: bool) -> dict:
+            if not enabled:
+                return {"status": "untested", "detail": "此能力未配置", "elapsed_ms": None}
+            started = monotonic()
+            try:
+                async with asyncio.timeout(8):
+                    if mode == "text":
+                        messages = [{"role": "user", "content": "Reply with OK only."}]
+                        async with closing_llm_stream(self._stream_openai_compatible_events(
+                            provider, messages, temperature=0, max_completion_tokens=16,
+                        )) as events:
+                            success = False
+                            async for event in events:
+                                success |= event.type == "chunk" and bool(event.content.strip())
+                        error = "未收到可显示的流式文本，请检查模型和流式协议"
+                    else:
+                        with BytesIO() as image:
+                            Image.new("RGB", (64, 64), "blue").save(image, format="PNG")
+                            image_url = self._image_data_url(image_bytes=image.getvalue(), mime_type="image/png")
+                        answer = await self._complete_openai_compatible(
+                            provider,
+                            [{"role": "user", "content": [
+                                {"type": "text", "text": "Name the dominant color of this image in English. Reply with one word."},
+                                {"type": "image_url", "image_url": {"url": image_url}},
+                            ]}],
+                            max_completion_tokens=64, temperature=0,
+                        )
+                        success = answer.strip().lower().strip(".!") == "blue"
+                        error = "未识别合成图片的颜色，请检查模型是否支持 image_url 数据地址"
+            except (TimeoutError, httpx.TimeoutException):
+                success, error = False, "上游请求超时，请检查供应商服务并稍后重试"
+            except (httpx.HTTPStatusError, LLMCallError) as exc:
+                status_code = exc.response.status_code if isinstance(exc, httpx.HTTPStatusError) else exc.http_status
+                success = False
+                error = {
+                    400: "上游拒绝请求，请核对模型标识和请求协议",
+                    401: "上游认证失败，请检查供应商 API Key",
+                    403: "上游拒绝授权，请检查账户与模型权限",
+                    404: "上游端点或模型不存在，请核对 Base URL 和上游模型名",
+                    429: "上游限流或额度不足，请检查供应商额度并稍后重试",
+                }.get(status_code, "上游返回异常，请检查供应商服务及协议")
+            except (httpx.HTTPError, ValueError, TypeError, KeyError, IndexError, AttributeError):
+                success, error = False, "连接失败或响应格式异常，请检查 Base URL 和供应商服务"
+            return {
+                "status": "passed" if success else "failed",
+                "detail": "" if success else error,
+                "elapsed_ms": round((monotonic() - started) * 1000),
+            }
+
+        text_result, vision_result = await asyncio.gather(run_probe("text", text), run_probe("vision", vision))
+        return {"text": text_result, "vision": vision_result}
+
     def _database_providers(self) -> list[ProviderState]:
         try:
-            from sqlalchemy import select
-
-            from backend.models.llm_provider import LLMProviderConfig
-
             session = self._session_factory()
             try:
-                items = session.scalars(
-                    select(LLMProviderConfig)
-                    .where((LLMProviderConfig.is_active.is_(True)) | (LLMProviderConfig.is_fallback.is_(True)))
-                    .order_by(LLMProviderConfig.is_active.desc(), LLMProviderConfig.id.asc())
-                ).all()
-                return [
-                    ProviderState(
-                        name=item.name,
-                        base_url=item.base_url,
-                        api_key=item.api_key,
-                        model=item.model,
-                    )
-                    for item in items
-                ]
+                return legacy_chat_providers(session)
             finally:
                 session.close()
         except Exception:
@@ -484,17 +548,9 @@ class LLMService:
 
     def _database_chat_model_options(self) -> list[dict[str, str]]:
         try:
-            from sqlalchemy import select
-
-            from backend.models.llm_model import LLMModelConfig
-
             session = self._session_factory()
             try:
-                rows = session.scalars(
-                    select(LLMModelConfig)
-                    .where(LLMModelConfig.is_enabled.is_(True), LLMModelConfig.capability_text.is_(True))
-                    .order_by(LLMModelConfig.is_primary.desc(), LLMModelConfig.sort_order.asc(), LLMModelConfig.id.asc())
-                ).all()
+                rows = session.scalars(chat_model_menu_query()).all()
                 return [
                     {
                         "key": item.model_key,

@@ -74,7 +74,7 @@ from backend.services.topic_decision_audit import (
 from backend.services.first_refusal_audit import _redacted_question, log_first_refusal, record_model, trace_first_question
 from backend.services.filter_service import AMBIGUOUS_NUMERIC_RULES, FilterDecision, OutputValidation, filter_service
 from backend.services.llm_quota_service import QuotaDenied, QuotaReservation, QuotaSettlementError, llm_quota_service
-from backend.services.llm_service import LLMCallError, MODEL_CALL_FAILED_MESSAGE, LeadingModeTagParser, LLMService, LLMStreamEvent, LLMUsage, closing_llm_stream, llm_service
+from backend.services.llm_service import LLMCallError, MODEL_CALL_FAILED_MESSAGE, LeadingModeTagParser, LLMService, LLMStreamEvent, LLMUsage, chat_model_menu_query, closing_llm_stream, llm_service
 from backend.services.metrics_service import (
     chat_background_ready_wait_seconds,
     chat_body_completed_seconds,
@@ -1891,15 +1891,13 @@ def _chat_model_read_from_config(db: DbSession, current_user: User, model: LLMMo
 @router.get("/models", response_model=list[ChatModelOptionRead])
 def list_chat_models(db: DbSession, current_user: CurrentUser) -> list[ChatModelOptionRead]:
     configured = db.scalars(
-        select(LLMModelConfig)
+        chat_model_menu_query()
         .options(
             selectinload(LLMModelConfig.quota_policy),
             selectinload(LLMModelConfig.provider_account).load_only(
                 LLMProviderAccount.provider_name, LLMProviderAccount.is_enabled,
             ),
         )
-        .where(LLMModelConfig.is_enabled.is_(True), LLMModelConfig.capability_text.is_(True))
-        .order_by(LLMModelConfig.is_primary.desc(), LLMModelConfig.sort_order.asc(), LLMModelConfig.id.asc())
     ).all()
     if configured:
         return [

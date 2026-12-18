@@ -1,3 +1,4 @@
+import httpx
 from fastapi import APIRouter, HTTPException, Request, status
 from sqlalchemy import delete, select, update
 from sqlalchemy.orm import selectinload
@@ -21,6 +22,8 @@ from backend.models.schemas import (
     LLMProviderUpdate,
 )
 from backend.services.audit_service import audit_service
+from backend.services.llm_service import ProviderState, chat_model_menu_query, legacy_chat_providers, llm_service
+from backend.services.store_service import store
 
 router = APIRouter(prefix="/api/llm-providers", tags=["llm-providers"])
 
@@ -212,6 +215,70 @@ def list_model_configs(db: DbSession, current_user: CurrentAdmin) -> list[LLMMod
         .order_by(LLMModelConfig.sort_order.asc(), LLMModelConfig.id.asc())
     ).all()
     return [_read_model(item) for item in items]
+
+
+@router.get("/models/routing")
+def read_model_routing(db: DbSession, current_user: CurrentAdmin) -> dict:
+    menu = db.scalars(chat_model_menu_query().options(selectinload(LLMModelConfig.provider_account))).all()
+    default_key = menu[0].model_key if menu else llm_service.DEFAULT_CHAT_MODEL_KEY
+    default_uses_generic = not menu or not menu[0].provider_account or not menu[0].provider_account.is_enabled
+    generic = (legacy_chat_providers(db) or llm_service.providers) if default_uses_generic else []
+    available_text = [model for model in menu if _has_enabled_account(model)]
+    fallbacks = sorted((model for model in available_text if model.is_fallback), key=lambda model: (model.sort_order, model.id))
+    vision = db.scalars(
+        select(LLMModelConfig)
+        .options(selectinload(LLMModelConfig.provider_account))
+        .where(LLMModelConfig.is_enabled.is_(True), LLMModelConfig.capability_vision.is_(True))
+        .order_by(LLMModelConfig.sort_order.asc(), LLMModelConfig.id.asc())
+    ).all()
+    settings = llm_service.settings
+    topic_keys = list(dict.fromkeys(filter(None, (
+        settings.topic_classifier_primary_model_key.strip(), settings.topic_classifier_fallback_model_key.strip(),
+    ))))
+    return {
+        "default_key": default_key,
+        "builtin_default": not menu,
+        "default_uses_generic": default_uses_generic,
+        "generic_models": [provider.model for provider in generic if provider.base_url and provider.api_key],
+        "student_keys": [model.model_key for model in menu],
+        "direct_text_keys": [model.model_key for model in available_text],
+        "fallback_keys": [model.model_key for model in fallbacks],
+        "image_keys": [model.model_key for model in vision if _has_enabled_account(model)],
+        "image_first_keys": [model.model_key for model in vision if model.vision_understanding_priority],
+        "topic_keys": topic_keys,
+    }
+
+
+def _has_enabled_account(model: LLMModelConfig) -> bool:
+    account = model.provider_account
+    return bool(account and account.is_enabled and account.base_url and account.api_key)
+
+
+@router.post("/models/{model_id}/probe")
+async def probe_model_config(model_id: int, db: DbSession, current_user: CurrentAdmin) -> dict:
+    model = db.get(LLMModelConfig, model_id)
+    if model is None:
+        raise HTTPException(status_code=404, detail="模型配置已不存在，请刷新列表")
+    account = model.provider_account
+    if account is None or not account.base_url or not account.api_key:
+        raise HTTPException(status_code=422, detail="请先保存供应商地址和 API Key")
+    try:
+        url = httpx.URL(account.base_url)
+    except httpx.InvalidURL:
+        raise HTTPException(status_code=422, detail="供应商 Base URL 格式无效") from None
+    if url.scheme not in {"http", "https"} or not url.host or url.userinfo:
+        raise HTTPException(status_code=422, detail="供应商 Base URL 需为有效的 HTTP 或 HTTPS 地址")
+
+    provider = ProviderState(name=account.provider_name, base_url=account.base_url, api_key=account.api_key, model=model.provider_model)
+    text, vision = model.capability_text, model.capability_vision
+    db.rollback()
+    try:
+        allowed = store.hit_sliding_window(f"admin:model-probe:{model_id}", limit=1, window_seconds=12)
+    except Exception:
+        raise HTTPException(status_code=503, detail="暂时无法开始测试，请稍后重试") from None
+    if not allowed:
+        raise HTTPException(status_code=429, detail="同一模型的连接测试间隔为 12 秒，请稍后重试")
+    return await llm_service.probe_saved_model(provider, text=text, vision=vision)
 
 
 @router.post("/models", response_model=LLMModelConfigRead, status_code=status.HTTP_201_CREATED)
