@@ -1,8 +1,9 @@
 from fastapi import APIRouter, HTTPException, Request, status
-from sqlalchemy import delete, select
+from sqlalchemy import delete, select, update
 from sqlalchemy.orm import selectinload
 
 from backend.dependencies import CurrentAdmin, DbSession
+from backend.models.audit_log import AuditLog
 from backend.models.llm_account import AccountBillingType, LLMProviderAccount
 from backend.models.llm_model import LLMModelConfig, LLMQuotaPolicy, QuotaBillingMode
 from backend.models.llm_provider import LLMProviderConfig
@@ -68,25 +69,26 @@ def _read_model(item: LLMModelConfig) -> LLMModelConfigRead:
 
 
 def _ensure_single_flag(db, *, model_key: str, flag: str, exclude_id: int | None = None) -> None:
-    """Reset *flag* on every other model to False.
+    # Compare against the intended key so this also works with autoflush disabled.
+    stmt = update(LLMModelConfig).where(
+        LLMModelConfig.model_key != model_key, getattr(LLMModelConfig, flag).is_(True)
+    )
+    if exclude_id is not None:
+        stmt = stmt.where(LLMModelConfig.id != exclude_id)
+    db.execute(stmt.values({flag: False}))
 
-    Why: the model table allows multiple `is_primary=True` / `is_fallback=True`
-    rows because the column is a plain boolean. The contract is "newest wins,
-    older ones auto-disabled", so we enforce it at the write boundary
-    (create / update / select endpoint).  Callers pass the *intended* model's
-    `model_key`; we look up its id, then flip the flag on every other row.
-    """
-    target = db.scalar(select(LLMModelConfig).where(LLMModelConfig.model_key == model_key))
-    if not target:
-        return
-    others = db.scalars(
-        select(LLMModelConfig).where(LLMModelConfig.id != target.id, getattr(LLMModelConfig, flag).is_(True))
-    ).all()
-    for other in others:
-        if exclude_id is not None and other.id == exclude_id:
-            continue
-        setattr(other, flag, False)
-        db.add(other)
+
+def _lock_provider_account(db, account_id: int) -> None:
+    account = select(LLMProviderAccount.id).where(LLMProviderAccount.id == account_id)
+    if db.get_bind().dialect.name == "sqlite":
+        # SQLite has no row locks. Take its write lock before checking dependencies.
+        db.execute(
+            update(LLMProviderAccount)
+            .where(LLMProviderAccount.id == account_id)
+            .values(updated_at=LLMProviderAccount.updated_at)
+        )
+    if db.scalar(account.with_for_update()) is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Provider account not found")
 
 
 @router.get("/", response_model=list[LLMProviderRead])
@@ -144,9 +146,8 @@ def update_provider_account(
     current_user: CurrentAdmin,
     request: Request,
 ) -> LLMProviderAccountRead:
+    _lock_provider_account(db, account_id)
     item = db.get(LLMProviderAccount, account_id)
-    if not item:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Provider account not found")
     item.provider_name = payload.provider_name.strip()
     item.display_name = payload.display_name.strip()
     item.base_url = payload.base_url.strip().rstrip("/")
@@ -170,6 +171,39 @@ def update_provider_account(
     return _read_account(item)
 
 
+@router.delete("/accounts/{account_id}", status_code=status.HTTP_204_NO_CONTENT)
+def delete_provider_account(
+    account_id: int,
+    db: DbSession,
+    current_user: CurrentAdmin,
+    request: Request,
+) -> None:
+    _lock_provider_account(db, account_id)
+    for reference, detail in (
+        (LLMModelConfig, "该供应商账户仍被模型配置引用，无法删除。"),
+        (LLMUsageEvent, "该供应商账户仍被历史用量记录引用，无法删除。"),
+    ):
+        if db.scalar(select(select(reference.id).where(reference.provider_account_id == account_id).exists())):
+            raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=detail)
+    history = select(AuditLog.id).where(
+        AuditLog.action.in_(("update_llm_model_config", "delete_llm_model_config")),
+        AuditLog.detail["previous_provider_account_id"].as_integer() == account_id,
+    )
+    if db.scalar(select(history.exists())):
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="该供应商账户仍被历史模型配置引用，无法删除。")
+
+    db.execute(delete(LLMProviderAccount).where(LLMProviderAccount.id == account_id))
+    audit_service.log(
+        db,
+        actor=current_user,
+        action="delete_llm_provider_account",
+        target_type="llm_provider_account",
+        target_id=str(account_id),
+        result="success",
+        ip_address=request.client.host if request.client else None,
+    )
+
+
 @router.get("/models", response_model=list[LLMModelConfigRead])
 def list_model_configs(db: DbSession, current_user: CurrentAdmin) -> list[LLMModelConfigRead]:
     items = db.scalars(
@@ -187,9 +221,7 @@ def create_model_config(
     current_user: CurrentAdmin,
     request: Request,
 ) -> LLMModelConfigRead:
-    account = db.get(LLMProviderAccount, payload.provider_account_id)
-    if not account:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Provider account not found")
+    _lock_provider_account(db, payload.provider_account_id)
     existing = db.scalar(select(LLMModelConfig).where(LLMModelConfig.model_key == payload.model_key))
     if existing:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Model key already exists")
@@ -240,6 +272,7 @@ def update_model_config(
     current_user: CurrentAdmin,
     request: Request,
 ) -> LLMModelConfigRead:
+    _lock_provider_account(db, payload.provider_account_id)
     item = db.scalar(
         select(LLMModelConfig).options(selectinload(LLMModelConfig.quota_policy)).where(LLMModelConfig.id == model_id)
     )
@@ -250,15 +283,13 @@ def update_model_config(
     )
     if duplicate:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Model key already exists")
-    if not db.get(LLMProviderAccount, payload.provider_account_id):
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Provider account not found")
-
     old_detail = {
         "model_key": item.model_key,
         "enabled": item.is_enabled,
         "vision_understanding_priority": item.vision_understanding_priority,
         "billing_mode": item.quota_policy.billing_mode.value if item.quota_policy else None,
     }
+    previous_provider_account_id = item.provider_account_id
     item.model_key = payload.model_key
     item.display_name = payload.display_name.strip()
     item.description = payload.description.strip()
@@ -280,8 +311,11 @@ def update_model_config(
         _ensure_single_flag(db, model_key=payload.model_key, flag="is_primary", exclude_id=item.id)
     if payload.is_fallback:
         _ensure_single_flag(db, model_key=payload.model_key, flag="is_fallback", exclude_id=item.id)
-    db.commit()
-    db.refresh(item)
+    db.flush()
+    detail = {"old": old_detail, "new": {"model_key": item.model_key, "billing_mode": policy.billing_mode.value}}
+    if previous_provider_account_id != item.provider_account_id:
+        # A request already using the previous account may still settle against it.
+        detail["previous_provider_account_id"] = previous_provider_account_id
     audit_service.log(
         db,
         actor=current_user,
@@ -290,7 +324,7 @@ def update_model_config(
         target_id=str(item.id),
         result="success",
         ip_address=request.client.host if request.client else None,
-        detail={"old": old_detail, "new": {"model_key": item.model_key, "billing_mode": policy.billing_mode.value}},
+        detail=detail,
     )
     return _read_model(item)
 
@@ -306,10 +340,13 @@ def delete_model_config(
     if not item:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Model config not found")
 
-    detail = {"model_key": item.model_key, "display_name": item.display_name}
+    detail = {
+        "model_key": item.model_key,
+        "display_name": item.display_name,
+        "previous_provider_account_id": item.provider_account_id,
+    }
     db.execute(delete(LLMUsageEvent).where(LLMUsageEvent.model_config_id == item.id))
     db.delete(item)
-    db.commit()
     audit_service.log(
         db,
         actor=current_user,

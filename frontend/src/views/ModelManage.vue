@@ -1,11 +1,13 @@
 <script setup lang="ts">
 import { computed, nextTick, onMounted, reactive, ref } from 'vue'
+import { isAxiosError } from 'axios'
 import { ElMessage, ElMessageBox } from 'element-plus'
 
 import {
   createLLMModelConfig,
   createLLMProviderAccount,
   deleteLLMModelConfig,
+  deleteLLMProviderAccount,
   fetchLLMModelConfigs,
   fetchLLMProviderAccounts,
   fetchLLMUsageSummary,
@@ -22,6 +24,8 @@ const accounts = ref<LLMProviderAccount[]>([])
 const models = ref<LLMModelConfig[]>([])
 const usage = ref<LLMUsageSummary[]>([])
 const loading = ref(false)
+const savingModel = ref(false)
+const deletingAccountId = ref<number | null>(null)
 const editingAccountId = ref<number | null>(null)
 const editingModelId = ref<number | null>(null)
 const modelConfigForm = ref<HTMLElement | null>(null)
@@ -71,8 +75,8 @@ async function loadData() {
     accounts.value = nextAccounts
     models.value = nextModels
     usage.value = nextUsage
-    if (!modelForm.provider_account_id && nextAccounts[0]) {
-      modelForm.provider_account_id = nextAccounts[0].id
+    if (!nextAccounts.some(account => account.id === modelForm.provider_account_id)) {
+      modelForm.provider_account_id = nextAccounts[0]?.id ?? 0
     }
   } finally {
     loading.value = false
@@ -202,20 +206,77 @@ async function submitAccount() {
 }
 
 async function submitModel() {
+  if (savingModel.value) return
   if (!canCreateModel.value) {
     ElMessage.error('请先创建供应商账户')
     return
   }
   const payload = buildModelPayload()
-  if (editingModelId.value) {
-    await updateLLMModelConfig(editingModelId.value, payload)
-    ElMessage.success('模型配置已更新')
-  } else {
-    await createLLMModelConfig(payload)
-    ElMessage.success('模型配置已创建')
+  payload.model_key = payload.model_key.trim()
+  payload.provider_model = payload.provider_model.trim()
+  if (!/^[a-z0-9_-]{1,64}$/.test(payload.model_key)) {
+    ElMessage.error('模型 Key 需填写 1–64 位小写字母、数字、下划线或连字符')
+    return
   }
-  resetModelForm()
-  await loadData()
+  if (!payload.provider_model) {
+    ElMessage.error('请填写供应商的上游模型名')
+    return
+  }
+  savingModel.value = true
+  try {
+    try {
+      if (editingModelId.value) {
+        await updateLLMModelConfig(editingModelId.value, payload)
+        ElMessage.success('模型配置已更新')
+      } else {
+        await createLLMModelConfig(payload)
+        ElMessage.success('模型配置已创建')
+      }
+    } catch (error) {
+      const status = isAxiosError(error) ? error.response?.status : undefined
+      const messages: Record<number, string> = {
+        404: '供应商账户或模型配置已不存在，请刷新后重试',
+        409: '模型 Key 已存在，请更换后重试',
+        422: '模型配置校验失败，请检查显示名称、上游模型名和计费额度',
+      }
+      ElMessage.error(messages[status ?? 0] ?? '模型配置保存失败，请稍后重试')
+      return
+    }
+    resetModelForm()
+    await loadData()
+  } finally {
+    savingModel.value = false
+  }
+}
+
+async function deleteAccount(item: LLMProviderAccount) {
+  if (deletingAccountId.value !== null) return
+  deletingAccountId.value = item.id
+  try {
+    try {
+      await ElMessageBox.confirm(`确认删除供应商账户 ${item.display_name}？系统会检查模型配置和历史引用。`, '删除供应商账户', {
+        confirmButtonText: '删除',
+        cancelButtonText: '取消',
+        type: 'warning',
+      })
+    } catch {
+      return
+    }
+    try {
+      await deleteLLMProviderAccount(item.id)
+    } catch (error) {
+      const response = isAxiosError(error) ? error.response : undefined
+      const detail = response?.data?.detail
+      ElMessage.error(response?.status === 409 && typeof detail === 'string' ? detail
+        : response?.status === 404 ? '供应商账户已不存在，请刷新列表' : '供应商账户删除失败，请稍后重试')
+      return
+    }
+    if (editingAccountId.value === item.id) resetAccountForm()
+    ElMessage.success('供应商账户已删除')
+    await loadData()
+  } finally {
+    deletingAccountId.value = null
+  }
 }
 
 async function deleteModel(item: LLMModelConfig) {
@@ -285,9 +346,10 @@ onMounted(() => {
           <el-select v-model="modelForm.provider_account_id" placeholder="供应商账户">
             <el-option v-for="account in accounts" :key="account.id" :label="account.display_name" :value="account.id" />
           </el-select>
-          <el-input v-model="modelForm.model_key" placeholder="模型 Key" />
+          <el-input v-model="modelForm.model_key" placeholder="模型 Key（内部）" />
+          <small>用小写字母、数字、下划线或连字符，例如 qwen4-max。供应商提供的完整标识填在上游模型名。</small>
           <el-input v-model="modelForm.display_name" placeholder="显示名称" />
-          <el-input v-model="modelForm.provider_model" placeholder="上游模型名" />
+          <el-input v-model="modelForm.provider_model" placeholder="上游模型名（供应商 Model Code）" />
           <el-input v-model="modelForm.description" placeholder="描述" />
           <el-select v-model="modelForm.billing_mode">
             <el-option label="按请求次数" value="request_count" />
@@ -313,7 +375,7 @@ onMounted(() => {
           <el-switch v-model="modelForm.is_primary" active-text="主模型" />
           <el-switch v-model="modelForm.is_fallback" active-text="备用模型" />
           <el-switch v-model="modelForm.is_enabled" active-text="启用" />
-          <button class="primary-button" type="submit" :disabled="!canCreateModel">{{ modelSubmitText }}</button>
+          <button class="primary-button" type="submit" :disabled="!canCreateModel || savingModel">{{ modelSubmitText }}</button>
         </form>
       </div>
     </div>
@@ -341,9 +403,12 @@ onMounted(() => {
             </span>
           </template>
         </el-table-column>
-        <el-table-column label="操作" fixed="right" width="100">
+        <el-table-column label="操作" fixed="right" width="150">
           <template #default="{ row }">
-            <button class="ghost-button" type="button" @click="editAccount(row)">编辑</button>
+            <div class="table-action-group">
+              <button class="ghost-button" type="button" @click="editAccount(row)">编辑</button>
+              <button class="ghost-button danger-text" type="button" :disabled="deletingAccountId !== null" @click="deleteAccount(row)">删除</button>
+            </div>
           </template>
         </el-table-column>
       </el-table>

@@ -618,6 +618,10 @@ export async function updateLLMProviderAccount(id: number, payload: LLMProviderA
   return data
 }
 
+export async function deleteLLMProviderAccount(id: number): Promise<void> {
+  await api.delete(`/llm-providers/accounts/${id}`)
+}
+
 export async function fetchLLMModelConfigs(): Promise<LLMModelConfig[]> {
   const { data } = await api.get<LLMModelConfig[]>('/llm-providers/models')
   return data

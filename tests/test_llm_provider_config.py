@@ -1,11 +1,14 @@
 from collections.abc import AsyncIterator
+from concurrent.futures import ThreadPoolExecutor
+from threading import Event
 import asyncio
+import json
 
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 import httpx
 import pytest
-from sqlalchemy import create_engine
+from sqlalchemy import create_engine, select
 from sqlalchemy.orm import Session, sessionmaker
 from sqlalchemy.pool import StaticPool
 
@@ -225,6 +228,214 @@ def test_admin_can_create_provider_account_and_request_count_model():
     assert body["vision_understanding_priority"] is True
     assert body["quota_policy"]["billing_mode"] == "request_count"
     assert body["quota_policy"]["user_daily_request_limit"] == 20
+
+
+def _create_esm_account(client):
+    response = client.post(
+        "/api/llm-providers/accounts",
+        json={
+            "provider_name": "ESM",
+            "display_name": "ESM",
+            "base_url": "https://model-router.edu-aliyun.com/v1",
+            "api_key": "synthetic-only",
+            "account_billing_type": "pay_as_you_go",
+        },
+    )
+    assert response.status_code == 201
+    assert response.json()["provider_name"] == "ESM"
+    return response.json()["id"]
+
+
+def _esm_model_payload(account_id):
+    return {
+        "model_key": "qwen4-max",
+        "display_name": "Qwen4-Max",
+        "provider_account_id": account_id,
+        "provider_model": "qwen/qwen4-max/v1",
+        "quota_policy": {"billing_mode": "request_count", "user_daily_request_limit": 100},
+    }
+
+
+def test_esm_model_uses_separate_internal_and_upstream_ids(tmp_path):
+    engine = create_engine(f"sqlite:///{tmp_path / 'esm.db'}")
+    Base.metadata.create_all(engine)
+    factory = sessionmaker(bind=engine, autoflush=False, expire_on_commit=False)
+    client = _build_provider_test_client(factory, _create_admin(factory))
+    account_id = _create_esm_account(client)
+    payload = _esm_model_payload(account_id)
+    path = "/api/llm-providers/models"
+    rejected = client.post(path, json={**payload, "model_key": payload["provider_model"]})
+    assert rejected.status_code == 422
+    assert rejected.json()["detail"][0]["loc"] == ["body", "model_key"]
+    assert client.get(path).json() == []
+
+    role_flags = {"is_primary": True, "is_fallback": True}
+    old = client.post(path, json={**payload, "model_key": "old-model", **role_flags})
+    assert old.status_code == 201
+    created = client.post(path, json={**payload, **role_flags})
+    assert created.status_code == 201
+    assert client.post(path, json=payload).status_code == 409
+    with factory() as db:
+        rows = {model.model_key: model for model in db.scalars(select(LLMModelConfig))}
+        assert rows["qwen4-max"].provider_model == "qwen/qwen4-max/v1"
+        assert rows["qwen4-max"].provider_account_id == account_id
+        assert rows["qwen4-max"].quota_policy.user_daily_request_limit == 100
+        assert rows["qwen4-max"].is_primary and rows["qwen4-max"].is_fallback
+        assert not rows["old-model"].is_primary and not rows["old-model"].is_fallback
+
+    blocked = client.delete(f"/api/llm-providers/accounts/{account_id}")
+    assert blocked.status_code == 409
+    assert "模型配置" in blocked.json()["detail"]
+    restored = client.put(f"{path}/{old.json()['id']}", json={**payload, "model_key": "old-model", **role_flags})
+    assert restored.status_code == 200
+    active = {row["model_key"]: row for row in client.get(path).json()}
+    assert active["old-model"]["is_primary"] and not active["qwen4-max"]["is_primary"]
+    assert active["old-model"]["is_fallback"] and not active["qwen4-max"]["is_fallback"]
+    engine.dispose()
+
+
+def test_esm_model_routes_text_stream_and_image_to_exact_upstream_code():
+    factory = _build_session_factory()
+    client = _build_provider_test_client(factory, _create_admin(factory))
+    payload = _esm_model_payload(_create_esm_account(client))
+    assert client.post("/api/llm-providers/models", json={
+        **payload, "capability_vision": True, "vision_understanding_priority": True,
+    }).status_code == 201
+    service = LLMService()
+    service._session_factory = factory
+    requests = []
+
+    def upstream(request):
+        body = json.loads(request.content)
+        requests.append((str(request.url), body))
+        if body["stream"]:
+            events = (
+                'data: {"choices":[{"delta":{"content":"先看图中力的方向。"},"finish_reason":null}]}\n\n'
+                'data: {"choices":[{"delta":{},"finish_reason":"stop"}]}\n\n'
+                'data: {"choices":[],"usage":{"prompt_tokens":4,"completion_tokens":6,"total_tokens":10}}\n\n'
+                'data: [DONE]\n\n'
+            )
+            return httpx.Response(200, text=events, headers={"Content-Type": "text/event-stream"})
+        return httpx.Response(200, json={"choices": [{"message": {"content": "图中标记 F₁"}}]})
+
+    async def verify():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(upstream)) as mock:
+            service._chat_http_client = service._vision_http_client = mock
+            events = [event async for event in service.stream_events(
+                [{"role": "user", "content": "力的方向怎么判断？"}], "", model_key="qwen4-max",
+            )]
+            assert [event.type for event in events] == ["chunk", "usage"]
+            assert events[0].content == "先看图中力的方向。"
+            assert events[1].usage.total_tokens == 10
+            assert service.prefers_vision_understanding("qwen4-max")
+            assert await service.extract_image_text(
+                image_bytes=b"synthetic-image", mime_type="image/png", subject="物理", model_key="qwen4-max",
+            ) == "图中标记 F₁"
+
+    asyncio.run(verify())
+    assert [url for url, _ in requests] == ["https://model-router.edu-aliyun.com/v1/chat/completions"] * 2
+    assert [body["model"] for _, body in requests] == ["qwen/qwen4-max/v1"] * 2
+    assert requests[0][1]["stream_options"] == {"include_usage": True}
+    assert requests[1][1]["messages"][0]["content"][1]["image_url"]["url"].startswith("data:image/png;base64,")
+
+
+def test_provider_account_delete_protects_history_and_checks_admin():
+    factory = _build_session_factory()
+    admin = _create_admin(factory)
+    client = _build_provider_test_client(factory, admin)
+    old_id = _create_esm_account(client)
+    target_id = _create_esm_account(client)
+    unused_id = _create_esm_account(client)
+    assert client.post("/api/llm-providers/models", json=_esm_model_payload(old_id)).status_code == 201
+    with factory() as db:
+        model = db.scalar(select(LLMModelConfig))
+        db.add(LLMUsageEvent(
+            user_id=admin.id, model_config_id=model.id, provider_account_id=old_id,
+            model_key=model.model_key, provider_name="ESM", provider_model=model.provider_model,
+            billing_mode="request_count",
+        ))
+        model_id = model.id
+        db.commit()
+    assert client.put(f"/api/llm-providers/models/{model_id}", json=_esm_model_payload(target_id)).status_code == 200
+    path = "/api/llm-providers/accounts"
+    blocked = client.delete(f"{path}/{old_id}")
+    assert blocked.status_code == 409 and "历史用量" in blocked.json()["detail"]
+    non_admin = User(id=99, role=UserRole.TEACHER)
+    assert _build_provider_test_client(factory, non_admin).delete(f"{path}/{unused_id}").status_code == 403
+    assert client.delete(f"{path}/{unused_id}").status_code == 204
+    assert client.delete(f"{path}/{unused_id}").status_code == 404
+    assert {row["id"] for row in client.get(path).json()} == {old_id, target_id}
+    with factory() as db:
+        assert db.scalar(select(LLMUsageEvent)).provider_account_id == old_id
+        entry = db.scalar(select(audit_log.AuditLog).where(audit_log.AuditLog.action == "delete_llm_provider_account"))
+        assert entry.target_id == str(unused_id)
+
+
+def test_provider_account_delete_protects_prior_model_configuration():
+    factory = _build_session_factory()
+    client = _build_provider_test_client(factory, _create_admin(factory))
+    old_id = _create_esm_account(client)
+    target_id = _create_esm_account(client)
+    created = client.post("/api/llm-providers/models", json=_esm_model_payload(old_id))
+    assert created.status_code == 201
+    model_path = f"/api/llm-providers/models/{created.json()['id']}"
+    assert client.put(model_path, json=_esm_model_payload(target_id)).status_code == 200
+    assert client.delete(model_path).status_code == 204
+    for account_id in (old_id, target_id):
+        blocked = client.delete(f"/api/llm-providers/accounts/{account_id}")
+        assert blocked.status_code == 409 and "历史模型配置" in blocked.json()["detail"]
+
+
+@pytest.mark.parametrize("operation", ["create", "reassign"])
+@pytest.mark.parametrize("winner", ["delete", "write"])
+def test_provider_account_delete_serializes_against_model_writes(tmp_path, monkeypatch, operation, winner):
+    # Match the deployed SQLite setup where validation cannot rely on FK enforcement.
+    engine = create_engine(f"sqlite:///{tmp_path / 'concurrency.db'}")
+    Base.metadata.create_all(engine)
+    factory = sessionmaker(bind=engine, autoflush=False, expire_on_commit=False)
+    client = _build_provider_test_client(factory, _create_admin(factory))
+    account_id = _create_esm_account(client)
+    account_path = f"/api/llm-providers/accounts/{account_id}"
+    models_path = "/api/llm-providers/models"
+    if operation == "reassign":
+        source_id = _create_esm_account(client)
+        seeded = client.post(models_path, json=_esm_model_payload(source_id))
+        assert seeded.status_code == 201
+        write = lambda: client.put(f"{models_path}/{seeded.json()['id']}", json=_esm_model_payload(account_id))
+    else:
+        write = lambda: client.post(models_path, json=_esm_model_payload(account_id))
+
+    locked, competing, release = Event(), Event(), Event()
+    original_lock = llm_provider._lock_provider_account
+
+    def gate_first_writer(db, target_id):
+        if locked.is_set():
+            competing.set()
+            return original_lock(db, target_id)
+        original_lock(db, target_id)
+        locked.set()
+        assert release.wait(5)
+
+    monkeypatch.setattr(llm_provider, "_lock_provider_account", gate_first_writer)
+    delete_account = lambda: client.delete(account_path)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first, second = (delete_account, write) if winner == "delete" else (write, delete_account)
+        first_response = pool.submit(first)
+        try:
+            assert locked.wait(5)
+            second_response = pool.submit(second)
+            assert competing.wait(5)
+            assert not second_response.done()
+        finally:
+            release.set()
+        statuses = (first_response.result().status_code, second_response.result().status_code)
+    if winner == "delete":
+        assert statuses == (204, 404)
+        assert all(row["provider_account_id"] != account_id for row in client.get(models_path).json())
+    else:
+        assert statuses == (200 if operation == "reassign" else 201, 409)
+        assert client.get(models_path).json()[0]["provider_account_id"] == account_id
+    engine.dispose()
 
 
 def test_admin_can_delete_model_config_with_usage_events():
