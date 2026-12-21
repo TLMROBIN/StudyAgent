@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -17,6 +18,7 @@ from anyio import CancelScope
 from PIL import Image
 from sqlalchemy import select
 
+from backend.services.chat_routing_service import read_chat_assignments
 from backend.services.first_refusal_audit import record_model
 from backend.config import get_settings
 from backend.database import SessionLocal
@@ -39,7 +41,7 @@ def chat_model_menu_query():
 
     return (
         select(LLMModelConfig)
-        .where(LLMModelConfig.is_enabled.is_(True), LLMModelConfig.capability_text.is_(True))
+        .where(LLMModelConfig.archived_at.is_(None), LLMModelConfig.is_enabled.is_(True), LLMModelConfig.capability_text.is_(True))
         .order_by(LLMModelConfig.is_primary.desc(), LLMModelConfig.sort_order.asc(), LLMModelConfig.id.asc())
     )
 
@@ -290,20 +292,6 @@ def _chat_provider_failure(
     )
 
 
-def legacy_chat_providers(db) -> list[ProviderState]:
-    from backend.models.llm_provider import LLMProviderConfig
-
-    items = db.scalars(
-        select(LLMProviderConfig)
-        .where(LLMProviderConfig.is_active.is_(True) | LLMProviderConfig.is_fallback.is_(True))
-        .order_by(LLMProviderConfig.is_active.desc(), LLMProviderConfig.id.asc())
-    ).all()
-    return [
-        ProviderState(name=item.name, base_url=item.base_url, api_key=item.api_key, model=item.model)
-        for item in items
-    ]
-
-
 class LLMService:
     DEFAULT_CHAT_MODEL_KEY = "glm-5.3-flash-chat"
 
@@ -311,20 +299,6 @@ class LLMService:
         settings = get_settings()
         self.settings = settings
         self._session_factory = SessionLocal
-        self.providers = [
-            ProviderState(
-                name=settings.llm_primary_name,
-                base_url=settings.llm_primary_base_url,
-                api_key=settings.llm_primary_api_key,
-                model=settings.llm_primary_model,
-            ),
-            ProviderState(
-                name=settings.llm_fallback_name,
-                base_url=settings.llm_fallback_base_url,
-                api_key=settings.llm_fallback_api_key,
-                model=settings.llm_fallback_model,
-            ),
-        ]
         self._model_status_cache: dict[str, tuple[datetime, dict[str, str]]] = {}
         self._model_status_ttl_seconds = 300
         self._chat_http_client: httpx.AsyncClient | None = None
@@ -352,7 +326,7 @@ class LLMService:
 
     def chat_model_options(self) -> list[dict[str, str]]:
         configured = self._database_chat_model_options()
-        if configured:
+        if configured is not None:
             return configured
         return [
             {
@@ -372,16 +346,9 @@ class LLMService:
             raise ValueError(f"Unsupported chat model: {candidate}")
         return candidate
 
-    def _runtime_providers(self) -> list[ProviderState]:
-        configured = self._database_providers()
-        return configured or self.providers
-
     def _providers_for_chat_model(self, model_key: str | None) -> list[ProviderState]:
         selected_key = self.normalize_chat_model_key(model_key)
-        configured = self._database_providers_for_model(selected_key)
-        if configured:
-            return configured
-        return self._runtime_providers()
+        return self._database_providers_for_model(selected_key)
 
     def supports_deep_reasoning(self, model_key: str | None) -> bool:
         try:
@@ -391,20 +358,14 @@ class LLMService:
         return bool(providers and self._interactive_text_options(providers[0], deep_reasoning=True))
 
     def chat_menu_reasoning(self, models: list[LLMModelConfig]) -> list[dict]:
-        # Capability depends on the first candidate only. An enabled selected
-        # account wins; an unavailable account falls back to the runtime list.
-        runtime_providers = None
         result = []
         for model in models:
             account = model.provider_account
+            options = {}
             if account and account.is_enabled:
                 options = self._model_reasoning_options(
                     account.provider_name, account.base_url, model.provider_model, deep_reasoning=True,
                 )
-            else:
-                if runtime_providers is None:
-                    runtime_providers = self._runtime_providers()
-                options = self._interactive_text_options(runtime_providers[0], deep_reasoning=True) if runtime_providers else {}
             result.append(options)
         return result
 
@@ -550,91 +511,80 @@ class LLMService:
         text_result, vision_result = await asyncio.gather(run_probe("text", text), run_probe("vision", vision))
         return {"text": text_result, "vision": vision_result}
 
-    def _database_providers(self) -> list[ProviderState]:
-        try:
-            session = self._session_factory()
-            try:
-                return legacy_chat_providers(session)
-            finally:
-                session.close()
-        except Exception:
-            return []
+    def _database_chat_model_options(self) -> list[dict[str, str]] | None:
+        from backend.models.llm_model import LLMModelConfig
 
-    def _database_chat_model_options(self) -> list[dict[str, str]]:
         try:
-            session = self._session_factory()
-            try:
+            with self._session_factory() as session:
                 rows = session.scalars(chat_model_menu_query()).all()
+                if not rows:
+                    archived_default = session.scalar(select(LLMModelConfig.id).where(
+                        LLMModelConfig.model_key == self.DEFAULT_CHAT_MODEL_KEY,
+                        LLMModelConfig.archived_at.is_not(None),
+                    ))
+                    return [] if archived_default is not None else None
                 return [
-                    {
-                        "key": item.model_key,
-                        "name": item.display_name,
-                        "description": item.description,
-                    }
+                    {"key": item.model_key, "name": item.display_name, "description": item.description}
                     for item in rows
                 ]
-            finally:
-                session.close()
         except Exception:
-            return []
+            return None
 
-    def _database_providers_for_model(self, model_key: str, *, strict_model: bool = False) -> list[ProviderState]:
+    def _database_providers_for_model(
+        self, model_key: str, *, strict_model: bool = False, input_topic: bool = False,
+    ) -> list[ProviderState]:
+        from backend.models.llm_model import LLMModelConfig
+
         try:
-            from sqlalchemy import select
-            from sqlalchemy.orm import selectinload
-
-            from backend.models.llm_model import LLMModelConfig
-
-            session = self._session_factory()
-            try:
-                selected = session.scalar(
-                    select(LLMModelConfig)
-                    .options(selectinload(LLMModelConfig.provider_account))
-                    .where(
-                        LLMModelConfig.model_key == model_key,
-                        LLMModelConfig.is_enabled.is_(True),
-                        LLMModelConfig.capability_text.is_(True),
-                    )
-                )
-                if not selected or not selected.provider_account or (not strict_model and not selected.provider_account.is_enabled):
+            with self._session_factory() as session:
+                fallbacks = [] if input_topic else read_chat_assignments(session).answer_fallback_keys
+                keys = list(dict.fromkeys((model_key, *fallbacks)))
+                models = self._active_models_by_key(session, keys, LLMModelConfig.capability_text)
+                selected = models.get(model_key)
+                if selected is None or (strict_model and selected.provider_account is None):
                     return []
-                fallback_rows = session.scalars(
-                    select(LLMModelConfig)
-                    .options(selectinload(LLMModelConfig.provider_account))
-                    .where(
-                        LLMModelConfig.id != selected.id,
-                        LLMModelConfig.is_enabled.is_(True),
-                        LLMModelConfig.capability_text.is_(True),
-                        LLMModelConfig.is_fallback.is_(True),
-                    )
-                    .order_by(LLMModelConfig.sort_order.asc(), LLMModelConfig.id.asc())
-                ).all()
-                providers: list[ProviderState] = []
-                for item in [selected, *fallback_rows]:
-                    account = item.provider_account
-                    if not account or not account.is_enabled:
+                providers = []
+                for key in keys:
+                    item = models.get(key)
+                    if item is None or not item.provider_account or not item.provider_account.is_enabled:
                         continue
-                    if strict_model and (
-                        account.provider_name != selected.provider_account.provider_name
+                    if strict_model and key != model_key and (
+                        item.provider_account.provider_name != selected.provider_account.provider_name
                         or item.provider_model != selected.provider_model
-                        or (item.id != selected.id and item.provider_account_id == selected.provider_account_id)
+                        or item.provider_account_id == selected.provider_account_id
                     ):
                         continue
-                    providers.append(
-                        ProviderState(
-                            name=account.provider_name,
-                            base_url=account.base_url,
-                            api_key=account.api_key,
-                            model=item.provider_model,
-                            model_key=item.model_key,
-                            account_id=account.id,
-                        )
-                    )
+                    providers.append(self._provider_for_config(item))
                 return providers
-            finally:
-                session.close()
         except Exception:
+            logger.exception("Could not read text model routing")
             return []
+
+    @staticmethod
+    def _active_models_by_key(session, keys, capability):
+        from sqlalchemy.orm import selectinload
+
+        from backend.models.llm_model import LLMModelConfig
+
+        rows = session.scalars(
+            select(LLMModelConfig)
+            .options(selectinload(LLMModelConfig.provider_account))
+            .where(
+                LLMModelConfig.model_key.in_(keys),
+                LLMModelConfig.archived_at.is_(None),
+                LLMModelConfig.is_enabled.is_(True),
+                capability.is_(True),
+            )
+        )
+        return {model.model_key: model for model in rows}
+
+    @staticmethod
+    def _provider_for_config(item: LLMModelConfig) -> ProviderState:
+        account = item.provider_account
+        return ProviderState(
+            name=account.provider_name, base_url=account.base_url, api_key=account.api_key,
+            model=item.provider_model, model_key=item.model_key, account_id=account.id,
+        )
 
     def prefers_vision_understanding(self, model_key: str | None) -> bool:
         if not model_key:
@@ -651,6 +601,7 @@ class LLMService:
                         LLMModelConfig.model_key == model_key,
                         LLMModelConfig.is_enabled.is_(True),
                         LLMModelConfig.capability_vision.is_(True),
+                        LLMModelConfig.archived_at.is_(None),
                         LLMModelConfig.vision_understanding_priority.is_(True),
                     )
                 )
@@ -661,67 +612,25 @@ class LLMService:
             return False
 
     def _database_image_provider_for_model(self, model_key: str | None) -> list[ProviderState]:
+        from backend.models.llm_model import LLMModelConfig
+
         try:
-            from sqlalchemy import select
-            from sqlalchemy.orm import selectinload
-
-            from backend.models.llm_model import LLMModelConfig
-
-            session = self._session_factory()
-            try:
-                selected = None
-                if model_key:
-                    try:
-                        selected = session.scalar(
-                            select(LLMModelConfig)
-                            .options(selectinload(LLMModelConfig.provider_account))
-                            .where(
-                                LLMModelConfig.model_key == model_key,
-                                LLMModelConfig.is_enabled.is_(True),
-                                LLMModelConfig.capability_vision.is_(True),
-                            )
-                        )
-                    except Exception:
-                        selected = None
-                providers: list[ProviderState] = []
-                if selected and selected.provider_account and selected.provider_account.is_enabled:
-                    account = selected.provider_account
-                    self._append_unique_provider(
-                        providers,
-                        ProviderState(
-                            name=account.provider_name,
-                            base_url=account.base_url,
-                            api_key=account.api_key,
-                            model=selected.provider_model,
-                        ),
-                    )
-
-                vision_rows = session.scalars(
-                    select(LLMModelConfig)
-                    .options(selectinload(LLMModelConfig.provider_account))
-                    .where(
-                        LLMModelConfig.is_enabled.is_(True),
-                        LLMModelConfig.capability_vision.is_(True),
-                    )
-                    .order_by(LLMModelConfig.sort_order.asc(), LLMModelConfig.id.asc())
-                ).all()
-                for item in vision_rows:
-                    account = item.provider_account
-                    if not account or not account.is_enabled:
-                        continue
-                    self._append_unique_provider(
-                        providers,
-                        ProviderState(
-                            name=account.provider_name,
-                            base_url=account.base_url,
-                            api_key=account.api_key,
-                            model=item.provider_model,
-                        ),
-                    )
-                return providers
-            finally:
-                session.close()
+            with self._session_factory() as session:
+                keys = read_chat_assignments(session).image_keys
+                models = self._active_models_by_key(
+                    session, [model_key, *keys] if model_key else keys, LLMModelConfig.capability_vision,
+                )
+                selected = models.get(model_key)
+                if selected and selected.vision_understanding_priority:
+                    keys = list(dict.fromkeys((selected.model_key, *keys)))
+                return [
+                    self._provider_for_config(item)
+                    for key in keys
+                    if (item := models.get(key)) is not None
+                    and item.provider_account and item.provider_account.is_enabled
+                ]
         except Exception:
+            logger.exception("Could not read image model routing")
             return []
 
     async def generate_response(self, messages: list[dict[str, str]], fallback_text: str) -> str:
@@ -743,14 +652,10 @@ class LLMService:
         input_topic: bool = False,
     ) -> str:
         selected_model_key = (model_key or "") if strict_model or input_topic else self.normalize_chat_model_key(model_key)
-        if strict_model or input_topic:
+        if input_topic:
+            providers = self._database_providers_for_model(selected_model_key, input_topic=True)
+        elif strict_model:
             providers = self._database_providers_for_model(selected_model_key, strict_model=True)
-            if input_topic:
-                providers = [provider for provider in providers if provider.model_key == selected_model_key]
-            if not providers and input_topic and not strict_model and selected_model_key == self.DEFAULT_CHAT_MODEL_KEY:
-                # A legacy installation may have only the built-in model and env providers.
-                if not self._database_chat_model_options():
-                    providers = self._runtime_providers()
         else:
             providers = self._providers_for_chat_model(selected_model_key)
         if not use_fallback_providers:
@@ -877,7 +782,7 @@ class LLMService:
                                 provider_name=provider.name,
                                 provider_model=provider.model,
                                 model_key=provider.model_key,
-                                used_fallback=index > 0,
+                                used_fallback=index > 0 or bool(provider.model_key and provider.model_key != selected_model_key),
                             )
                 else:
                     async with closing_llm_stream(self._stream_openai_compatible_events(
@@ -902,7 +807,7 @@ class LLMService:
                                 continue
                             yielded_text = True
                             event.model_key = provider.model_key
-                            event.used_fallback = index > 0
+                            event.used_fallback = index > 0 or bool(provider.model_key and provider.model_key != selected_model_key)
                             yield event
                             if pending_usage_events:
                                 for usage_event in pending_usage_events:
@@ -1005,6 +910,7 @@ class LLMService:
         model_key: str | None = None,
         detail_image: tuple[bytes, str] | None = None,
         task_context: str = "",
+        accept: Callable[[str], bool] | None = None,
     ) -> str:
         direct_image_instructions = (
             "直接看原图。逐项保留公式的上下标、正负号、分式、单位和不等号，"
@@ -1063,6 +969,7 @@ class LLMService:
             image_bytes=image_bytes,
             mime_type=mime_type,
             model_key=model_key,
+            accept=accept,
             **({"detail_image": detail_image} if detail_image else {}),
         )
 
@@ -1257,6 +1164,7 @@ class LLMService:
         mime_type: str,
         model_key: str | None = None,
         detail_image: tuple[bytes, str] | None = None,
+        accept: Callable[[str], bool] | None = None,
     ) -> str:
         messages = [
             {
@@ -1282,7 +1190,10 @@ class LLMService:
             try:
                 started_at = monotonic()
                 text = await self._complete_openai_compatible(provider, messages)
-                if text and not self._looks_like_no_image_received(text):
+                if (
+                    text.strip() and not self._looks_like_no_image_received(text)
+                    and (accept is None or accept(text))
+                ):
                     self._reset_provider(provider)
                     record_model(image_model=provider.model)
                     return text.strip()
@@ -1303,16 +1214,6 @@ class LLMService:
 
     def _image_completion_providers(self, model_key: str | None) -> list[ProviderState]:
         return self._database_image_provider_for_model(model_key)
-
-    @staticmethod
-    def _append_unique_provider(providers: list[ProviderState], provider: ProviderState) -> None:
-        if not any(
-            existing.name == provider.name
-            and existing.base_url == provider.base_url
-            and existing.model == provider.model
-            for existing in providers
-        ):
-            providers.append(provider)
 
     @staticmethod
     def _looks_like_no_image_received(text: str) -> bool:

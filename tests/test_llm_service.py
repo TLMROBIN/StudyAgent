@@ -11,6 +11,8 @@ from backend.config import Settings
 from backend.database import Base
 from backend.models.llm_account import AccountBillingType, LLMProviderAccount
 from backend.models.llm_model import LLMModelConfig
+from backend.models.system_config import SystemConfig
+from backend.services.chat_routing_service import CHAT_ROUTING_KEY, ChatModelAssignments
 from backend.services.metrics_service import chat_image_vision_call_failures_total
 from backend.services.llm_service import ThinkingContentFilter
 from backend.services import llm_service as llm_service_module
@@ -461,7 +463,7 @@ def test_stream_response_fails_when_provider_only_emits_usage(monkeypatch):
 
 def test_builtin_chat_models_do_not_include_stopped_local_vl_model(monkeypatch):
     service = LLMService()
-    monkeypatch.setattr(service, "_database_chat_model_options", lambda: [])
+    monkeypatch.setattr(service, "_database_chat_model_options", lambda: None)
 
     options = service.chat_model_options()
 
@@ -501,7 +503,7 @@ def test_unspecified_chat_model_prefers_configured_primary_over_previous_default
     assert service._interactive_text_options(provider, deep_reasoning=True) == {"reasoning_effort": "high"}
 
 
-def test_text_model_uses_enabled_vision_models_as_image_fallback_chain(monkeypatch):
+def test_image_attempts_follow_explicit_order_and_stop_at_first_success(monkeypatch):
     session_factory = _build_session_factory()
     session = session_factory()
     try:
@@ -527,6 +529,7 @@ def test_text_model_uses_enabled_vision_models_as_image_fallback_chain(monkeypat
                     provider_model="vision-selected-upstream",
                     capability_text=True,
                     capability_vision=True,
+                    vision_understanding_priority=True,
                     sort_order=30,
                 ),
                 LLMModelConfig(
@@ -556,22 +559,41 @@ def test_text_model_uses_enabled_vision_models_as_image_fallback_chain(monkeypat
     service = LLMService()
     monkeypatch.setattr(service, "_session_factory", session_factory)
 
-    text_model_providers = service._image_completion_providers("minimax-m27")
-    selected_vision_providers = service._image_completion_providers("vision-selected")
-    none_model_providers = service._image_completion_providers(None)
+    assert service._image_completion_providers("minimax-m27") == []
+    seen = []
 
-    assert [(provider.name, provider.model) for provider in text_model_providers] == [
-        ("fallback-vision", "vision-fallback-upstream"),
-        ("selected-vision", "vision-selected-upstream"),
-    ]
-    assert [(provider.name, provider.model) for provider in selected_vision_providers] == [
-        ("selected-vision", "vision-selected-upstream"),
-        ("fallback-vision", "vision-fallback-upstream"),
-    ]
-    assert [(provider.name, provider.model) for provider in none_model_providers] == [
-        ("fallback-vision", "vision-fallback-upstream"),
-        ("selected-vision", "vision-selected-upstream"),
-    ]
+    async def fake_complete(provider, messages):
+        seen.append(provider.model_key)
+        if provider.model_key == "vision-selected":
+            return "图中物块受到两个力。"
+        return "没有收到图片"
+
+    monkeypatch.setattr(service, "_complete_openai_compatible", fake_complete)
+
+    def extract(key):
+        return asyncio.run(service.extract_image_text(
+            image_bytes=b"synthetic-image", mime_type="image/png", subject="物理", model_key=key,
+        ))
+
+    assignments = ChatModelAssignments(image_keys=["vision-fallback"])
+    with session_factory() as db:
+        db.add(SystemConfig(key=CHAT_ROUTING_KEY, value=assignments.model_dump_json()))
+        db.commit()
+
+    assert extract("minimax-m27") == ""
+    assert seen == ["vision-fallback"]
+    seen.clear()
+
+    with session_factory() as db:
+        assignments.image_keys = ["vision-disabled-account", "vision-fallback", "vision-selected"]
+        db.get(SystemConfig, CHAT_ROUTING_KEY).value = assignments.model_dump_json()
+        db.commit()
+
+    assert extract("minimax-m27") == "图中物块受到两个力。"
+    assert seen == ["vision-fallback", "vision-selected"]
+    seen.clear()
+    assert extract("vision-selected") == "图中物块受到两个力。"
+    assert seen == ["vision-selected"]
 
 
 def test_image_completion_provider_chain_is_empty_without_enabled_vision_models(monkeypatch):

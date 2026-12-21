@@ -22,7 +22,7 @@ from backend.models.llm_usage import LLMUsageEvent
 from backend.models.user import User, UserRole
 from backend.routers import llm_provider
 from backend.services import llm_service as llm_service_module
-from backend.services.llm_service import LLMService
+from backend.services.llm_service import LLMCallError, LLMService, ProviderState
 from backend.services.store_service import MemoryStore
 
 
@@ -359,25 +359,30 @@ def test_model_routing_reports_actual_menu_backup_and_image_order():
         ("disabled-model", {"is_enabled": False, "capability_vision": True}),
     ):
         assert client.post(path, json={**_esm_model_payload(account_id), "model_key": key, **fields}).status_code == 201
-    summary = client.get(f"{path}/routing").json()
+    initial = client.get(f"{path}/routing").json()
+    assert initial["fallback_keys"] == initial["image_keys"] == []
+    summary = client.put(f"{path}/routing", json={
+        "answer_fallback_keys": ["backup-image"],
+        "image_keys": ["image-only", "image-duplicate", "backup-image"],
+    }).json()
     assert summary["default_key"] == "default-text"
     assert summary["student_keys"] == ["default-text", "backup-image", "disabled-account"]
     assert summary["direct_text_keys"] == ["default-text", "backup-image"]
     assert summary["fallback_keys"] == ["backup-image"]
     assert summary["default_text_chain"] == ["default-text", "backup-image"]
     assert summary["manual_text_fallback_keys"]["default-text"] == []
-    assert summary["image_keys"] == ["image-only", "backup-image"]
+    assert summary["image_keys"] == ["image-only", "image-duplicate", "backup-image"]
     assert summary["image_first_keys"] == ["disabled-account"]
-    assert summary["image_preferred_keys"] == ["backup-image"]
-    assert summary["delete_blockers"]["default-text"] == ["enabled_primary", "default_answer"]
-    assert summary["delete_blockers"]["image-only"] == ["enabled_vision"]
+    assert summary["image_preferred_keys"] == []
+    assert summary["delete_blockers"]["default-text"] == ["default_answer"]
+    assert summary["delete_blockers"]["image-only"] == []
     assert summary["delete_blockers"]["disabled-model"] == []
     image = next(row for row in client.get(path).json() if row["model_key"] == "image-only")
     image_path = f"{path}/{image['id']}"
-    assert client.delete(image_path).status_code == 409
-    assert client.put(image_path, json={**image, "is_enabled": False}).status_code == 200
-    assert client.get(f"{path}/routing").json()["delete_blockers"]["image-only"] == []
     assert client.delete(image_path).status_code == 204
+    with factory() as db:
+        assert db.get(LLMModelConfig, image["id"]) is None
+    assert client.get(f"{path}/routing").json()["image_keys"] == ["image-duplicate", "backup-image"]
     alternate_account_id = _create_esm_account(client)
     backup = next(row for row in client.get(path).json() if row["model_key"] == "backup-image")
     assert client.put(f"{path}/{backup['id']}", json={
@@ -387,21 +392,20 @@ def test_model_routing_reports_actual_menu_backup_and_image_order():
 
 
 @pytest.mark.parametrize(("primary", "admin_override", "expected"), [
-    ("", False, [("fallback", "classification-backup", "settings", True)]),
+    ("", False, []),
     ("classification-backup", False, [("primary", "classification-backup", "settings", True)]),
     ("missing-primary", False, [
         ("primary", "missing-primary", "settings", False),
-        ("fallback", "classification-backup", "settings", True),
     ]),
     ("configured-primary", True, [
         ("primary", "configured-primary", "admin", True),
-        ("fallback", "classification-backup", "settings", True),
+        ("fallback", "classification-backup", "admin", True),
     ]),
 ])
 def test_model_routing_reports_configured_topic_attempt_order(monkeypatch, primary, admin_override, expected):
     settings = llm_provider.llm_service.settings
     monkeypatch.setattr(settings, "topic_classifier_primary_model_key", primary if not admin_override else "")
-    monkeypatch.setattr(settings, "topic_classifier_fallback_model_key", "classification-backup")
+    monkeypatch.setenv("TOPIC_CLASSIFIER_FALLBACK_MODEL_KEY", "classification-backup")
     factory = _build_session_factory()
     client = _build_provider_test_client(factory, _create_admin(factory))
     account_id = _create_esm_account(client)
@@ -409,7 +413,7 @@ def test_model_routing_reports_configured_topic_attempt_order(monkeypatch, prima
     for key in ("configured-primary", "classification-backup"):
         assert client.post(path, json={**_esm_model_payload(account_id), "model_key": key}).status_code == 201
     if admin_override:
-        assert client.put(f"{path}/routing", json={"topic_primary_key": primary}).status_code == 200
+        assert client.put(f"{path}/routing", json={"topic_primary_key": primary, "topic_fallback_keys": ["classification-backup"]}).status_code == 200
     response = client.get(f"{path}/routing")
     assert response.status_code == 200
     summary = response.json()
@@ -620,7 +624,7 @@ def test_admin_can_edit_existing_dotted_model_key_without_allowing_new_ones(lega
     assert client.get(path).json()[0]["model_key"] == legacy_key
 
 
-def test_admin_cannot_delete_model_config_with_usage_history():
+def test_delete_archives_model_config_with_usage_history():
     session_factory = _build_session_factory()
     admin = _create_admin(session_factory)
     client = _build_provider_test_client(session_factory, admin)
@@ -683,15 +687,22 @@ def test_admin_cannot_delete_model_config_with_usage_history():
     finally:
         session.close()
 
-    delete_response = client.delete(f"/api/llm-providers/models/{model_id}")
-
-    assert delete_response.status_code == 409
-    assert client.delete(f"/api/llm-providers/models/{actual_model.json()['id']}").status_code == 409
-    assert client.get("/api/llm-providers/models").json()[0]["id"] == model_id
+    actual_id = actual_model.json()["id"]
     blockers = client.get("/api/llm-providers/models/routing").json()["delete_blockers"]
     assert blockers["minimax-m27"] == blockers["historical-actual"] == ["usage_history"]
+    for archived_id in (model_id, actual_id):
+        assert client.delete(f"/api/llm-providers/models/{archived_id}").status_code == 204
+        assert client.post(f"/api/llm-providers/models/{archived_id}/probe").status_code == 404
+    assert client.get("/api/llm-providers/models").json() == []
+    assert client.get("/api/llm-providers/models/routing").json()["student_keys"] == []
     with session_factory() as db:
+        assert db.get(LLMModelConfig, model_id).archived_at is not None
+        assert db.get(LLMModelConfig, actual_id).archived_at is not None
         assert db.scalar(select(LLMUsageEvent.id)) is not None
+        from backend.routers.llm_usage import usage_summary
+        summary, = usage_summary(db, admin, date_=None)
+        assert summary.model_key == "minimax-m27"
+        assert summary.request_count == 1
 
 
 def test_empty_provider_account_api_key_is_rejected_on_create_and_ignored_on_update():
@@ -738,7 +749,7 @@ def test_empty_provider_account_api_key_is_rejected_on_create_and_ignored_on_upd
     assert updated.json()["display_name"] == "MiniMax Updated"
 
 
-def test_llm_service_uses_selected_database_providers_before_environment(monkeypatch):
+def test_legacy_providers_do_not_route_answers_without_catalog_models(monkeypatch):
     session_factory = _build_session_factory()
     session = session_factory()
     try:
@@ -774,79 +785,54 @@ def test_llm_service_uses_selected_database_providers_before_environment(monkeyp
     async def collect_chunks() -> list[str]:
         return [chunk async for chunk in service.stream_response([{"role": "user", "content": "你好"}], "兜底")]
 
-    chunks = asyncio.run(collect_chunks())
+    with pytest.raises(LLMCallError):
+        asyncio.run(collect_chunks())
+    assert seen == []
 
-    assert chunks == ["数据库模型响应"]
-    assert seen == [("Selected", "https://selected.example/v1", "selected-model")]
 
-
-def test_llm_service_tries_database_fallback_model_when_selected_model_fails(monkeypatch):
-    session_factory = _build_session_factory()
-    session = session_factory()
-    try:
-        primary_account = LLMProviderAccount(
-            provider_name="minimax",
-            display_name="MiniMax",
-            base_url="https://primary.example/v1",
-            api_key="primary-secret",
-            account_billing_type=AccountBillingType.TOKEN_PLAN,
-        )
-        fallback_account = LLMProviderAccount(
-            provider_name="qwen",
-            display_name="Qwen",
-            base_url="https://fallback.example/v1",
-            api_key="fallback-secret",
-            account_billing_type=AccountBillingType.PAY_AS_YOU_GO,
-        )
-        session.add_all([primary_account, fallback_account])
-        session.flush()
-        primary_model = LLMModelConfig(
-            model_key="minimax-m27",
-            display_name="MiniMax M2.7",
-            provider_account_id=primary_account.id,
-            provider_model="MiniMax-M2.7-highspeed",
-            is_primary=True,
-            sort_order=10,
-        )
-        fallback_model = LLMModelConfig(
-            model_key="qwen-plus",
-            display_name="Qwen Plus",
-            provider_account_id=fallback_account.id,
-            provider_model="qwen-plus",
-            is_fallback=True,
-            sort_order=20,
-        )
-        session.add_all([primary_model, fallback_model])
-        session.commit()
-    finally:
-        session.close()
-
+@pytest.mark.parametrize(("keys", "partial", "expected"), [
+    ([], False, ["primary"]),
+    (["backup-2"], False, ["primary", "backup-2"]),
+    (["backup-2", "backup-1"], False, ["primary", "backup-2", "backup-1"]),
+    (["backup-2", "backup-1"], True, ["primary"]),
+])
+def test_answer_chain_only_retries_configured_models_before_output(monkeypatch, keys, partial, expected):
+    factory = _build_session_factory()
+    client = _build_provider_test_client(factory, _create_admin(factory))
+    account_id = _create_esm_account(client)
+    path = "/api/llm-providers/models"
+    for key in ("primary", "backup-1", "backup-2", "unlisted"):
+        assert client.post(path, json={
+            **_esm_model_payload(account_id), "model_key": key, "provider_model": key,
+            "is_primary": key == "primary", "is_fallback": key == "unlisted",
+        }).status_code == 201
+    assert client.put(f"{path}/routing", json={"answer_fallback_keys": keys}).status_code == 200
     service = LLMService()
-    monkeypatch.setattr(service, "_session_factory", session_factory)
-    seen: list[tuple[str, str]] = []
+    service._session_factory = factory
+    monkeypatch.setattr(service.settings, "llm_primary_api_key", "synthetic-env-key")
+    seen = []
+    chunks = []
 
-    async def fake_stream(provider, messages) -> AsyncIterator[str]:
-        seen.append((provider.name, provider.model))
-        if provider.name == "minimax":
-            raise RuntimeError("primary failed")
-        yield "备用模型响应"
+    async def fake_stream(provider, messages):
+        seen.append(provider.model_key)
+        if partial or provider.model_key == "backup-1":
+            yield "先说说研究对象。"
+        if provider.model_key != "backup-1":
+            raise RuntimeError("synthetic upstream failure")
 
     monkeypatch.setattr(service, "_stream_openai_compatible", fake_stream)
 
-    async def collect_chunks() -> list[str]:
-        return [
-            chunk
-            async for chunk in service.stream_response(
-                [{"role": "user", "content": "函数题怎么想"}],
-                "兜底",
-                model_key="minimax-m27",
-            )
-        ]
+    async def collect():
+        async for chunk in service.stream_response([{"role": "user", "content": "如何求加速度？"}], ""):
+            chunks.append(chunk)
 
-    chunks = asyncio.run(collect_chunks())
-
-    assert chunks == ["备用模型响应"]
-    assert seen == [("minimax", "MiniMax-M2.7-highspeed"), ("qwen", "qwen-plus")]
+    if partial or "backup-1" not in keys:
+        with pytest.raises(LLMCallError):
+            asyncio.run(collect())
+    else:
+        asyncio.run(collect())
+    assert seen == expected
+    assert chunks == (["先说说研究对象。"] if partial or "backup-1" in keys else [])
 
 
 def test_llm_service_uses_selected_vision_model_for_image_understanding(monkeypatch):
@@ -889,7 +875,7 @@ def test_llm_service_uses_selected_vision_model_for_image_understanding(monkeypa
 
 def test_llm_service_exposes_builtin_student_chat_models(monkeypatch):
     service = LLMService()
-    monkeypatch.setattr(service, "_database_chat_model_options", lambda: [])
+    monkeypatch.setattr(service, "_database_chat_model_options", lambda: None)
 
     options = service.chat_model_options()
 
@@ -909,8 +895,8 @@ def test_llm_service_rejects_stopped_builtin_local_vl_model():
 
 def test_llm_service_logs_empty_stream_failure(monkeypatch):
     service = LLMService()
-    service.providers[0].api_key = "test-key"
-    monkeypatch.setattr(service, "_providers_for_chat_model", lambda model_key: [service.providers[0]])
+    provider = ProviderState("minimax", "https://example.invalid", "synthetic", "MiniMax-M2.7-highspeed")
+    monkeypatch.setattr(service, "_providers_for_chat_model", lambda model_key: [provider])
     warnings: list[str] = []
 
     async def fake_stream(provider, messages) -> AsyncIterator[str]:
@@ -938,17 +924,9 @@ def test_llm_service_logs_empty_stream_failure(monkeypatch):
 
 def test_llm_service_requires_configured_vision_model_for_image_completion(monkeypatch):
     service = LLMService()
-    service.providers[0].api_key = "primary-secret"
+    monkeypatch.setattr(service.settings, "llm_primary_api_key", "primary-secret")
     monkeypatch.setattr(service, "_database_image_provider_for_model", lambda model_key: [])
     seen: list[str] = []
-
-    monkeypatch.setattr(
-        service,
-        "_runtime_providers",
-        lambda: [
-            service.providers[0],
-        ],
-    )
 
     async def fake_complete(provider, messages):
         seen.append(provider.name)
@@ -969,7 +947,7 @@ def test_llm_service_requires_configured_vision_model_for_image_completion(monke
 
 def test_llm_service_does_not_send_images_to_minimax_m2(monkeypatch):
     service = LLMService()
-    service.providers[0].api_key = "primary-secret"
+    monkeypatch.setattr(service.settings, "llm_primary_api_key", "primary-secret")
     monkeypatch.setattr(service, "_database_image_provider_for_model", lambda model_key: [])
     seen: list[str] = []
 
@@ -992,7 +970,7 @@ def test_llm_service_does_not_send_images_to_minimax_m2(monkeypatch):
 
 def test_llm_service_reports_chat_model_statuses(monkeypatch):
     service = LLMService()
-    monkeypatch.setattr(service, "_database_chat_model_options", lambda: [])
+    monkeypatch.setattr(service, "_database_chat_model_options", lambda: None)
 
     async def fake_probe(provider):
         return True, ""
@@ -1005,13 +983,13 @@ def test_llm_service_reports_chat_model_statuses(monkeypatch):
     statuses = asyncio.run(collect_statuses())
 
     assert [(item["key"], item["status"], item["message"]) for item in statuses] == [
-        ("glm-5.3-flash-chat", "available", ""),
+        ("glm-5.3-flash-chat", "unavailable", "模型未配置"),
     ]
 
 
 def test_llm_service_model_statuses_do_not_probe_by_default(monkeypatch):
     service = LLMService()
-    monkeypatch.setattr(service, "_database_chat_model_options", lambda: [])
+    monkeypatch.setattr(service, "_database_chat_model_options", lambda: None)
 
     async def fail_probe(provider):
         raise AssertionError("default model status checks must not call external providers")
@@ -1029,7 +1007,7 @@ def test_llm_service_model_statuses_do_not_probe_by_default(monkeypatch):
 
 def test_llm_probe_uses_m2_completion_tokens_and_full_timeout(monkeypatch):
     service = LLMService()
-    provider = service.providers[0]
+    provider = ProviderState("minimax", "https://example.invalid", "synthetic", "MiniMax-M2.7-highspeed")
     provider.api_key = "primary-secret"
     captured: dict[str, object] = {}
 
@@ -1071,7 +1049,7 @@ def test_llm_probe_uses_m2_completion_tokens_and_full_timeout(monkeypatch):
 
 def test_llm_probe_reports_upstream_quota_separately_from_user_quota(monkeypatch):
     service = LLMService()
-    provider = service.providers[0]
+    provider = ProviderState("minimax", "https://example.invalid", "synthetic", "MiniMax-M2.7-highspeed")
     provider.api_key = "primary-secret"
 
     class FakeResponse:

@@ -8,6 +8,7 @@ from tempfile import TemporaryDirectory
 import httpx
 import uvicorn
 from fastapi import Request
+from sqlalchemy import select
 
 sandbox = TemporaryDirectory(prefix="studyagent-assignments-")
 os.environ.update(
@@ -21,12 +22,14 @@ os.environ.update(
 )
 
 sys.path.insert(0, str(Path("tests").resolve()))
-from test_chat_model_assignments import TARGET, VISION, seed_models, _create_admin
+from test_chat_model_assignments import GLM, TARGET, VISION, seed_models, _create_admin
 from test_chat_stream import _build_chat_test_client, _build_session_factory, _create_student
 
 from backend.dependencies import get_current_user
+from backend.models.llm_model import LLMModelConfig
+from backend.models.llm_usage import LLMUsageEvent
 from backend.models.system_config import SystemConfig
-from backend.routers import chat, llm_provider
+from backend.routers import chat, llm_provider, llm_usage
 from backend.services.chat_routing_service import CHAT_ROUTING_KEY
 from backend.services.rag_service import RetrievalResult
 from backend.services.store_service import MemoryStore
@@ -36,10 +39,17 @@ student, admin = _create_student(factory), _create_admin(factory)
 seed_models(factory)
 with factory() as db:
     db.add(SystemConfig(key=CHAT_ROUTING_KEY, value=TARGET.model_dump_json()))
+    historical = db.scalar(select(LLMModelConfig).where(LLMModelConfig.model_key == GLM))
+    db.add(LLMUsageEvent(
+        user_id=student.id, model_config_id=historical.id, provider_account_id=historical.provider_account_id,
+        model_key=GLM, provider_name="302ai", provider_model=historical.provider_model,
+        billing_mode="request_count", request_count=1,
+    ))
     db.commit()
 
 app = _build_chat_test_client(factory, student).app
 app.include_router(llm_provider.router)
+app.include_router(llm_usage.router)
 calls = []
 
 
@@ -49,6 +59,7 @@ def identity(request: Request):
 
 app.dependency_overrides[get_current_user] = identity
 chat.llm_service._session_factory = factory
+chat.chat_attachment_service.base_dir = Path(sandbox.name) / "attachments"
 chat.llm_quota_service.store = MemoryStore()
 chat.request_replay_service.store_backend = MemoryStore()
 chat.question_cache_service.is_cacheable = lambda **kwargs: False

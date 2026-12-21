@@ -348,6 +348,7 @@ def test_upgrade_downgrade_upgrade(alembic_ctx) -> None:
     head = order[-1]
     prev = order[-2]
 
+    assert "archived_at" in _column_names(db_path, "llm_model_configs")
     assert "understanding_json" in _column_names(db_path, "chat_message_attachments")
     assert "active_practice" in _column_names(db_path, "conversations")
     assert "agent_role_revision_id" in _column_names(db_path, "messages")
@@ -362,7 +363,8 @@ def test_upgrade_downgrade_upgrade(alembic_ctx) -> None:
 
     command.downgrade(cfg, "-1")
     assert _current_revision(db_path) == prev
-    assert "chat_request_attempts" not in _table_names(db_path)
+    assert "archived_at" not in _column_names(db_path, "llm_model_configs")
+    assert "chat_request_attempts" in _table_names(db_path)
     assert "classroom_id" in _column_names(db_path, "campus_roster_students")
     command.downgrade(cfg, "20261124_0029")
     assert "classroom_id" not in _column_names(db_path, "campus_roster_students")

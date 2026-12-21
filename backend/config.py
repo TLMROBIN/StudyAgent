@@ -83,9 +83,6 @@ class Settings(BaseSettings):
     topic_classifier_primary_model_key: str = Field(
         default="minimax-m3-1-flash", alias="TOPIC_CLASSIFIER_PRIMARY_MODEL_KEY",
     )
-    topic_classifier_fallback_model_key: str = Field(
-        default="glm-5.3-flash-chat", alias="TOPIC_CLASSIFIER_FALLBACK_MODEL_KEY",
-    )
 
     llm_max_qps: int = Field(default=10, alias="LLM_MAX_QPS")
     llm_request_timeout_seconds: int = Field(default=30, alias="LLM_REQUEST_TIMEOUT_SECONDS")

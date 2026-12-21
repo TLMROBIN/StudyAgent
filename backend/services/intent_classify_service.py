@@ -326,7 +326,7 @@ class IntentClassifyService:
             timeout = min(float(timeout_seconds), self.MAX_TIMEOUT_SECONDS)
         if kind == "input":
             model_keys = assignments.topic_keys(get_settings())
-            timeout = min(timeout, self.INPUT_TOPIC_TOTAL_TIMEOUT_SECONDS / 2)
+            timeout = min(timeout, self.INPUT_TOPIC_TOTAL_TIMEOUT_SECONDS / max(2, len(model_keys)))
         else:
             model_keys = (model_key,)
 

@@ -388,6 +388,8 @@ def apply_runtime_schema_updates() -> None:
 
     if "llm_model_configs" in table_names:
         model_columns = {column["name"] for column in inspector.get_columns("llm_model_configs")}
+        if "archived_at" not in model_columns:
+            statements.append("ALTER TABLE llm_model_configs ADD COLUMN archived_at DATETIME")
         if "vision_understanding_priority" not in model_columns:
             statements.append("ALTER TABLE llm_model_configs ADD COLUMN vision_understanding_priority BOOLEAN DEFAULT 0 NOT NULL")
 

@@ -1,3 +1,4 @@
+from datetime import UTC, datetime
 import re
 
 import httpx
@@ -28,8 +29,13 @@ from backend.models.schemas import (
     LLMProviderUpdate,
 )
 from backend.services.audit_service import audit_service
-from backend.services.chat_routing_service import CHAT_ROUTING_KEY, ChatModelAssignments, read_chat_assignments
-from backend.services.llm_service import ProviderState, chat_model_menu_query, legacy_chat_providers, llm_service
+from backend.services.chat_routing_service import (
+    CHAT_ROUTING_KEY,
+    ORDERED_ROUTE_FIELDS,
+    ChatModelAssignments,
+    read_chat_assignments,
+)
+from backend.services.llm_service import ProviderState, chat_model_menu_query, llm_service
 from backend.services.store_service import store
 
 router = APIRouter(prefix="/api/llm-providers", tags=["llm-providers"])
@@ -159,15 +165,13 @@ def update_provider_account(
     _lock_provider_account(db, account_id)
     item = db.get(LLMProviderAccount, account_id)
     if not payload.is_enabled:
-        assignments = read_chat_assignments(db)
-        keys = set(assignments.student_keys or ()) | set(assignments.topic_keys(llm_service.settings))
+        keys = _referenced_model_keys(db)
         if db.scalar(select(LLMModelConfig.id).where(
             LLMModelConfig.provider_account_id == account_id,
             LLMModelConfig.is_enabled.is_(True),
-            LLMModelConfig.capability_text.is_(True),
             LLMModelConfig.model_key.in_(keys),
         ).limit(1)) is not None:
-            raise HTTPException(409, "该账户用于学生可选模型或学科判断，请先调整模型用途。")
+            raise HTTPException(409, "该账户仍有已分配的模型用途，请先调整模型用途。")
     item.provider_name = payload.provider_name.strip()
     item.display_name = payload.display_name.strip()
     item.base_url = payload.base_url.strip().rstrip("/")
@@ -229,6 +233,7 @@ def list_model_configs(db: DbSession, current_user: CurrentAdmin) -> list[LLMMod
     items = db.scalars(
         select(LLMModelConfig)
         .options(selectinload(LLMModelConfig.quota_policy))
+        .where(LLMModelConfig.archived_at.is_(None))
         .order_by(LLMModelConfig.sort_order.asc(), LLMModelConfig.id.asc())
     ).all()
     return [_read_model(item) for item in items]
@@ -238,47 +243,44 @@ def list_model_configs(db: DbSession, current_user: CurrentAdmin) -> list[LLMMod
 def read_model_routing(db: DbSession, current_user: CurrentAdmin) -> dict:
     models = db.scalars(select(LLMModelConfig)
                         .options(selectinload(LLMModelConfig.provider_account))
+                        .where(LLMModelConfig.archived_at.is_(None))
                         .order_by(LLMModelConfig.sort_order, LLMModelConfig.id)).all()
     model_keys = [model.model_key for model in models]
     model_ids = [model.id for model in models]
     # Read each history table once for the list. Deletion rechecks references under its write lock.
     message_keys = set(db.scalars(select(Message.llm_model_key)
                                  .where(Message.llm_model_key.in_(model_keys)).distinct()))
-    usage_refs = db.execute(select(LLMUsageEvent.model_config_id, LLMUsageEvent.actual_model_key)
-                            .where(LLMUsageEvent.model_config_id.in_(model_ids)
-                                   | LLMUsageEvent.actual_model_key.in_(model_keys)).distinct()).all()
-    usage_ids = {model_id for model_id, _ in usage_refs}
-    usage_keys = {model_key for _, model_key in usage_refs}
+    usage_refs = db.execute(select(
+        LLMUsageEvent.model_config_id, LLMUsageEvent.model_key, LLMUsageEvent.actual_model_key,
+    ).where(
+        LLMUsageEvent.model_config_id.in_(model_ids)
+        | LLMUsageEvent.model_key.in_(model_keys)
+        | LLMUsageEvent.actual_model_key.in_(model_keys)
+    ).distinct()).all()
+    usage_ids = {model_id for model_id, _, _ in usage_refs}
+    usage_keys = {key for _, selected_key, actual_key in usage_refs for key in (selected_key, actual_key)}
     menu = sorted(
         (model for model in models if model.is_enabled and model.capability_text),
         key=lambda model: (not model.is_primary, model.sort_order, model.id),
     )
     default_key = menu[0].model_key if menu else llm_service.DEFAULT_CHAT_MODEL_KEY
-    default_uses_generic = not menu or not menu[0].provider_account or not menu[0].provider_account.is_enabled
-    generic = (legacy_chat_providers(db) or llm_service.providers) if default_uses_generic else []
     available_text = [model for model in menu if _has_enabled_account(model)]
-    fallbacks = sorted((model for model in available_text if model.is_fallback), key=lambda model: (model.sort_order, model.id))
-    default_text_chain = []
-    if not default_uses_generic:
-        if _has_enabled_account(menu[0]):
-            default_text_chain.append(default_key)
-        default_text_chain.extend(model.model_key for model in fallbacks if model.model_key != default_key)
+    text_by_key = {model.model_key: model for model in available_text}
     vision = [model for model in models if model.is_enabled and model.capability_vision]
-    image_candidates = {}
-    for model in vision:
-        account = model.provider_account
-        if account and account.is_enabled:
-            image_candidates.setdefault((account.provider_name, account.base_url, model.provider_model), model)
+    direct_image_keys = {model.model_key for model in vision if _has_enabled_account(model)}
     assignments = read_chat_assignments(db)
+    fallbacks = [text_by_key[key] for key in assignments.answer_fallback_keys if key in text_by_key]
+    default_text_keys = ([default_key] if default_key in text_by_key else []) + [
+        model.model_key for model in fallbacks if model.model_key != default_key
+    ]
     settings = llm_service.settings
-    topic_primary = assignments.topic_primary_key or settings.topic_classifier_primary_model_key.strip()
-    topic_fallback = settings.topic_classifier_fallback_model_key.strip()
+    topic_primary = assignments.effective_topic_primary(settings)
     topic_keys = assignments.topic_keys(settings)
     topic_routes = [
         {
             "role": "primary" if key == topic_primary else "fallback",
             "model_key": key,
-            "source": "admin" if key == assignments.topic_primary_key else "settings",
+            "source": "settings" if key == topic_primary and "topic_primary_key" not in assignments.model_fields_set else "admin",
             "configured": any(model.model_key == key for model in available_text),
         }
         for key in topic_keys
@@ -286,16 +288,14 @@ def read_model_routing(db: DbSession, current_user: CurrentAdmin) -> dict:
     return {
         "default_key": default_key,
         "builtin_default": not menu,
-        "default_uses_generic": default_uses_generic,
-        "generic_models": [provider.model for provider in generic if provider.base_url and provider.api_key],
         "student_keys": [
             model.model_key for model in menu
             if assignments.allows_student_model(model.model_key)
         ],
-        "assignments": assignments.model_dump(),
+        "assignments": {**assignments.model_dump(), "topic_primary_key": topic_primary or None},
         "direct_text_keys": [model.model_key for model in available_text],
         "fallback_keys": [model.model_key for model in fallbacks],
-        "default_text_chain": default_text_chain,
+        "default_text_chain": default_text_keys,
         "manual_text_fallback_keys": {
             model.model_key: [fallback.model_key for fallback in fallbacks if (
                 fallback.provider_account_id != model.provider_account_id
@@ -304,10 +304,11 @@ def read_model_routing(db: DbSession, current_user: CurrentAdmin) -> dict:
             )]
             for model in menu if model.provider_account is not None
         },
-        "image_keys": [model.model_key for model in image_candidates.values() if _has_enabled_account(model)],
+        "image_keys": [key for key in assignments.image_keys if key in direct_image_keys],
+        "direct_image_keys": sorted(direct_image_keys),
         "image_first_keys": [model.model_key for model in vision if model.vision_understanding_priority],
         "image_preferred_keys": [
-            model.model_key for model in available_text if model.capability_vision and (
+            model.model_key for model in available_text if model.capability_vision and model.vision_understanding_priority and (
                 model.model_key == default_key or assignments.allows_student_model(model.model_key)
             )
         ],
@@ -315,7 +316,7 @@ def read_model_routing(db: DbSession, current_user: CurrentAdmin) -> dict:
         "topic_routes": topic_routes,
         "delete_blockers": {
             model.model_key: _model_delete_blockers(
-                model, assignments, topic_primary, topic_fallback, default_key if menu else None,
+                model, topic_primary, default_key if menu else None,
                 model.model_key in message_keys,
                 model.id in usage_ids or model.model_key in usage_keys,
             )
@@ -334,21 +335,31 @@ def update_model_routing(
     text = db.scalars(chat_model_menu_query().options(selectinload(LLMModelConfig.provider_account))).all()
     direct_keys = {model.model_key for model in text if _has_enabled_account(model)}
     student_keys = set(payload.student_keys or ())
-    if len(student_keys) != len(payload.student_keys or ()) or not student_keys <= direct_keys:
+    student_eligible = direct_keys | ({text[0].model_key} if text else set())
+    if len(student_keys) != len(payload.student_keys or ()) or not student_keys <= student_eligible:
         raise HTTPException(422, "学生可选模型必须启用、支持文本并配置可用的供应商账户。")
     if payload.student_keys is not None and (not text or text[0].model_key not in student_keys):
         raise HTTPException(422, "学生可选模型须包含当前默认答疑模型。")
-    if payload.topic_primary_key and payload.topic_primary_key not in direct_keys:
+    if (
+        payload.topic_primary_key and payload.topic_primary_key not in direct_keys
+        and payload.topic_primary_key != old.effective_topic_primary(llm_service.settings)
+    ):
         raise HTTPException(422, "学科判断主模型必须启用、支持文本并配置可用的供应商账户。")
-    fallback_key = llm_service.settings.topic_classifier_fallback_model_key.strip()
-    if payload.topic_primary_key and payload.topic_primary_key == fallback_key:
-        raise HTTPException(422, "学科判断主模型须与现有备用模型不同。")
-    row = db.get(SystemConfig, CHAT_ROUTING_KEY)
-    if row is None:
-        row = SystemConfig(key=CHAT_ROUTING_KEY)
-        db.add(row)
-    row.value = payload.model_dump_json()
-    row.updated_by = current_user.id
+    if payload.effective_topic_primary(llm_service.settings) in payload.topic_fallback_keys:
+        raise HTTPException(422, "学科判断主模型不能同时列为备用。")
+    models = db.scalars(select(LLMModelConfig).options(selectinload(LLMModelConfig.provider_account)).where(
+        LLMModelConfig.archived_at.is_(None), LLMModelConfig.is_enabled.is_(True),
+        LLMModelConfig.capability_vision.is_(True),
+    )).all()
+    image_keys = {model.model_key for model in models if _has_enabled_account(model)}
+    for keys, eligible, label in (
+        (payload.answer_fallback_keys, direct_keys, "备用答疑"),
+        (payload.image_keys, image_keys, "图片识别"),
+        (payload.topic_fallback_keys, direct_keys, "备用学科判断"),
+    ):
+        if len(set(keys)) != len(keys) or not set(keys) <= eligible:
+            raise HTTPException(422, f"{label}模型须互不重复、启用、支持相应用途并配置可用的供应商账户。")
+    _save_model_assignments(db, payload, current_user.id)
     audit_service.log(
         db, actor=current_user, action="update_chat_model_assignments", target_type="system_config",
         target_id=CHAT_ROUTING_KEY, result="success",
@@ -356,6 +367,16 @@ def update_model_routing(
         detail={"old": old.model_dump(), "new": payload.model_dump()},
     )
     return read_model_routing(db, current_user)
+
+
+def _save_model_assignments(db, assignments: ChatModelAssignments, user_id: int) -> None:
+    row = db.get(SystemConfig, CHAT_ROUTING_KEY)
+    if row is None:
+        row = SystemConfig(key=CHAT_ROUTING_KEY)
+        db.add(row)
+    exclude = {"topic_primary_key"} if "topic_primary_key" not in assignments.model_fields_set else None
+    row.value = assignments.model_dump_json(exclude=exclude)
+    row.updated_by = user_id
 
 
 def _lock_model_assignments(db) -> None:
@@ -377,14 +398,18 @@ def _validate_student_default(db) -> None:
 
 def _referenced_model_keys(db) -> set[str]:
     assignments = read_chat_assignments(db)
-    return set(assignments.student_keys or ()) | set(assignments.topic_keys(llm_service.settings))
+    return (
+        set(assignments.student_keys or ()) | set(assignments.topic_keys(llm_service.settings))
+        | set(assignments.answer_fallback_keys) | set(assignments.image_keys)
+    )
 
 
 def _model_history_queries(model):
     return (
         select(Message.id).where(Message.llm_model_key == model.model_key).exists(),
         select(LLMUsageEvent.id).where(
-            (LLMUsageEvent.model_config_id == model.id) | (LLMUsageEvent.actual_model_key == model.model_key),
+            (LLMUsageEvent.model_config_id == model.id) | (LLMUsageEvent.model_key == model.model_key)
+            | (LLMUsageEvent.actual_model_key == model.model_key),
         ).exists(),
     )
 
@@ -394,16 +419,10 @@ def _model_has_history(db, item: LLMModelConfig) -> bool:
     return db.scalar(select(messages | usage))
 
 
-def _model_delete_blockers(item, assignments, topic_primary, topic_fallback, default_key, has_message, has_usage):
-    key = item.model_key
+def _model_delete_blockers(item, topic_primary, default_key, has_message, has_usage):
     return [reason for reason, active in (
-        ("student_assignment", key in (assignments.student_keys or ())),
-        ("topic_primary", key == topic_primary),
-        ("topic_fallback", key == topic_fallback),
-        ("enabled_primary", item.is_enabled and item.is_primary),
-        ("enabled_fallback", item.is_enabled and item.is_fallback),
-        ("enabled_vision", item.is_enabled and item.capability_vision),
-        ("default_answer", key == default_key),
+        ("topic_primary", item.model_key == topic_primary),
+        ("default_answer", item.model_key == default_key),
         ("message_history", has_message),
         ("usage_history", has_usage),
     ) if active]
@@ -417,7 +436,7 @@ def _has_enabled_account(model: LLMModelConfig) -> bool:
 @router.post("/models/{model_id}/probe")
 async def probe_model_config(model_id: int, db: DbSession, current_user: CurrentAdmin) -> dict:
     model = db.get(LLMModelConfig, model_id)
-    if model is None:
+    if model is None or model.archived_at is not None:
         raise HTTPException(status_code=404, detail="模型配置已不存在，请刷新列表")
     account = model.provider_account
     if account is None or not account.base_url or not account.api_key:
@@ -471,7 +490,7 @@ def create_model_config(
     _apply_policy(policy, payload.quota_policy)
     db.add(item)
     db.add(policy)
-    # Single-primary / single-fallback contract: latest setter wins.
+    # The most recently selected primary wins.
     if payload.is_primary:
         _ensure_single_flag(db, model_key=payload.model_key, flag="is_primary")
     if payload.is_fallback:
@@ -505,7 +524,7 @@ def update_model_config(
     item = db.scalar(
         select(LLMModelConfig).options(selectinload(LLMModelConfig.quota_policy)).where(LLMModelConfig.id == model_id)
     )
-    if not item:
+    if not item or item.archived_at is not None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Model config not found")
     if payload.model_key != item.model_key and not re.fullmatch(LLM_MODEL_KEY_PATTERN, payload.model_key):
         raise RequestValidationError([{
@@ -526,13 +545,24 @@ def update_model_config(
         "vision_understanding_priority": item.vision_understanding_priority,
         "billing_mode": item.quota_policy.billing_mode.value if item.quota_policy else None,
     }
+    assignments = read_chat_assignments(db)
     referenced = item.model_key in _referenced_model_keys(db)
     if payload.model_key != item.model_key and (referenced or _model_has_history(db, item)):
         raise HTTPException(409, "该模型被用途或历史答疑引用，无法更改模型标识。")
-    if referenced and item.is_enabled and item.capability_text:
+    text_keys = (
+        set(assignments.student_keys or ()) | set(assignments.topic_keys(llm_service.settings))
+        | set(assignments.answer_fallback_keys)
+    )
+    if referenced:
         account = db.get(LLMProviderAccount, payload.provider_account_id)
-        if not (payload.is_enabled and payload.capability_text and account.is_enabled and account.base_url and account.api_key):
-            raise HTTPException(409, "该模型仍用于学生选模或学科判断，请先调整用途。")
+        loses_capability = (
+            (item.model_key in text_keys and item.capability_text and not payload.capability_text)
+            or (item.model_key in assignments.image_keys and not payload.capability_vision)
+        )
+        if loses_capability or (item.is_enabled and not (
+            payload.is_enabled and account.is_enabled and account.base_url and account.api_key
+        )):
+            raise HTTPException(409, "该模型仍有已分配用途，请先调整模型用途。")
     previous_provider_account_id = item.provider_account_id
     item.model_key = payload.model_key
     item.display_name = payload.display_name.strip()
@@ -550,7 +580,7 @@ def update_model_config(
     _apply_policy(policy, payload.quota_policy)
     db.add(item)
     db.add(policy)
-    # Single-primary / single-fallback contract: latest setter wins.
+    # The most recently selected primary wins.
     if payload.is_primary:
         _ensure_single_flag(db, model_key=payload.model_key, flag="is_primary", exclude_id=item.id)
     if payload.is_fallback:
@@ -583,22 +613,35 @@ def delete_model_config(
 ) -> None:
     _lock_model_assignments(db)
     item = db.get(LLMModelConfig, model_id)
-    if not item:
+    if not item or item.archived_at is not None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Model config not found")
-    if (
-        item.model_key in _referenced_model_keys(db)
-        or (item.is_enabled and (item.is_primary or item.is_fallback or item.capability_vision))
-        or item.model_key == db.scalar(chat_model_menu_query().with_only_columns(LLMModelConfig.model_key).limit(1))
-        or _model_has_history(db, item)
-    ):
-        raise HTTPException(409, "该模型仍被路由、学科判断或历史答疑引用，无法删除。")
+    assignments = read_chat_assignments(db)
+    default_key = db.scalar(chat_model_menu_query().with_only_columns(LLMModelConfig.model_key).limit(1))
+    if item.model_key == default_key:
+        raise HTTPException(409, "请先设置接替的默认答疑模型，再删除当前主模型。")
+    if item.model_key == assignments.effective_topic_primary(llm_service.settings):
+        raise HTTPException(409, "请先更换或清空学科判断主模型，再删除当前主模型。")
 
+    updates = {}
+    for field in ("student_keys", *ORDERED_ROUTE_FIELDS):
+        keys = getattr(assignments, field)
+        if keys is not None and item.model_key in keys:
+            updates[field] = [key for key in keys if key != item.model_key]
+    if updates:
+        _save_model_assignments(db, assignments.model_copy(update=updates), current_user.id)
+
+    archived = _model_has_history(db, item)
     detail = {
         "model_key": item.model_key,
         "display_name": item.display_name,
         "previous_provider_account_id": item.provider_account_id,
+        "archived": archived,
     }
-    db.delete(item)
+    if archived:
+        item.archived_at = datetime.now(UTC)
+        item.is_enabled = item.is_primary = item.is_fallback = False
+    else:
+        db.delete(item)
     audit_service.log(
         db,
         actor=current_user,

@@ -1,9 +1,10 @@
 from __future__ import annotations
 
+from datetime import datetime
 from enum import Enum
 from typing import TYPE_CHECKING
 
-from sqlalchemy import Boolean, Enum as SqlEnum, ForeignKey, Integer, String
+from sqlalchemy import Boolean, DateTime, Enum as SqlEnum, ForeignKey, Integer, String
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from backend.database import Base
@@ -32,6 +33,7 @@ class LLMModelConfig(TimestampMixin, Base):
     is_enabled: Mapped[bool] = mapped_column(Boolean, default=True, index=True)
     is_primary: Mapped[bool] = mapped_column(Boolean, default=False, index=True)
     is_fallback: Mapped[bool] = mapped_column(Boolean, default=False, index=True)
+    archived_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     sort_order: Mapped[int] = mapped_column(Integer, default=100)
     created_by: Mapped[int | None] = mapped_column(ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
 

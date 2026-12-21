@@ -29,6 +29,8 @@ from backend.models.learning_profile import StudentErrorEvent, StudentSkillProfi
 from backend.models.llm_account import AccountBillingType, LLMProviderAccount
 from backend.models.llm_model import LLMModelConfig, LLMQuotaPolicy, QuotaBillingMode
 from backend.models.llm_usage import LLMUsageEvent
+from backend.models.system_config import SystemConfig
+from backend.services.chat_routing_service import CHAT_ROUTING_KEY, ChatModelAssignments
 from backend.models.schemas import AgentRoleCreate, ChatRequest, QuestionRecommendationRequest
 from backend.models.user import User, UserRole
 from backend.routers import admin as admin_router
@@ -3924,7 +3926,7 @@ def test_topic_classifier_outcomes_are_counted(monkeypatch):
     service = IntentClassifyService(llm=BrokenLLM(), store_backend=MemoryStore())
     before = REGISTRY.get_sample_value("chat_topic_classify_total", {"result": "llm_fallback"}) or 0
     assert asyncio.run(service.classify_topic(question="函数单调性怎么判断", subject="数学")) is None
-    assert REGISTRY.get_sample_value("chat_topic_classify_total", {"result": "llm_fallback"}) == before + 2
+    assert REGISTRY.get_sample_value("chat_topic_classify_total", {"result": "llm_fallback"}) == before + 1
 
 
 def test_failed_turn_is_excluded_from_retry_history_and_guidance(monkeypatch):
@@ -4305,7 +4307,10 @@ def test_input_topic_classifier_retries_with_independent_model(primary_failure, 
 
     settings = get_settings()
     monkeypatch.setattr(settings, "topic_classifier_primary_model_key", "classifier-main")
-    monkeypatch.setattr(settings, "topic_classifier_fallback_model_key", "classifier-backup")
+    monkeypatch.setattr(
+        "backend.services.intent_classify_service.load_chat_assignments",
+        lambda: ChatModelAssignments(topic_fallback_keys=["classifier-backup-1", "classifier-backup"]),
+    )
 
     class ClassifierLLM:
         calls = []
@@ -4316,6 +4321,8 @@ def test_input_topic_classifier_retries_with_independent_model(primary_failure, 
                 if primary_failure == "timeout":
                     await asyncio.sleep(10)
                 return "invalid"
+            if model_key == "classifier-backup-1":
+                return "invalid"
             return "academic"
 
     llm = ClassifierLLM()
@@ -4325,7 +4332,7 @@ def test_input_topic_classifier_retries_with_independent_model(primary_failure, 
         model_key="student-answer-model", timeout_seconds=0.01,
     ))
     assert result == "academic"
-    assert llm.calls == [("classifier-main", False), ("classifier-backup", False)]
+    assert llm.calls == [("classifier-main", False), ("classifier-backup-1", False), ("classifier-backup", False)]
 
 
 @pytest.mark.parametrize("existing_conversation", [False, True])
@@ -4812,12 +4819,15 @@ def test_explicit_chat_model_routes_and_settles_without_cross_model_fallback(mon
                 user_daily_token_limit=limit if mode == QuotaBillingMode.TOKEN_USAGE else None,
             )
             db.add(model)
+        assignments = ChatModelAssignments(answer_fallback_keys=["backup"], image_keys=["vision"])
+        db.add(SystemConfig(key=CHAT_ROUTING_KEY, value=assignments.model_dump_json()))
         db.commit()
 
     calls = []
     rejected = {("selected.example.invalid", "chosen")}
     uncertain = False
     unsafe_output = False
+    truncated_output = False
 
     def upstream(request):
         payload = json.loads(request.content)
@@ -4841,6 +4851,8 @@ def test_explicit_chat_model_routes_and_settles_without_cross_model_fallback(mon
             {"choices": [{"delta": {"content": answer}}]},
             {"choices": [], "usage": {"prompt_tokens": 90, "completion_tokens": 10, "total_tokens": 100}},
         ]
+        if truncated_output:
+            return httpx.Response(200, text=f"data: {json.dumps(frames[0])}\n\n")
         return httpx.Response(200, text="".join(f"data: {json.dumps(frame)}\n\n" for frame in frames) + "data: [DONE]\n\n")
 
     async def academic(**kwargs):
@@ -4935,7 +4947,8 @@ def test_explicit_chat_model_routes_and_settles_without_cross_model_fallback(mon
 
         # A separate account for the exact same provider model is a permitted candidate.
         with factory() as db:
-            db.scalar(select(LLMModelConfig).where(LLMModelConfig.model_key == "same-model")).is_fallback = True
+            assignments.answer_fallback_keys = ["backup", "same-model"]
+            db.get(SystemConfig, CHAT_ROUTING_KEY).value = assignments.model_dump_json()
             db.commit()
         calls.clear()
         rejected.add(("selected.example.invalid", "chosen"))
@@ -4957,7 +4970,8 @@ def test_explicit_chat_model_routes_and_settles_without_cross_model_fallback(mon
         # An image retry keeps the original attachment and existing vision post-processing.
         calls.clear()
         with factory() as db:
-            db.scalar(select(LLMModelConfig).where(LLMModelConfig.model_key == "same-model")).is_fallback = False
+            assignments.answer_fallback_keys = ["backup"]
+            db.get(SystemConfig, CHAT_ROUTING_KEY).value = assignments.model_dump_json()
             db.commit()
         image_payload = {"subject": "物理", "message": "牛顿第二定律如何分析受力？", "request_id": "manual-image",
                          "llm_model": "chosen", "explicit_model": "true"}
@@ -4995,5 +5009,23 @@ def test_explicit_chat_model_routes_and_settles_without_cross_model_fallback(mon
         assert offline["error"]["retry_allowed"] is True
         assert calls == []
         assert ledger("manual-offline") == []
+        with factory() as db:
+            db.scalar(select(LLMProviderAccount).where(LLMProviderAccount.display_name == "selected")).api_key = "synthetic"
+            db.commit()
+        calls.clear()
+        truncated_output = True
+        unsafe_output = False
+        interrupted = submit("default-interrupted-after-output")
+        assert "error" in interrupted and "done" not in interrupted
+        assert calls == [("selected.example.invalid", "chosen", True)]
+        settled, = ledger("default-interrupted-after-output")
+        assert (settled.actual_model_key, settled.request_count) == ("chosen", 1)
+        with _build_chat_test_client(factory, student) as client:
+            duplicate = client.post("/api/chat/stream", json={
+                "subject": "物理", "message": "牛顿第二定律如何分析受力？",
+                "request_id": "default-interrupted-after-output",
+            })
+            assert duplicate.status_code in {200, 409}
+        assert len(calls) == len(ledger("default-interrupted-after-output")) == 1
     finally:
         asyncio.run(service.aclose())

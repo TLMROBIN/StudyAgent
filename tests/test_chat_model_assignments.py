@@ -5,7 +5,7 @@ import httpx
 import pytest
 from sqlalchemy import select
 
-from backend.models.conversation import Conversation, Message
+from backend.models.conversation import Conversation, Message, MessageRole
 from backend.models.llm_account import AccountBillingType, LLMProviderAccount
 from backend.models.llm_model import LLMModelConfig, LLMQuotaPolicy, QuotaBillingMode
 from backend.models.llm_usage import LLMUsageEvent
@@ -30,7 +30,10 @@ MINIMAX = "minimax-m3-1-flash"
 MINIMAX_UPSTREAM = "MiniMax-M3.1-Flash"
 GLM = "glm-5.3-flash-chat"
 VISION = ("vision-a", "vision-b", "vision-c")
-TARGET = ChatModelAssignments(student_keys=[QWEN, MINIMAX], topic_primary_key=MINIMAX)
+TARGET = ChatModelAssignments(
+    student_keys=[QWEN, MINIMAX], topic_primary_key=MINIMAX, topic_fallback_keys=[GLM],
+    answer_fallback_keys=[GLM], image_keys=list(VISION),
+)
 ROUTING_PATH = "/api/llm-providers/models/routing"
 CHAT_PATH = "/api/chat/stream"
 
@@ -99,10 +102,16 @@ def test_independent_admin_model_assignments(model_environment):
     chat_api = _build_chat_test_client(factory, student)
     assert student_api.put(ROUTING_PATH, json=TARGET.model_dump()).status_code == 403
     assert student_api.get(ROUTING_PATH).status_code == 403
+    with factory() as db:
+        db.add(SystemConfig(key=CHAT_ROUTING_KEY, value='{"student_keys": null, "topic_primary_key": null}'))
+        db.commit()
+    assert admin_api.get(ROUTING_PATH).json()["topic_keys"] == [MINIMAX]
     assert set(admin_api.get(ROUTING_PATH).json()["student_keys"]) == {QWEN, MINIMAX, GLM, "other"}
     for assignment in (
         {"student_keys": ["missing"]}, {"student_keys": [MINIMAX]}, {"student_keys": [VISION[0]]}, {"student_keys": [MINIMAX, MINIMAX]},
-        {"topic_primary_key": VISION[0]}, {"topic_primary_key": GLM}, {"topic_primary_key": "missing"},
+        {"topic_primary_key": VISION[0]}, {"topic_primary_key": "missing"},
+        {"image_keys": [VISION[0], VISION[0]]}, {"answer_fallback_keys": [VISION[0]]},
+        {"topic_primary_key": GLM, "topic_fallback_keys": [GLM]},
     ):
         assert admin_api.put(ROUTING_PATH, json=assignment).status_code == 422
     routing = admin_api.put(ROUTING_PATH, json=TARGET.model_dump())
@@ -113,16 +122,16 @@ def test_independent_admin_model_assignments(model_environment):
     assert routing.json()["topic_keys"] == [MINIMAX, GLM]
     assert routing.json()["topic_routes"] == [
         {"role": "primary", "model_key": MINIMAX, "source": "admin", "configured": True},
-        {"role": "fallback", "model_key": GLM, "source": "settings", "configured": True},
+        {"role": "fallback", "model_key": GLM, "source": "admin", "configured": True},
     ]
-    assert routing.json()["delete_blockers"][MINIMAX] == ["student_assignment", "topic_primary"]
-    assert routing.json()["delete_blockers"][GLM] == ["topic_fallback", "enabled_fallback"]
+    assert routing.json()["delete_blockers"][MINIMAX] == ["topic_primary"]
+    assert routing.json()["delete_blockers"][GLM] == []
     assert [row["key"] for row in chat_api.get("/api/chat/models").json()] == [QWEN, MINIMAX]
     assert [row["key"] for row in chat_api.get("/api/chat/models/status").json()] == [QWEN, MINIMAX]
 
     models = {row["model_key"]: row for row in admin_api.get("/api/llm-providers/models").json()}
     assert set(models) == {QWEN, MINIMAX, GLM, "other", *VISION}
-    for key in (QWEN, MINIMAX, GLM):
+    for key in (QWEN, MINIMAX):
         assert admin_api.delete(f"/api/llm-providers/models/{models[key]['id']}").status_code == 409
     mini = models[MINIMAX]
     assert admin_api.put(f"/api/llm-providers/models/{mini['id']}", json={**mini, "is_enabled": False}).status_code == 409
@@ -138,6 +147,31 @@ def test_independent_admin_model_assignments(model_environment):
     other = models["other"]
     assert admin_api.put(f"/api/llm-providers/models/{other['id']}", json={**other, "is_primary": True}).status_code == 409
     assert admin_api.get(ROUTING_PATH).json()["default_key"] == QWEN
+
+    # Removal cleans all lists in the same transaction, including the last backup.
+    assert admin_api.put(ROUTING_PATH, json={"student_keys": [QWEN, MINIMAX, GLM]}).status_code == 200
+    assert admin_api.delete(f"/api/llm-providers/models/{models[GLM]['id']}").status_code == 204
+    after = admin_api.get(ROUTING_PATH).json()
+    assert after["student_keys"] == [QWEN, MINIMAX]
+    assert after["fallback_keys"] == []
+    assert after["topic_keys"] == ["other"]
+    assert admin_api.put(ROUTING_PATH, json={"topic_primary_key": None}).json()["topic_keys"] == []
+
+    with factory() as db:
+        past = Conversation(student_id=student.id, subject="物理")
+        db.add(past)
+        db.flush()
+        past_id = past.id
+        db.add(Message(
+            conversation_id=past_id, role=MessageRole.ASSISTANT, turn_index=1,
+            content="先想想物块受到哪些力？", llm_model_key=MINIMAX,
+        ))
+        db.commit()
+    assert admin_api.delete(f"/api/llm-providers/models/{mini['id']}").status_code == 204
+    assert [row["key"] for row in chat_api.get("/api/chat/models").json()] == [QWEN]
+    assert chat_api.get(f"/api/chat/history/{past_id}").json()["messages"][0]["llm_model_key"] == MINIMAX
+    with factory() as db:
+        assert db.get(LLMModelConfig, mini["id"]).archived_at is not None
 
 
 
@@ -157,6 +191,8 @@ def test_two_daily_quotas_deep_reasoning_and_hidden_history_retry(model_environm
         payload = json.loads(request.content)
         requests.append(payload)
         model = payload["model"]
+        if model == VISION[1]:
+            return httpx.Response(200, json={"choices": [{"message": {"content": "synthetic invalid structured result"}}]})
         if model == VISION[0]:
             assert not payload["stream"]
             assert "enable_thinking" not in payload and "reasoning_effort" not in payload
@@ -223,10 +259,11 @@ def test_two_daily_quotas_deep_reasoning_and_hidden_history_retry(model_environm
         assert "private-chain-sentinel" not in result.text
     assert remaining() == {QWEN: (100, 98), MINIMAX: (100, 98)}
 
+    assert admin_api.put(ROUTING_PATH, json={"image_keys": [VISION[1], VISION[0]]}).status_code == 200
     image = student_api.post(CHAT_PATH, data={**base, "deep_reasoning": "true"},
                              files={"image": ("synthetic.png", _make_test_image_bytes(), "image/png")})
     assert image.status_code == 200 and "done" in dict(_parse_sse(image.text)), image.text
-    assert [body["model"] for body in requests[-2:]] == [VISION[0], QWEN_UPSTREAM]
+    assert [body["model"] for body in requests[-3:]] == [VISION[1], VISION[0], QWEN_UPSTREAM]
     assert "印刷参考答案 D" not in image.text and "private-chain-sentinel" not in image.text
     with factory() as db:
         model = db.scalar(select(LLMModelConfig).where(LLMModelConfig.model_key == QWEN))

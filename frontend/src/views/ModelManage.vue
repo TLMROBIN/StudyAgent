@@ -31,7 +31,6 @@ import {
   isAccountUsable,
   isLegacyModelKey,
   normalizeModelRouting,
-  topicSourceLabel,
   validateModelKeyInput,
   type DispositionTarget,
   type ModelDeleteBlockerReport,
@@ -60,6 +59,36 @@ const rawRouting = ref<LLMModelRouting | null>(null)
 const routingRestricted = ref(false)
 const studentModelKeys = ref<string[]>([])
 const topicPrimaryKey = ref<string | null>(null)
+const routeLists = reactive({
+  answer_fallback_keys: [] as string[],
+  image_keys: [] as string[],
+  topic_fallback_keys: [] as string[],
+})
+const routeListLabels = {
+  answer_fallback_keys: '备用答疑',
+  image_keys: '图片识别主备链',
+  topic_fallback_keys: '备用学科判断',
+}
+type RouteList = keyof typeof routeLists
+
+function routeOptions(list: RouteList) {
+  const keys = list === 'image_keys' ? rawRouting.value?.direct_image_keys : routing.value?.directTextKeys
+  const exclude = list === 'topic_fallback_keys' ? topicPrimaryKey.value
+    : list === 'answer_fallback_keys' ? routing.value?.defaultKey : null
+  return models.value.filter(model =>
+    keys?.includes(model.model_key) && !routeLists[list].includes(model.model_key) && model.model_key !== exclude,
+  )
+}
+
+function moveRoute(list: RouteList, index: number, step: number) {
+  const keys = routeLists[list]
+  const target = index + step
+  if (target >= 0 && target < keys.length) {
+    const [key] = keys.splice(index, 1)
+    keys.splice(target, 0, key)
+  }
+}
+
 const savingRouting = ref(false)
 const routingError = ref('')
 
@@ -255,6 +284,9 @@ function setRouting(next: LLMModelRouting) {
   routingRestricted.value = next.assignments?.student_keys != null
   studentModelKeys.value = (next.assignments?.student_keys ?? []).filter(key => key !== next.default_key)
   topicPrimaryKey.value = next.assignments?.topic_primary_key ?? null
+  routeLists.answer_fallback_keys = [...(next.assignments?.answer_fallback_keys ?? [])]
+  routeLists.image_keys = [...(next.assignments?.image_keys ?? [])]
+  routeLists.topic_fallback_keys = [...(next.assignments?.topic_fallback_keys ?? [])]
 }
 
 async function saveRouting() {
@@ -266,6 +298,8 @@ async function saveRouting() {
         ? [routing.value.defaultKey, ...studentModelKeys.value]
         : null,
       topic_primary_key: topicPrimaryKey.value || null,
+      ...routeLists,
+      topic_fallback_keys: routeLists.topic_fallback_keys.filter(key => key !== topicPrimaryKey.value),
     })
     setRouting(updated)
     ElMessage.success('模型用途已更新')
@@ -368,15 +402,6 @@ async function handleDispositionAction(item: LLMModelConfig | null, target: Disp
       } else if (defaultModelRecord.value) {
         await editModel(defaultModelRecord.value, 'model-primary')
       }
-      break
-    case 'edit-fallback':
-      if (item) await editModel(item, 'model-fallback')
-      break
-    case 'edit-vision':
-      if (item) await editModel(item, 'model-vision')
-      break
-    case 'edit-enabled':
-      if (item) await editModel(item, 'model-enabled')
       break
     case 'routing-student':
       modelOpen.value = false
@@ -663,7 +688,9 @@ async function deleteModel(item: LLMModelConfig) {
   try {
     try {
       await ElMessageBox.confirm(
-        `确认删除模型 ${item.display_name}（内部 Key：${item.model_key}）？删除操作不可撤销，服务端将再次校验路由与历史引用。`,
+        `确认删除 ${item.display_name}？${report.hasHistoryLock
+          ? '将归档模型并保留历史答疑和用量统计。'
+          : '将移出模型列表与已分配的备用链、学生菜单。'}`,
         '删除模型配置',
         { confirmButtonText: '确认删除', cancelButtonText: '取消', type: 'warning' },
       )
@@ -684,7 +711,7 @@ async function deleteModel(item: LLMModelConfig) {
     if (editingModelId.value === item.id) {
       modelOpen.value = false
     }
-    ElMessage.success('模型配置已删除')
+    ElMessage.success(report.hasHistoryLock ? '模型已归档' : '模型已删除')
     await loadData()
   } finally {
     deletingModelId.value = null
@@ -721,23 +748,14 @@ onMounted(() => {
       <div class="summary-item">
         <b>默认答疑</b>
         <span>
-          <template v-if="routing.defaultUsesGeneric">
-            {{ modelName(routing.defaultKey) }}（直连不可用，回退通用供应商：{{ routing.genericModels.join(' → ') || '未配置' }}）
-          </template>
+          <template v-if="routing.builtinDefault">请先配置默认答疑模型</template>
           <template v-else>
-            {{ routing.defaultTextChain.length ? routing.defaultTextChain.map(modelName).join(' → ') : modelName(routing.defaultKey) }}
-            <template v-if="routing.builtinDefault">（内置入口）</template>
-            <template v-else-if="routing.defaultTextChain.length <= 1">（无默认文字备用）</template>
+            {{ modelName(routing.defaultKey) }}<template v-if="!routing.directTextKeys.includes(routing.defaultKey)">（账户不可用）</template>
+            <template v-for="key in routing.defaultTextChain.filter(key => key !== routing?.defaultKey)" :key="key"> → {{ modelName(key) }}</template>
           </template>
         </span>
         <button
-          v-if="routing.defaultUsesGeneric"
-          class="inline-guide-btn"
-          type="button"
-          @click="handleDispositionAction(null, 'accounts-tab')"
-        >检查供应商</button>
-        <button
-          v-else-if="defaultModelRecord"
+          v-if="defaultModelRecord"
           class="inline-guide-btn"
           type="button"
           @click="handleDispositionAction(defaultModelRecord, 'edit-primary')"
@@ -757,8 +775,7 @@ onMounted(() => {
       <div class="summary-item">
         <b>输入学科判断</b>
         <span v-if="routing.topicRoutes.length">
-          {{ routing.topicRoutes.map(route => modelName(route.model_key)).join(' → ') }}
-          （<template v-for="(route, index) in routing.topicRoutes" :key="`${route.role}-${route.model_key}`"><template v-if="index > 0">；</template><template v-if="route.role">{{ route.role === 'primary' ? '主' : '备' }}：{{ route.source === 'admin' ? '后台分配' : '部署设置' }}</template><template v-else>主备及来源未提供</template><template v-if="!route.configured">·目录未就绪</template></template>）
+          {{ routing.topicRoutes.map(route => modelName(route.model_key) + (route.configured ? '' : '（不可用）')).join(' → ') }}
         </span>
         <span v-else>未分配</span>
         <button
@@ -769,7 +786,7 @@ onMounted(() => {
       </div>
 
       <div class="summary-item">
-        <b>全局拍照候选</b>
+        <b>图片识别主备链</b>
         <span>
           <template v-if="routing.imageKeys.length">
             {{ routing.imageKeys.map((key, idx) => `${idx + 1}. ${modelName(key)}`).join(' → ') }}
@@ -788,6 +805,78 @@ onMounted(() => {
 
     <el-tabs v-model="activeTab">
       <el-tab-pane label="模型" name="models">
+        <form
+          v-if="routing"
+          id="routing-assignments-section"
+          class="route-notes route-settings"
+          tabindex="-1"
+          aria-labelledby="routing-assignments-heading"
+          @submit.prevent="saveRouting"
+        >
+          <h3 id="routing-assignments-heading">模型用途</h3>
+          <div class="route-fields">
+            <fieldset>
+              <legend>学生可选模型</legend>
+              <label class="checkbox-label-inline" for="routing-restricted-toggle">
+                <input id="routing-restricted-toggle" v-model="routingRestricted" type="checkbox" :disabled="savingRouting" />
+                限定可选名单
+              </label>
+              <el-select v-if="routingRestricted" v-model="studentModelKeys" multiple aria-label="学生可选模型" :disabled="savingRouting">
+                <el-option
+                  v-for="model in eligibleRoutingModels.filter(item => item.model_key !== routing?.defaultKey)"
+                  :key="model.model_key" :label="model.display_name" :value="model.model_key"
+                />
+              </el-select>
+            </fieldset>
+            <fieldset>
+              <legend><label for="topic-primary">学科判断主模型</label></legend>
+              <select id="topic-primary" v-model="topicPrimaryKey" :disabled="savingRouting">
+                <option :value="null">未指定主模型</option>
+                <option
+                  v-if="topicPrimaryKey && !routing.directTextKeys.includes(topicPrimaryKey)"
+                  :value="topicPrimaryKey"
+                >{{ modelName(topicPrimaryKey) }}（不可用）</option>
+                <option v-for="model in eligibleRoutingModels" :key="model.model_key" :value="model.model_key">
+                  {{ model.display_name }}
+                </option>
+              </select>
+            </fieldset>
+          </div>
+          <div class="route-fields">
+            <fieldset v-for="(label, list) in routeListLabels" :key="list">
+              <legend>{{ label }}</legend>
+              <ol v-if="routeLists[list].length" class="ordered-routes">
+                <li v-for="(key, index) in routeLists[list]" :key="key">
+                  <span>{{ index + 1 }}. {{ modelName(key) }}</span>
+                  <div class="route-actions">
+                    <button type="button" class="inline-guide-btn" :disabled="savingRouting || index === 0" :aria-label="`上移 ${modelName(key)}`" @click="moveRoute(list, index, -1)">↑</button>
+                    <button type="button" class="inline-guide-btn" :disabled="savingRouting || index === routeLists[list].length - 1" :aria-label="`下移 ${modelName(key)}`" @click="moveRoute(list, index, 1)">↓</button>
+                    <button type="button" class="inline-guide-btn" :disabled="savingRouting" :aria-label="`移除 ${modelName(key)}`" @click="routeLists[list].splice(index, 1)">移除</button>
+                  </div>
+                </li>
+              </ol>
+              <select
+                :aria-label="`添加${label}模型`"
+                value=""
+                :disabled="savingRouting || !routeOptions(list).length"
+                @change="event => {
+                  const input = event.target as HTMLSelectElement
+                  if (input.value) routeLists[list].push(input.value)
+                  input.value = ''
+                }"
+              >
+                <option value="">添加模型</option>
+                <option v-for="model in routeOptions(list)" :key="model.model_key" :value="model.model_key">
+                  {{ model.display_name }}
+                </option>
+              </select>
+            </fieldset>
+          </div>
+          <p>按顺序逐个尝试，备用可留空，失败即停。图片识别链首位为主模型。手选答疑只尝试同供应商、同模型的其他账户。</p>
+          <button type="submit" class="primary-button" :disabled="loading || savingRouting">保存模型用途</button>
+          <p v-if="routingError" role="alert" class="danger-text">{{ routingError }}</p>
+        </form>
+
         <p id="probe-scope" class="model-note">
           当前配置与实时连接探测分开展示；「测试连接」仅对单个已保存模型发送合成文本/图片，不会自动变更路由，可能产生少量供应商用量。
         </p>
@@ -977,72 +1066,6 @@ onMounted(() => {
         </ul>
         <p v-else-if="!loading" class="model-note">暂无模型配置。先在供应商页保存账户，再添加模型。</p>
 
-        <form
-          v-if="routing"
-          id="routing-assignments-section"
-          class="route-notes route-settings"
-          tabindex="-1"
-          aria-labelledby="routing-assignments-heading"
-          @submit.prevent="saveRouting"
-        >
-          <h3 id="routing-assignments-heading">模型用途</h3>
-          <label class="checkbox-label-inline" for="routing-restricted-toggle">
-            <input id="routing-restricted-toggle" v-model="routingRestricted" type="checkbox" :disabled="savingRouting" />
-            限定学生可选模型
-          </label>
-          <p>默认答疑 {{ modelName(routing.defaultKey) }} 始终显示。勾选后，可额外开放以下文本直连可用模型。</p>
-          <el-select
-            v-if="routingRestricted"
-            v-model="studentModelKeys"
-            multiple
-            aria-label="学生可选模型"
-            :disabled="savingRouting"
-          >
-            <el-option
-              v-for="model in eligibleRoutingModels.filter(item => item.model_key !== routing?.defaultKey)"
-              :key="model.model_key"
-              :label="model.display_name"
-              :value="model.model_key"
-            />
-          </el-select>
-
-          <label for="topic-primary">输入学科判断主模型</label>
-          <el-select
-            id="topic-primary"
-            v-model="topicPrimaryKey"
-            clearable
-            placeholder="留空则沿用部署环境变量配置"
-            :disabled="savingRouting"
-          >
-            <el-option
-              v-for="model in eligibleRoutingModels"
-              :key="model.model_key"
-              :label="model.display_name"
-              :value="model.model_key"
-            />
-          </el-select>
-          <p>
-            仅在规则和本地模型未判定时触发。留空沿用部署环境变量 <code>TOPIC_CLASSIFIER_PRIMARY_MODEL_KEY</code>；
-            学科判断备用为部署设置级（<code>TOPIC_CLASSIFIER_FALLBACK_MODEL_KEY</code>），不在本页或「系统参数」页修改，须在服务端部署配置调整。
-          </p>
-          <p v-if="routing.topicRoutes.length" class="topic-route-current">
-            当前生效链：
-            <template v-for="(route, index) in routing.topicRoutes" :key="`${route.role}-${route.model_key}`">
-              <template v-if="index > 0"> → </template>
-              <template v-if="route.role">{{ route.role === 'primary' ? '主' : '备' }}：</template>{{ modelName(route.model_key) }}（{{ topicSourceLabel(route.source, route.role) }}，{{ route.configured ? '目录账户已配置' : '目录账户未就绪' }}）
-            </template>
-          </p>
-          <button type="submit" class="primary-button" :disabled="loading || savingRouting">保存模型用途</button>
-          <p v-if="routingError" role="alert" class="danger-text">{{ routingError }}</p>
-        </form>
-
-        <details v-if="routing" class="route-notes">
-          <summary>路由条件与退役说明</summary>
-          <p><strong>文字答疑：</strong>未指定模型时按默认答疑链顺位尝试，直连不可用时回退通用供应商；学生手选仅允许同供应商名、同上游模型的其他账户备用，失败不会跨模型切换；输出话题复核等辅助调用沿用答疑所选模型，与输入学科判断主备独立。</p>
-          <p><strong>拍照读图：</strong>所选或默认答疑模型若支持视觉，在拍照时前移优先；其余候选按全局顺位（按 sort_order、ID 与同目标去重）兜底；是否早于本地 OCR 取决于学科与所选模型「OCR 前视觉」开关。</p>
-          <p><strong>输入学科判断：</strong>仅在规则和本地模型未判定时按主→备顺位调用；主模型可在本页覆盖，备用由服务端部署环境变量控制。</p>
-          <p><strong>历史保留与退役：</strong>存在历史消息或用量引用的模型受硬删除保护；退役请先迁出当前用途，再取消「启用模型」作为停用归档，保留原行与内部 Key。</p>
-        </details>
       </el-tab-pane>
 
       <el-tab-pane label="供应商" name="accounts" lazy>
@@ -1262,13 +1285,10 @@ onMounted(() => {
           <label for="model-primary">设为默认答疑</label>
           <input id="model-primary" v-model="modelForm.is_primary" type="checkbox" class="model-toggle" :disabled="!modelForm.is_enabled && !modelForm.is_primary" />
 
-          <label for="model-fallback">设为答疑备用</label>
-          <input id="model-fallback" v-model="modelForm.is_fallback" type="checkbox" class="model-toggle" :disabled="!modelForm.is_enabled && !modelForm.is_fallback" />
-
           <label for="model-vision">支持图片理解</label>
           <input id="model-vision" v-model="modelForm.capability_vision" type="checkbox" class="model-toggle" />
 
-          <label for="model-vision-first">选中时 OCR 前视觉优先</label>
+          <label for="model-vision-first">选为答疑模型时优先读图</label>
           <input id="model-vision-first" v-model="modelForm.vision_understanding_priority" type="checkbox" class="model-toggle" :disabled="!modelForm.capability_vision" />
         </div>
 
@@ -1784,7 +1804,7 @@ onMounted(() => {
   display: grid;
   gap: 0.6rem;
   justify-items: start;
-  padding: 12px;
+  padding: 10px;
   border: 1px solid var(--line, #dce5df);
   border-radius: 8px;
   background: #fafcfb;
@@ -1828,6 +1848,63 @@ onMounted(() => {
   }
   .model-editor-fields > label {
     padding-top: 0;
+  }
+}
+.route-fields {
+  width: 100%;
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 210px), 1fr));
+  gap: 8px;
+}
+.route-fields fieldset {
+  min-width: 0;
+  margin: 0;
+  padding: 5px 8px 8px;
+  border: 1px solid #d5e0dc;
+  border-radius: 6px;
+}
+.route-fields legend {
+  padding: 0 4px;
+  font-weight: 600;
+}
+.route-fields select {
+  max-width: 100%;
+  width: 100%;
+  min-height: 32px;
+  margin-top: 4px;
+  padding: 4px 6px;
+  border: 1px solid #aebeba;
+  border-radius: 4px;
+  background: #fff;
+  color: inherit;
+  font: inherit;
+}
+.ordered-routes {
+  list-style: none;
+  padding: 0;
+  margin: 0;
+}
+.ordered-routes li {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px;
+  min-height: 32px;
+  overflow-wrap: anywhere;
+}
+.route-actions {
+  display: flex;
+  gap: 3px;
+  flex-shrink: 0;
+}
+.route-actions button {
+  min-width: 28px;
+  min-height: 28px;
+}
+@media (pointer: coarse) {
+  .route-fields select,
+  .route-actions button {
+    min-height: 44px;
   }
 }
 </style>

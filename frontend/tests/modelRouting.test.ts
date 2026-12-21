@@ -179,19 +179,19 @@ const fullRoutingRaw: LLMModelRouting = {
     'esm-qwen3-7-plus',
   ],
   image_first_keys: ['minimax-m3-1-flash'],
-  image_preferred_keys: ['esm-qwen3-7-plus', 'minimax-m3-1-flash'],
+  image_preferred_keys: ['minimax-m3-1-flash'],
   topic_keys: ['minimax-m3-1-flash', 'glm-5.3-flash-chat'],
   topic_routes: [
     { role: 'primary', model_key: 'minimax-m3-1-flash', source: 'admin', configured: true },
-    { role: 'fallback', model_key: 'glm-5.3-flash-chat', source: 'settings', configured: true },
+    { role: 'fallback', model_key: 'glm-5.3-flash-chat', source: 'admin', configured: true },
   ],
   delete_blockers: {
-    'glm-5.3-flash-chat': ['topic_fallback', 'message_history', 'usage_history'],
-    'qwen3.8-flash-vision': ['enabled_vision'],
-    'minimax-m3-1-flash': ['student_assignment', 'topic_primary', 'enabled_vision', 'message_history', 'usage_history'],
-    'qwen3-vl-235b-a22b-vision': ['enabled_vision'],
-    'qwen3-vl-30b-a3b-vision': ['enabled_vision'],
-    'esm-qwen3-7-plus': ['student_assignment', 'enabled_primary', 'enabled_vision', 'default_answer', 'message_history', 'usage_history'],
+    'glm-5.3-flash-chat': ['message_history', 'usage_history'],
+    'qwen3.8-flash-vision': [],
+    'minimax-m3-1-flash': ['topic_primary', 'message_history', 'usage_history'],
+    'qwen3-vl-235b-a22b-vision': [],
+    'qwen3-vl-30b-a3b-vision': [],
+    'esm-qwen3-7-plus': ['default_answer', 'message_history', 'usage_history'],
     'retired-idle-model': ['usage_history'],
   },
   assignments: {
@@ -202,45 +202,41 @@ const fullRoutingRaw: LLMModelRouting = {
 
 const routing = normalizeModelRouting(fullRoutingRaw, sixModels)!
 
-// 1. GLM: topic fallback (settings) + hidden new chat menu + separate history + settings-level blocker
+// A configured classifier backup with historical references can be archived.
 const glmStage = describeModelStages(sixModels[0], routing, accountsById, resolveName)
 assert.equal(glmStage.hasCurrentUsage, true)
 assert.equal(glmStage.stages.length, 1)
 assert.equal(glmStage.stages[0].stage, 'topic')
 assert.match(glmStage.stages[0].headline, /备用模型（第 2 顺位）/)
-assert.ok(glmStage.stages[0].details.some(line => line.includes('TOPIC_CLASSIFIER_FALLBACK_MODEL_KEY')))
+assert.ok(glmStage.stages[0].details.some(line => line.includes('后台「模型用途」分配')))
 assert.match(glmStage.hiddenMenuNote ?? '', /普通新答疑菜单隐藏/)
 assert.ok(glmStage.history?.hasMessage && glmStage.history?.hasUsage)
 assert.match(glmStage.history?.retryNote ?? '', /合法重试/)
 
 const glmBlockers = describeDeleteBlockers(sixModels[0], routing)
-assert.equal(glmBlockers.blocked, true)
+assert.equal(glmBlockers.blocked, false)
 assert.equal(glmBlockers.hasHistoryLock, true)
 assert.equal(glmBlockers.hasKeyRenameLock, true)
-const topicFallbackBlocker = glmBlockers.items.find(item => item.code === 'topic_fallback')
-assert.ok(topicFallbackBlocker)
-assert.equal(topicFallbackBlocker.action, undefined, 'settings-level topic_fallback must not link to a fake page')
-assert.match(topicFallbackBlocker.disposition, /TOPIC_CLASSIFIER_FALLBACK_MODEL_KEY/)
-assert.match(topicFallbackBlocker.disposition, /系统参数/)
+assert.deepEqual(glmBlockers.items, [])
+assert.match(glmBlockers.summaryDisposition, /自动归档/)
 
 // 2. Qwen3.8 Vision: global #1, no text chat, no history
 const qwen38Stage = describeModelStages(sixModels[1], routing, accountsById, resolveName)
 assert.equal(qwen38Stage.hasCurrentUsage, true)
 assert.equal(qwen38Stage.stages.length, 1)
-assert.match(qwen38Stage.stages[0].headline, /全局拍照第 1 位/)
+assert.match(qwen38Stage.stages[0].headline, /图片识别主模型/)
 assert.equal(qwen38Stage.history, null)
 const qwen38Blockers = describeDeleteBlockers(sixModels[1], routing)
-assert.equal(qwen38Blockers.blocked, true)
-assert.equal(qwen38Blockers.hasKeyRenameLock, false)
-assert.equal(qwen38Blockers.items[0].action?.target, 'edit-vision')
+assert.equal(qwen38Blockers.blocked, false)
+assert.equal(qwen38Blockers.hasKeyRenameLock, true)
+assert.deepEqual(qwen38Blockers.items, [])
 
 // 3. MiniMax: manual text + global #2 + preferred + OCR-first + topic primary (admin)
 const miniStage = describeModelStages(sixModels[2], routing, accountsById, resolveName)
 assert.equal(miniStage.stages.length, 3)
 assert.match(miniStage.stages[0].headline, /手选答疑/)
-assert.match(miniStage.stages[1].headline, /全局拍照第 2 位/)
-assert.match(miniStage.stages[1].headline, /选中拍照前移/)
-assert.match(miniStage.stages[1].headline, /OCR 前视觉/)
+assert.match(miniStage.stages[1].headline, /图片识别备用第 1 位/)
+assert.match(miniStage.stages[1].headline, /选中时优先读图/)
 assert.match(miniStage.stages[2].headline, /主模型（第 1 顺位）/)
 assert.ok(miniStage.stages[2].details.some(line => line.includes('后台「模型用途」分配')))
 const miniBlockers = describeDeleteBlockers(sixModels[2], routing)
@@ -249,10 +245,10 @@ assert.equal(miniBlockers.items.find(item => item.code === 'topic_primary')?.act
 // 4. ESM: default + manual + global #5 + preferred (NOT OCR-first)
 const esmStage = describeModelStages(sixModels[5], routing, accountsById, resolveName)
 assert.equal(esmStage.stages.length, 2)
-assert.match(esmStage.stages[0].headline, /默认答疑（第 1 顺位）/)
+assert.match(esmStage.stages[0].headline, /默认答疑/)
 assert.match(esmStage.stages[0].headline, /手选答疑/)
-assert.match(esmStage.stages[1].headline, /全局拍照第 5 位/)
-assert.match(esmStage.stages[1].headline, /默认\/手选拍照前移/)
+assert.match(esmStage.stages[1].headline, /图片识别备用第 4 位/)
+assert.ok(!esmStage.stages[1].headline.includes("选中时优先读图"))
 assert.ok(!esmStage.stages[1].headline.includes('OCR 前视觉'))
 
 // 5. Retired idle model: explicit NO current usage, yet separate history notice
@@ -343,14 +339,14 @@ const specialNorm = normalizeModelRouting(sameModelFallbackRaw, [...sixModels, d
 const resolveWithSpecial = (key: string) =>
   key === 'minimax-backup' ? 'MiniMax 备用账户' : resolveName(key)
 const esmGeneric = describeModelStages(sixModels[5], specialNorm, accountsById, resolveWithSpecial)
-assert.match(esmGeneric.stages[0].headline, /回退通用供应商/)
-assert.ok(esmGeneric.stages[0].details.some(line => line.includes('qwen-plus')))
+assert.match(esmGeneric.stages[0].headline, /默认答疑/)
+assert.ok(esmGeneric.stages[0].details.some(line => line.includes('失败即停')))
 const miniWithBackup = describeModelStages(sixModels[2], specialNorm, accountsById, resolveWithSpecial)
 assert.ok(miniWithBackup.stages[0].details.some(line => line.includes('MiniMax 备用账户')))
 const backupStage = describeModelStages(backupModel, specialNorm, accountsById, resolveWithSpecial)
 assert.match(backupStage.stages[0].headline, /手选同模型备用/)
 const disabledOcrStage = describeModelStages(disabledOcrModel, specialNorm, accountsById, resolveWithSpecial)
-assert.match(disabledOcrStage.stages[0].headline, /OCR 前视觉（账户不可用）/)
+assert.match(disabledOcrStage.stages[0].headline, /已设置优先读图，账户不可用/)
 assert.equal(disabledOcrStage.stages[0].tone, 'warning')
 
 // 10. A sole fallback keeps its role and is attempted first.
@@ -366,7 +362,7 @@ const describeGlmTopic = (raw: LLMModelRouting) =>
 const soleFallback = describeGlmTopic(fallbackOnlyRaw)
 assert.equal(soleFallback.headline, '备用模型（第 1 顺位）')
 assert.match(soleFallback.details[0], /首先尝试/)
-assert.match(soleFallback.details[1], /TOPIC_CLASSIFIER_FALLBACK_MODEL_KEY/)
+assert.match(soleFallback.details[1], /后台「模型用途」分配/)
 const notReady = describeGlmTopic({ ...fallbackOnlyRaw, topic_routes: [{ ...fallbackRoute, configured: false }] })
 assert.equal(notReady.headline, soleFallback.headline)
 assert.equal(notReady.tone, 'warning')

@@ -98,8 +98,6 @@ class ChatImageUnderstandingService:
             )
             return self._record_understanding_result(result)
 
-        llm_image_bytes: bytes | None = None
-        llm_mime_type: str | None = None
         if llm_service.prefers_vision_understanding(model_key):
             llm_image_bytes, llm_mime_type = self._prepare_llm_image_payload(
                 image_bytes=image_bytes,
@@ -113,35 +111,26 @@ class ChatImageUnderstandingService:
                 model_key=model_key,
                 image_path=image_path,
             )
-            if vision_result is not None:
-                return self._record_understanding_result(vision_result)
+            return self._record_understanding_result(vision_result)
 
         paddleocr_result = await self._try_paddleocr_ocr(image_path=image_path)
         if paddleocr_result is not None:
             return self._record_understanding_result(paddleocr_result)
         if self._ocr_backend() == "paddleocr":
-            return self._record_understanding_result(
-                ImageUnderstandingResult(
-                    filter_text="",
-                    prompt_summary="",
-                    ocr_raw_text="",
-                    confidence_level="low",
-                    source="failed",
-                    must_short_circuit=True,
-                )
-            )
+            return self._record_understanding_result(self._failed_image())
 
-        if llm_image_bytes is None or llm_mime_type is None:
-            llm_image_bytes, llm_mime_type = self._prepare_llm_image_payload(
-                image_bytes=image_bytes,
-                mime_type=mime_type,
-            )
+        llm_image_bytes, llm_mime_type = self._prepare_llm_image_payload(
+            image_bytes=image_bytes,
+            mime_type=mime_type,
+        )
         ocr_raw_text = await llm_service.extract_image_text(
             image_bytes=llm_image_bytes,
             mime_type=llm_mime_type,
             subject=subject,
             model_key=model_key,
         )
+        if not ocr_raw_text.strip():
+            return self._record_understanding_result(self._failed_image())
         normalized_ocr = self.normalize_text(ocr_raw_text)
         confidence_level = self._assess_ocr_confidence(normalized_ocr)
 
@@ -225,6 +214,13 @@ class ChatImageUnderstandingService:
             )
         )
 
+    @staticmethod
+    def _failed_image() -> ImageUnderstandingResult:
+        return ImageUnderstandingResult(
+            filter_text="", prompt_summary="", ocr_raw_text="",
+            confidence_level="low", source="failed", must_short_circuit=True,
+        )
+
     def _record_understanding_result(self, result: ImageUnderstandingResult) -> ImageUnderstandingResult:
         chat_image_understanding_total.labels(source=result.source, confidence=result.confidence_level).inc()
         return result
@@ -250,6 +246,7 @@ class ChatImageUnderstandingService:
             ocr_text="",
             model_key=model_key,
             task_context=task_context,
+            accept=lambda text: bool(self._parse_structured_understanding(text)),
         )
         result = self._structured_result_from_summary(
             summary_text=summary,
@@ -258,14 +255,7 @@ class ChatImageUnderstandingService:
             source="multimodal",
         )
         if result is None:
-            return ImageUnderstandingResult(
-                filter_text="",
-                prompt_summary="",
-                ocr_raw_text="",
-                confidence_level="low",
-                source="failed",
-                must_short_circuit=True,
-            )
+            return self._failed_image()
         assessment = self._assess_direct_image_task(result, subject=subject, user_text=user_text or task_context)
         if result.task_status != "missing" or not assessment.get("target"):
             return result
@@ -277,6 +267,7 @@ class ChatImageUnderstandingService:
                 llm_service.summarize_academic_image(
                     image_bytes=prepared_bytes, mime_type=prepared_mime, subject=subject,
                     user_text=user_text, ocr_text="", model_key=model_key, detail_image=detail, task_context=task_context,
+                    accept=lambda text: bool(self._parse_structured_understanding(text)),
                 ),
                 timeout=10.0,
             )
@@ -395,7 +386,7 @@ class ChatImageUnderstandingService:
         user_text: str,
         model_key: str | None,
         image_path: str | None,
-    ) -> ImageUnderstandingResult | None:
+    ) -> ImageUnderstandingResult:
         multimodal_raw = await llm_service.summarize_academic_image(
             image_bytes=image_bytes,
             mime_type=mime_type,
@@ -404,6 +395,8 @@ class ChatImageUnderstandingService:
             ocr_text="",
             model_key=model_key,
         )
+        if not multimodal_raw.strip():
+            return self._failed_image()
         structured = self._structured_result_from_summary(
             summary_text=multimodal_raw,
             fallback_filter_text="",
@@ -467,7 +460,7 @@ class ChatImageUnderstandingService:
                 source="multimodal" if multimodal_summary else "ocr",
                 must_short_circuit=True,
             )
-        return None
+        return self._failed_image()
 
     async def _extract_ocr_supplement(
         self,

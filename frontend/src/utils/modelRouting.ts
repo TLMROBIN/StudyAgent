@@ -16,8 +16,6 @@ export const INTERNAL_MODEL_KEY_RE = /^[a-z0-9_-]{1,64}$/
 export interface NormalizedModelRouting {
   defaultKey: string
   builtinDefault: boolean
-  defaultUsesGeneric: boolean
-  genericModels: string[]
   studentKeys: string[]
   directTextKeys: string[]
   fallbackKeys: string[]
@@ -137,7 +135,6 @@ export function normalizeModelRouting(
   const defaultKey = typeof raw.default_key === 'string' ? raw.default_key : ''
   const builtinDefault = Boolean(raw.builtin_default)
   const defaultUsesGeneric = Boolean(raw.default_uses_generic)
-  const genericModels = asStringArray(raw.generic_models)
   const studentKeys = asStringArray(raw.student_keys)
   const directTextKeys = asStringArray(raw.direct_text_keys)
   const fallbackKeys = asStringArray(raw.fallback_keys)
@@ -209,8 +206,6 @@ export function normalizeModelRouting(
   return {
     defaultKey,
     builtinDefault,
-    defaultUsesGeneric,
-    genericModels,
     studentKeys,
     directTextKeys,
     fallbackKeys,
@@ -234,10 +229,7 @@ export function topicSourceLabel(source: TopicRoute['source'], role: TopicRoute[
   if (source === 'admin') {
     return '后台「模型用途」分配'
   }
-  const envName = role === 'primary'
-    ? 'TOPIC_CLASSIFIER_PRIMARY_MODEL_KEY'
-    : 'TOPIC_CLASSIFIER_FALLBACK_MODEL_KEY'
-  return `部署环境配置（${envName}）`
+  return role === 'primary' ? '部署环境配置（TOPIC_CLASSIFIER_PRIMARY_MODEL_KEY）' : '旧版部署配置'
 }
 
 export function describeModelStages(
@@ -276,26 +268,16 @@ export function describeModelStages(
   let textTone: 'active' | 'warning' | 'muted' = 'active'
 
   if (isDefault) {
-    if (routing.defaultUsesGeneric) {
-      textParts.push('默认答疑（直连不可用，回退通用供应商）')
-      textDetails.push(
-        routing.genericModels.length
-          ? `未手选模型时由通用供应商兜底：${routing.genericModels.join(' → ')}`
-          : '未手选模型时触发通用供应商回退（当前未配置可用通用供应商）',
-      )
-      textTone = 'warning'
-    } else {
-      textParts.push('默认答疑（第 1 顺位）')
-      const defaultFallbacks = routing.defaultTextChain.slice(1)
-      textDetails.push(
-        defaultFallbacks.length
-          ? `未手选模型时优先调用；无输出时依次回退文字备用：${defaultFallbacks.map(resolveName).join(' → ')}`
-          : '未手选模型时调用；当前无默认文字备用',
-      )
-    }
-  } else if (defaultChainIndex > 0) {
-    textParts.push(`默认文字备用（第 ${defaultChainIndex + 1} 顺位）`)
-    textDetails.push(`默认答疑（${resolveName(routing.defaultKey)}）失败或无输出时按序接替`)
+    textParts.push('默认答疑')
+    const defaultFallbacks = routing.defaultTextChain.filter(candidate => candidate !== key)
+    textDetails.push(defaultFallbacks.length
+      ? `首段输出前失败时依次尝试：${defaultFallbacks.map(resolveName).join(' → ')}`
+      : '无备用，失败即停')
+    if (!hasDirectText) textTone = 'warning'
+  } else if (defaultChainIndex >= 0) {
+    const rank = routing.fallbackKeys.filter(candidate => candidate !== routing.defaultKey).indexOf(key) + 1
+    textParts.push(`备用答疑第 ${rank} 位`)
+    textDetails.push(`默认答疑（${resolveName(routing.defaultKey)}）在输出前失败时按序接替`)
   }
 
   if (isStudentSelectable) {
@@ -338,40 +320,16 @@ export function describeModelStages(
   let visionTone: 'active' | 'warning' | 'muted' = 'active'
 
   if (visionRank >= 0) {
-    visionParts.push(`全局拍照第 ${visionRank + 1} 位`)
-    visionDetails.push(
-      visionRank === 0
-        ? '全局读图默认首选（若当前答疑所选模型支持视觉，对方可前移）；失败、空响应或未收到图时顺延后续候选'
-        : '前序读图候选失败、空响应或未收到图时按全局顺位补位',
-    )
+    visionParts.push(visionRank === 0 ? '图片识别主模型' : `图片识别备用第 ${visionRank} 位`)
+    visionDetails.push(visionRank === 0 ? '图片识别链第 1 位' : `图片识别链第 ${visionRank + 1} 位`)
   }
 
   if (isPreferredVision) {
-    visionParts.push(isDefault ? '默认/手选拍照前移' : '选中拍照前移')
-    visionDetails.push('作为当前答疑模型拍照时排至读图列表最前')
-  }
-
-  if (isOcrFirst) {
-    if (accountReady) {
-      visionParts.push('OCR 前视觉')
-      visionDetails.push('支持视觉优先的学科且选中本模型时，可早于本地 OCR 直接读图')
-    } else {
-      visionParts.push('OCR 前视觉（账户不可用）')
-      visionDetails.push('已勾选 OCR 前视觉开关，但供应商账户停用或未配密钥，当前未生效')
-      visionTone = 'warning'
-    }
-  }
-
-  if (visionParts.length === 0 && item.is_enabled && item.capability_vision) {
-    if (!accountReady) {
-      visionParts.push('图片能力已开（账户不可用）')
-      visionDetails.push('供应商账户停用或缺少密钥，未进入全局拍照候选链')
-      visionTone = 'warning'
-    } else {
-      visionParts.push('拍照候选已去重合并')
-      visionDetails.push('与同供应商、同地址、同上游模型的更前候选去重，不单独占位')
-      visionTone = 'muted'
-    }
+    visionParts.push('选中时优先读图')
+    visionDetails.push('作为当前答疑模型时，优先使用本模型读图')
+  } else if (isOcrFirst && !accountReady) {
+    visionParts.push('已设置优先读图，账户不可用')
+    visionTone = 'warning'
   }
 
   if (visionParts.length > 0) {
@@ -425,7 +383,7 @@ export function describeModelStages(
       hasMessage,
       hasUsage,
       labels,
-      summary: `存在${labels.join('、')}（仅历史保留，不等同当前实时用途；退役请采用停用并保留原行与内部 Key）`,
+      summary: `存在${labels.join('、')}，删除时自动归档并保留历史`,
       retryNote,
     }
   }
@@ -438,7 +396,6 @@ export function describeModelStages(
     || manualBackupTargets.length > 0
     || visionRank >= 0
     || isPreferredVision
-    || isOcrFirst
     || topicIndex >= 0
 
   let noUsageReason: string | null = null
@@ -485,122 +442,38 @@ export function describeDeleteBlockers(
 
   const key = item.model_key
   const codes = routing.deleteBlockers[key] ?? []
-  const primaryTopicRoute = routing.topicRoutes.find(route => route.role === 'primary' && route.model_key === key)
-
-  const items: DeleteBlockerItem[] = codes.map((code) => {
-    switch (code) {
-      case 'default_answer':
-        return {
-          code,
-          label: '当前默认答疑',
-          category: 'active_route',
-          disposition: '请先将其他可用文本模型设为默认答疑，或停用本模型让系统按序重选默认。',
-          action: { label: '去编辑默认设置', target: 'edit-primary' },
-        }
-      case 'enabled_primary':
-        return {
-          code,
-          label: '已启用默认标记',
-          category: 'active_route',
-          disposition: '先在本模型「编辑」中取消勾选「设为默认答疑」（或指定新默认）并保存。',
-          action: { label: '去编辑取消默认', target: 'edit-primary' },
-        }
-      case 'enabled_fallback':
-        return {
-          code,
-          label: '已启用备用标记',
-          category: 'active_route',
-          disposition: '先在本模型「编辑」中取消勾选「设为答疑备用」并保存。',
-          action: { label: '去编辑取消备用', target: 'edit-fallback' },
-        }
-      case 'enabled_vision':
-        return {
-          code,
-          label: '已启用图片理解',
-          category: 'active_route',
-          disposition: '确认仍有其他可用拍照候选后，在「编辑」中取消「支持图片理解」或停用本模型。',
-          action: { label: '去编辑图片能力', target: 'edit-vision' },
-        }
-      case 'student_assignment':
-        return {
-          code,
-          label: '学生可选名单',
-          category: 'active_route',
-          disposition: '前往本页下方「模型用途」，将其移出学生可选模型列表并保存。',
-          action: { label: '前往模型用途', target: 'routing-student' },
-        }
-      case 'topic_primary': {
-        const isAdminSource = primaryTopicRoute?.source === 'admin'
-        return {
-          code,
-          label: isAdminSource ? '学科判断主模型（后台）' : '学科判断主模型（设置级）',
-          category: isAdminSource ? 'active_route' : 'settings_fallback',
-          disposition: isAdminSource
-            ? '前往本页下方「模型用途」将「学科判断主模型」切换为其他模型或清空后保存。'
-            : '当前由部署环境变量 TOPIC_CLASSIFIER_PRIMARY_MODEL_KEY 指定（不在「系统参数」页），可在服务端部署配置修改，或前往本页「模型用途」显式指定其他主模型覆盖。',
-          action: { label: isAdminSource ? '前往调整学科主模型' : '前往模型用途覆盖', target: 'routing-topic' },
-        }
-      }
-      case 'topic_fallback':
-        return {
-          code,
-          label: '学科判断备用（设置级）',
-          category: 'settings_fallback',
-          disposition: '由服务端部署环境变量 TOPIC_CLASSIFIER_FALLBACK_MODEL_KEY 控制，无法在本页或「系统参数」页直接修改；须调整部署环境变量并重启后端，再确认新备用可用。',
-        }
-      case 'message_history':
-        return {
-          code,
-          label: '历史答疑消息',
-          category: 'history',
-          disposition: '历史答疑消息受保护不可硬删除；请先迁出当前用途，再取消「启用模型」作为停用退役（保留原行与内部 Key）。',
-          action: item.is_enabled ? { label: '去编辑停用退役', target: 'edit-enabled' } : undefined,
-        }
-      case 'usage_history':
-        return {
-          code,
-          label: '历史用量记录',
-          category: 'history',
-          disposition: '历史用量/结算记录受保护不可硬删除；请先迁出当前用途，再通过停用完成退役归档并保留原 Key。',
-          action: item.is_enabled ? { label: '去编辑停用退役', target: 'edit-enabled' } : undefined,
-        }
-      default:
-        return {
-          code,
-          label: `受保护引用（${code}）`,
-          category: 'active_route',
-          disposition: '当前存在后端保护引用，请先核查相关路由或历史配置。',
-        }
-    }
-  })
-
   const hasHistoryLock = codes.includes('message_history') || codes.includes('usage_history')
-  const hasSettingsLock = codes.includes('topic_fallback')
-    || (codes.includes('topic_primary') && primaryTopicRoute?.source === 'settings')
   const hasKeyRenameLock = hasHistoryLock
-    || codes.includes('student_assignment')
-    || codes.includes('topic_primary')
-    || codes.includes('topic_fallback')
-
-  let summaryDisposition = '无路由与历史引用，可按需弹窗确认后删除（删除仍由服务端二次校验）。'
-  if (hasHistoryLock && hasSettingsLock) {
-    summaryDisposition = '存在历史引用与部署设置级引用，不可硬删除；退役请先调整部署环境变量与当前用途，再停用并保留原行与内部 Key。'
-  } else if (hasHistoryLock) {
-    summaryDisposition = '存在历史记录引用，不可硬删除；安全处置请先迁出当前用途，再停用本模型作为退役归档（保留原行与内部 Key）。'
-  } else if (hasSettingsLock) {
-    summaryDisposition = '存在部署设置级学科判断引用，须先在部署环境变量变更后再停用或删除。'
-  } else if (codes.length > 0) {
-    summaryDisposition = '当前仍承担实时路由或启用保护，请先按下方指引移出用途或停用后再删除。'
+    || Boolean(routing.assignments.student_keys?.includes(key))
+    || routing.fallbackKeys.includes(key)
+    || routing.imageKeys.includes(key)
+    || routing.topicKeys.includes(key)
+  const items: DeleteBlockerItem[] = []
+  if (codes.includes('default_answer')) {
+    items.push({
+      code: 'default_answer', label: '当前默认答疑', category: 'active_route',
+      disposition: '请先将其他可用文本模型设为默认答疑。',
+      action: { label: '去编辑默认设置', target: 'edit-primary' },
+    })
+  }
+  if (codes.includes('topic_primary')) {
+    items.push({
+      code: 'topic_primary', label: '学科判断主模型', category: 'active_route',
+      disposition: '请先在模型用途里更换或清空学科判断主模型。',
+      action: { label: '调整学科主模型', target: 'routing-topic' },
+    })
   }
 
   return {
     known: true,
-    blocked: codes.length > 0,
+    blocked: items.length > 0,
     hasHistoryLock,
     hasKeyRenameLock,
     codes,
     items,
-    summaryDisposition,
+    summaryDisposition: items.length
+      ? items.map(item => item.disposition).join(' ')
+      : hasHistoryLock ? '删除时自动归档，保留历史答疑和用量统计。' : '可直接删除。',
   }
 }
 
