@@ -236,12 +236,21 @@ def list_model_configs(db: DbSession, current_user: CurrentAdmin) -> list[LLMMod
 
 @router.get("/models/routing")
 def read_model_routing(db: DbSession, current_user: CurrentAdmin) -> dict:
-    message_history, usage_history = _model_history_queries(LLMModelConfig)
-    rows = db.execute(select(LLMModelConfig, message_history, usage_history)
-                      .options(selectinload(LLMModelConfig.provider_account))
-                      .order_by(LLMModelConfig.sort_order, LLMModelConfig.id)).all()
+    models = db.scalars(select(LLMModelConfig)
+                        .options(selectinload(LLMModelConfig.provider_account))
+                        .order_by(LLMModelConfig.sort_order, LLMModelConfig.id)).all()
+    model_keys = [model.model_key for model in models]
+    model_ids = [model.id for model in models]
+    # Read each history table once for the list. Deletion rechecks references under its write lock.
+    message_keys = set(db.scalars(select(Message.llm_model_key)
+                                 .where(Message.llm_model_key.in_(model_keys)).distinct()))
+    usage_refs = db.execute(select(LLMUsageEvent.model_config_id, LLMUsageEvent.actual_model_key)
+                            .where(LLMUsageEvent.model_config_id.in_(model_ids)
+                                   | LLMUsageEvent.actual_model_key.in_(model_keys)).distinct()).all()
+    usage_ids = {model_id for model_id, _ in usage_refs}
+    usage_keys = {model_key for _, model_key in usage_refs}
     menu = sorted(
-        (model for model, _, _ in rows if model.is_enabled and model.capability_text),
+        (model for model in models if model.is_enabled and model.capability_text),
         key=lambda model: (not model.is_primary, model.sort_order, model.id),
     )
     default_key = menu[0].model_key if menu else llm_service.DEFAULT_CHAT_MODEL_KEY
@@ -254,7 +263,7 @@ def read_model_routing(db: DbSession, current_user: CurrentAdmin) -> dict:
         if _has_enabled_account(menu[0]):
             default_text_chain.append(default_key)
         default_text_chain.extend(model.model_key for model in fallbacks if model.model_key != default_key)
-    vision = [model for model, _, _ in rows if model.is_enabled and model.capability_vision]
+    vision = [model for model in models if model.is_enabled and model.capability_vision]
     image_candidates = {}
     for model in vision:
         account = model.provider_account
@@ -307,9 +316,10 @@ def read_model_routing(db: DbSession, current_user: CurrentAdmin) -> dict:
         "delete_blockers": {
             model.model_key: _model_delete_blockers(
                 model, assignments, topic_primary, topic_fallback, default_key if menu else None,
-                has_message, has_usage,
+                model.model_key in message_keys,
+                model.id in usage_ids or model.model_key in usage_keys,
             )
-            for model, has_message, has_usage in rows
+            for model in models
         },
     }
 

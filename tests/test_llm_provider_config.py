@@ -657,6 +657,12 @@ def test_admin_cannot_delete_model_config_with_usage_history():
     )
     model_id = model_response.json()["id"]
     account_id = account_response.json()["id"]
+    actual_model = client.post("/api/llm-providers/models", json={
+        **_esm_model_payload(account_id),
+        "model_key": "historical-actual",
+        "is_enabled": False,
+    })
+    assert actual_model.status_code == 201
     session = session_factory()
     try:
         usage = LLMUsageEvent(
@@ -665,6 +671,7 @@ def test_admin_cannot_delete_model_config_with_usage_history():
             model_config_id=model_id,
             provider_account_id=account_id,
             model_key="minimax-m27",
+            actual_model_key="historical-actual",
             provider_name="minimax",
             provider_model="MiniMax-M2.7-highspeed",
             billing_mode="request_count",
@@ -679,8 +686,10 @@ def test_admin_cannot_delete_model_config_with_usage_history():
     delete_response = client.delete(f"/api/llm-providers/models/{model_id}")
 
     assert delete_response.status_code == 409
+    assert client.delete(f"/api/llm-providers/models/{actual_model.json()['id']}").status_code == 409
     assert client.get("/api/llm-providers/models").json()[0]["id"] == model_id
-    assert client.get("/api/llm-providers/models/routing").json()["delete_blockers"]["minimax-m27"] == ["usage_history"]
+    blockers = client.get("/api/llm-providers/models/routing").json()["delete_blockers"]
+    assert blockers["minimax-m27"] == blockers["historical-actual"] == ["usage_history"]
     with session_factory() as db:
         assert db.scalar(select(LLMUsageEvent.id)) is not None
 
