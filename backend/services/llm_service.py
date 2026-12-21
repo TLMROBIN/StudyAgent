@@ -18,7 +18,7 @@ from anyio import CancelScope
 from PIL import Image
 from sqlalchemy import select
 
-from backend.services.chat_routing_service import read_chat_assignments
+from backend.services.chat_routing_service import effective_image_keys, read_chat_assignments
 from backend.services.first_refusal_audit import record_model
 from backend.config import get_settings
 from backend.database import SessionLocal
@@ -616,7 +616,7 @@ class LLMService:
 
         try:
             with self._session_factory() as session:
-                keys = read_chat_assignments(session).image_keys
+                keys = effective_image_keys(session, read_chat_assignments(session))
                 models = self._active_models_by_key(
                     session, [model_key, *keys] if model_key else keys, LLMModelConfig.capability_vision,
                 )

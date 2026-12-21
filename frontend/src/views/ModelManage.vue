@@ -545,7 +545,7 @@ async function submitModel() {
   if (!payload.provider_model) return showModelError('请填写供应商模型 ID（按供应商接口文档原样填写）', 'provider_model')
 
   const keyValidationError = validateModelKeyInput(payload.model_key, original?.model_key)
-  if (keyValidationError) {
+  if (keyValidationError && (original || !payload.model_key)) {
     return showModelError(keyValidationError, 'model_key')
   }
 
@@ -1237,7 +1237,7 @@ onMounted(() => {
                 系统内部唯一标识（与上方供应商模型 ID 独立）。保持原值可直接保存；若实际修改 Key，须为 1–64 位小写字母、数字、下划线或连字符。
               </template>
               <template v-else>
-                系统内部唯一标识（1–64 位小写字母、数字、下划线或连字符），与上方供应商模型 ID 独立；留空将自动建议。
+                系统内部唯一标识（1–64 位小写字母、数字、下划线或连字符），与上方供应商模型 ID 独立。重新添加已归档模型时可填写原 Key；留空将自动建议。
               </template>
             </span>
           </div>

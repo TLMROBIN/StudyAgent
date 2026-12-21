@@ -360,7 +360,8 @@ def test_model_routing_reports_actual_menu_backup_and_image_order():
     ):
         assert client.post(path, json={**_esm_model_payload(account_id), "model_key": key, **fields}).status_code == 201
     initial = client.get(f"{path}/routing").json()
-    assert initial["fallback_keys"] == initial["image_keys"] == []
+    assert initial["fallback_keys"] == []
+    assert initial["image_keys"] == initial["assignments"]["image_keys"] == ["image-only"]
     summary = client.put(f"{path}/routing", json={
         "answer_fallback_keys": ["backup-image"],
         "image_keys": ["image-only", "image-duplicate", "backup-image"],
@@ -389,6 +390,10 @@ def test_model_routing_reports_actual_menu_backup_and_image_order():
         **backup, "provider_account_id": alternate_account_id,
     }).status_code == 200
     assert client.get(f"{path}/routing").json()["manual_text_fallback_keys"]["default-text"] == ["backup-image"]
+    clearing = client.put(f"{path}/routing", json={"image_keys": []})
+    assert clearing.status_code == 200 and clearing.json()["assignments"]["image_keys"] == []
+    assert client.get(f"{path}/routing").json()["image_keys"] == []
+
 
 
 @pytest.mark.parametrize(("primary", "admin_override", "expected"), [
@@ -669,12 +674,14 @@ def test_delete_archives_model_config_with_usage_history():
     assert actual_model.status_code == 201
     session = session_factory()
     try:
+        # Simulate the legacy data that predates the model-key input restriction.
+        session.get(LLMModelConfig, model_id).model_key = "minimax.m27"
         usage = LLMUsageEvent(
             user_id=admin.id,
             request_id="request-before-delete",
             model_config_id=model_id,
             provider_account_id=account_id,
-            model_key="minimax-m27",
+            model_key="minimax.m27",
             actual_model_key="historical-actual",
             provider_name="minimax",
             provider_model="MiniMax-M2.7-highspeed",
@@ -689,7 +696,7 @@ def test_delete_archives_model_config_with_usage_history():
 
     actual_id = actual_model.json()["id"]
     blockers = client.get("/api/llm-providers/models/routing").json()["delete_blockers"]
-    assert blockers["minimax-m27"] == blockers["historical-actual"] == ["usage_history"]
+    assert blockers["minimax.m27"] == blockers["historical-actual"] == ["usage_history"]
     for archived_id in (model_id, actual_id):
         assert client.delete(f"/api/llm-providers/models/{archived_id}").status_code == 204
         assert client.post(f"/api/llm-providers/models/{archived_id}/probe").status_code == 404
@@ -701,8 +708,31 @@ def test_delete_archives_model_config_with_usage_history():
         assert db.scalar(select(LLMUsageEvent.id)) is not None
         from backend.routers.llm_usage import usage_summary
         summary, = usage_summary(db, admin, date_=None)
-        assert summary.model_key == "minimax-m27"
+        assert summary.model_key == "minimax.m27"
         assert summary.request_count == 1
+
+
+    # A legacy key can be re-added against a different account while keeping the original ledger.
+    new_account = _create_esm_account(client)
+    payload = {
+        **_esm_model_payload(new_account), "model_key": "minimax.m27",
+        "display_name": "恢复后的模型", "is_enabled": True, "provider_model": "synthetic-new-upstream",
+    }
+    restored = client.post("/api/llm-providers/models", json=payload)
+    assert restored.status_code == 201
+    assert restored.json()["id"] == model_id
+    assert restored.json()["display_name"] == "恢复后的模型"
+    assert client.get("/api/llm-providers/models/routing").json()["student_keys"] == ["minimax.m27"]
+    assert client.post("/api/llm-providers/models", json={**payload, "model_key": "unseen.dotted.key"}).status_code == 422
+    with session_factory() as db:
+        model = db.get(LLMModelConfig, model_id)
+        usage = db.scalar(select(LLMUsageEvent))
+        assert model.archived_at is None and model.provider_account_id == new_account
+        assert model.provider_model == "synthetic-new-upstream"
+        assert model.quota_policy.user_daily_request_limit == 100
+        assert (usage.model_config_id, usage.provider_account_id, usage.request_count) == (model_id, account_id, 1)
+        assert usage.model_key == "minimax.m27"
+
 
 
 def test_empty_provider_account_api_key_is_rejected_on_create_and_ignored_on_update():

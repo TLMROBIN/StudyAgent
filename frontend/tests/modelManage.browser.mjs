@@ -109,6 +109,18 @@ try {
   assert.deepEqual(saved.assignments.image_keys, [])
   assert.deepEqual(saved.assignments.answer_fallback_keys, [])
   assert.deepEqual(saved.assignments.topic_fallback_keys, [])
+  await page.getByRole('button', { name: '添加模型', exact: true }).click()
+  const editor = page.getByRole('dialog', { name: '添加模型' })
+  await editor.locator('.el-select__wrapper').first().click()
+  await page.getByRole('option', { name: /302ai/ }).click()
+  await editor.locator('#upstream-model').fill('synthetic-reactivated')
+  await editor.locator('#model-key').fill('glm-5.3-flash-chat')
+  await editor.locator('#model-name').fill('GLM 已恢复')
+  await editor.locator('#model-enabled').check()
+  const reactivated = page.waitForResponse(resp => resp.url().endsWith('/llm-providers/models') && resp.request().method() === 'POST')
+  await editor.getByRole('button', { name: '创建模型' }).click()
+  assert.equal((await reactivated).status(), 201)
+  await expect(page.locator('[data-model-key="glm-5.3-flash-chat"]')).toContainText('GLM 已恢复')
   assert.deepEqual(desktop.errors, [])
   await desktop.context.close()
 
@@ -120,17 +132,55 @@ try {
     const canvas = document.createElement('canvas')
     canvas.width = 320
     canvas.height = 200
-    canvas.getContext('2d').fillRect(50, 50, 200, 80)
+    const ctx = canvas.getContext('2d')
+    ctx.fillStyle = '#fff'
+    ctx.fillRect(0, 0, canvas.width, canvas.height)
+    ctx.fillStyle = '#243746'
+    ctx.strokeStyle = ctx.fillStyle
+    ctx.font = '17px sans-serif'
+    ctx.fillText('物块受到水平拉力与摩擦力', 35, 38)
+    ctx.strokeRect(90, 75, 90, 60)
+    ctx.beginPath()
+    ctx.moveTo(25, 135)
+    ctx.lineTo(280, 135)
+    ctx.moveTo(180, 104)
+    ctx.lineTo(262, 104)
+    ctx.lineTo(252, 98)
+    ctx.stroke()
+    ctx.fillText('F', 260, 96)
     return canvas.toDataURL('image/png').split(',')[1]
   }), 'base64')
   await student.page.locator('input[type=file]').first().setInputFiles({ name: 'synthetic.png', mimeType: 'image/png', buffer: png })
+  const send = student.page.getByRole('button', { name: '发送问题', exact: true })
+  const modelPicker = student.page.getByRole('button', { name: /^答疑模型/ })
   const failed = student.page.waitForResponse(resp => resp.url().endsWith('/chat/stream') && resp.request().method() === 'POST')
-  await student.page.getByRole('button', { name: '发送问题', exact: true }).click()
+  await send.click()
   assert.equal((await failed).status(), 502)
   await expect(student.page.getByText('图片识别失败，请联系管理员老师或稍后再试。', { exact: false }).first()).toBeVisible()
   await expect(input).toHaveValue(draft)
   await expect(student.page.getByRole('button', { name: /移除待发送题图/ })).toBeVisible()
+  await expect(modelPicker).toContainText('100 / 100 次')
+  await expect(send).toBeEnabled()
   await shot(student.page, 'tablet-1024x768-image-failure-draft')
+
+  const enableImage = await student.context.request.put('/api/llm-providers/models/routing', {
+    headers: { authorization: 'Bearer synthetic-admin' },
+    data: { image_keys: ['vision-a'] },
+  })
+  assert.equal(enableImage.status(), 200)
+  await send.click()
+  await expect(modelPicker).toContainText('99 / 100 次')
+
+  await input.fill('斜面上的合力方向如何判断？')
+  await send.click()
+  await expect(student.page.getByText('答疑服务暂时繁忙', { exact: false }).first()).toBeVisible()
+  await expect(modelPicker).toContainText('99 / 100 次')
+  await expect(send).toBeEnabled()
+  await modelPicker.click()
+  await student.page.getByRole('dialog', { name: '选择答疑模型' }).getByRole('button', { name: /^MiniMax/ }).click()
+  await expect(input).toHaveValue('斜面上的合力方向如何判断？')
+  await send.click()
+  await expect(modelPicker).toContainText('99 / 100 次')
   assert.deepEqual(student.errors, [])
   await student.context.close()
 

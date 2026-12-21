@@ -2132,6 +2132,9 @@ def test_chat_stream_passes_selected_model_to_image_understanding(monkeypatch):
 def test_chat_stream_short_circuits_low_confidence_images(monkeypatch):
     session_factory = _build_session_factory()
     current_user = _create_student(session_factory)
+    _create_request_count_model(session_factory, model_key="deepseek-v4-flash", limit=1)
+    monkeypatch.setattr(chat_router.llm_service, "_session_factory", session_factory)
+    monkeypatch.setattr(chat_router.llm_quota_service, "store", MemoryStore())
     llm_called = {"value": 0}
 
     async def fake_stream_response(messages, fallback_text) -> AsyncIterator[str]:
@@ -2160,9 +2163,12 @@ def test_chat_stream_short_circuits_low_confidence_images(monkeypatch):
     )
 
     assert response.status_code == 502
-    assert "图片识别失败" in response.json()["detail"]
+    assert response.json()["detail"]["code"] == "image_recognition_failed"
+    assert "图片识别失败" in response.json()["detail"]["message"]
+    assert client.get("/api/chat/models").json()[0]["quota"]["remaining_requests"] == 1
     assert llm_called["value"] == 0
     with session_factory() as db:
+        assert db.scalar(select(LLMUsageEvent)) is None
         assert db.scalar(select(Message).where(Message.role == MessageRole.ASSISTANT)) is None
 
 
@@ -3618,6 +3624,7 @@ def test_provider_failure_never_rewards_caches_or_replays(monkeypatch, partial):
     })
     events = _parse_sse(response.text)
     assert events[-1][0] == 'error'
+    assert events[-1][1]['resend_allowed'] is (not partial)
     assert all(event != 'done' for event, _ in events)
     with factory() as db:
         assert db.scalar(select(Message).where(Message.role == MessageRole.ASSISTANT)) is None
@@ -4340,6 +4347,9 @@ def test_input_topic_classifier_outage_preserves_retry(monkeypatch, existing_con
     factory = _build_session_factory()
     student = _create_student(factory)
     client = _build_chat_test_client(factory, student)
+    _create_request_count_model(factory, model_key="deepseek-v4-flash", limit=1)
+    monkeypatch.setattr(chat_router.llm_service, "_session_factory", factory)
+    monkeypatch.setattr(chat_router.llm_quota_service, "store", MemoryStore())
 
     monkeypatch.setattr(chat_router.request_replay_service, "store_backend", MemoryStore())
     verdict = None
@@ -4368,7 +4378,9 @@ def test_input_topic_classifier_outage_preserves_retry(monkeypatch, existing_con
     assert unavailable.json()["detail"] == {
         "code": "topic_classifier_unavailable", "message": "学科识别暂时不可用，请重试。",
     }
+    assert client.get("/api/chat/models").json()[0]["quota"]["remaining_requests"] == 1
     with factory() as db:
+        assert db.scalar(select(LLMUsageEvent)) is None
         assert len(db.scalars(select(Conversation)).all()) == int(existing_conversation)
         saved = db.scalars(select(Message)).all()
         assert len(saved) == int(existing_conversation)

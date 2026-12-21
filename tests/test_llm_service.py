@@ -559,7 +559,7 @@ def test_image_attempts_follow_explicit_order_and_stop_at_first_success(monkeypa
     service = LLMService()
     monkeypatch.setattr(service, "_session_factory", session_factory)
 
-    assert service._image_completion_providers("minimax-m27") == []
+    assert [provider.model_key for provider in service._image_completion_providers("minimax-m27")] == ["vision-fallback"]
     seen = []
 
     async def fake_complete(provider, messages):
@@ -594,6 +594,12 @@ def test_image_attempts_follow_explicit_order_and_stop_at_first_success(monkeypa
     seen.clear()
     assert extract("vision-selected") == "图中物块受到两个力。"
     assert seen == ["vision-selected"]
+    with session_factory() as db:
+        db.get(SystemConfig, CHAT_ROUTING_KEY).value = ChatModelAssignments(image_keys=[]).model_dump_json()
+        db.commit()
+    assert extract("minimax-m27") == ""
+    assert seen == ["vision-selected"]
+
 
 
 def test_image_completion_provider_chain_is_empty_without_enabled_vision_models(monkeypatch):

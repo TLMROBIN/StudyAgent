@@ -33,6 +33,7 @@ from backend.services.chat_routing_service import (
     CHAT_ROUTING_KEY,
     ORDERED_ROUTE_FIELDS,
     ChatModelAssignments,
+    effective_image_keys,
     read_chat_assignments,
 )
 from backend.services.llm_service import ProviderState, chat_model_menu_query, llm_service
@@ -269,6 +270,7 @@ def read_model_routing(db: DbSession, current_user: CurrentAdmin) -> dict:
     vision = [model for model in models if model.is_enabled and model.capability_vision]
     direct_image_keys = {model.model_key for model in vision if _has_enabled_account(model)}
     assignments = read_chat_assignments(db)
+    image_keys = effective_image_keys(db, assignments)
     fallbacks = [text_by_key[key] for key in assignments.answer_fallback_keys if key in text_by_key]
     default_text_keys = ([default_key] if default_key in text_by_key else []) + [
         model.model_key for model in fallbacks if model.model_key != default_key
@@ -292,7 +294,9 @@ def read_model_routing(db: DbSession, current_user: CurrentAdmin) -> dict:
             model.model_key for model in menu
             if assignments.allows_student_model(model.model_key)
         ],
-        "assignments": {**assignments.model_dump(), "topic_primary_key": topic_primary or None},
+        "assignments": {
+            **assignments.model_dump(), "topic_primary_key": topic_primary or None, "image_keys": image_keys,
+        },
         "direct_text_keys": [model.model_key for model in available_text],
         "fallback_keys": [model.model_key for model in fallbacks],
         "default_text_chain": default_text_keys,
@@ -304,7 +308,7 @@ def read_model_routing(db: DbSession, current_user: CurrentAdmin) -> dict:
             )]
             for model in menu if model.provider_account is not None
         },
-        "image_keys": [key for key in assignments.image_keys if key in direct_image_keys],
+        "image_keys": [key for key in image_keys if key in direct_image_keys],
         "direct_image_keys": sorted(direct_image_keys),
         "image_first_keys": [model.model_key for model in vision if model.vision_understanding_priority],
         "image_preferred_keys": [
@@ -332,6 +336,8 @@ def update_model_routing(
     _lock_model_assignments(db)
     old = read_chat_assignments(db)
     payload = old.model_copy(update=payload.model_dump(exclude_unset=True))
+    if "image_keys" not in payload.model_fields_set:
+        payload.image_keys = effective_image_keys(db, payload)
     text = db.scalars(chat_model_menu_query().options(selectinload(LLMModelConfig.provider_account))).all()
     direct_keys = {model.model_key for model in text if _has_enabled_account(model)}
     student_keys = set(payload.student_keys or ())
@@ -374,7 +380,7 @@ def _save_model_assignments(db, assignments: ChatModelAssignments, user_id: int)
     if row is None:
         row = SystemConfig(key=CHAT_ROUTING_KEY)
         db.add(row)
-    exclude = {"topic_primary_key"} if "topic_primary_key" not in assignments.model_fields_set else None
+    exclude = {"topic_primary_key", "image_keys"} - assignments.model_fields_set
     row.value = assignments.model_dump_json(exclude=exclude)
     row.updated_by = user_id
 
@@ -460,6 +466,17 @@ async def probe_model_config(model_id: int, db: DbSession, current_user: Current
     return await llm_service.probe_saved_model(provider, text=text, vision=vision)
 
 
+def _validate_model_key(model_key: str, existing_key: str | None = None) -> None:
+    if model_key != existing_key and not re.fullmatch(LLM_MODEL_KEY_PATTERN, model_key):
+        raise RequestValidationError([{
+            "type": "string_pattern_mismatch",
+            "loc": ("body", "model_key"),
+            "msg": "模型标识只允许小写英文字母、数字、下划线和连字符。已有标识可以原样保留。",
+            "input": model_key,
+            "ctx": {"pattern": LLM_MODEL_KEY_PATTERN},
+        }])
+
+
 @router.post("/models", response_model=LLMModelConfigRead, status_code=status.HTTP_201_CREATED)
 def create_model_config(
     payload: LLMModelConfigCreate,
@@ -468,11 +485,14 @@ def create_model_config(
     request: Request,
 ) -> LLMModelConfigRead:
     _lock_provider_account(db, payload.provider_account_id)
-    existing = db.scalar(select(LLMModelConfig).where(LLMModelConfig.model_key == payload.model_key))
-    if existing:
+    existing = db.scalar(
+        select(LLMModelConfig).where(LLMModelConfig.model_key == payload.model_key).with_for_update()
+    )
+    _validate_model_key(payload.model_key, existing.model_key if existing and existing.archived_at else None)
+    if existing is not None and existing.archived_at is None:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Model key already exists")
-    item = LLMModelConfig(
-        model_key=payload.model_key,
+
+    values = dict(
         display_name=payload.display_name.strip(),
         description=payload.description.strip(),
         provider_account_id=payload.provider_account_id,
@@ -484,12 +504,17 @@ def create_model_config(
         is_primary=payload.is_primary,
         is_fallback=payload.is_fallback,
         sort_order=payload.sort_order,
-        created_by=current_user.id,
     )
-    policy = LLMQuotaPolicy(model_config=item)
+    if existing is None:
+        item = LLMModelConfig(model_key=payload.model_key, created_by=current_user.id, **values)
+    else:
+        item = existing
+        for field, value in values.items():
+            setattr(item, field, value)
+        item.archived_at = None
+    policy = item.quota_policy or LLMQuotaPolicy(model_config=item)
     _apply_policy(policy, payload.quota_policy)
-    db.add(item)
-    db.add(policy)
+    db.add_all((item, policy))
     # The most recently selected primary wins.
     if payload.is_primary:
         _ensure_single_flag(db, model_key=payload.model_key, flag="is_primary")
@@ -502,7 +527,7 @@ def create_model_config(
     audit_service.log(
         db,
         actor=current_user,
-        action="create_llm_model_config",
+        action="reactivate_llm_model_config" if existing is not None else "create_llm_model_config",
         target_type="llm_model_config",
         target_id=str(item.id),
         result="success",
@@ -526,14 +551,7 @@ def update_model_config(
     )
     if not item or item.archived_at is not None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Model config not found")
-    if payload.model_key != item.model_key and not re.fullmatch(LLM_MODEL_KEY_PATTERN, payload.model_key):
-        raise RequestValidationError([{
-            "type": "string_pattern_mismatch",
-            "loc": ("body", "model_key"),
-            "msg": "模型标识只允许小写英文字母、数字、下划线和连字符。已有标识可以原样保留。",
-            "input": payload.model_key,
-            "ctx": {"pattern": LLM_MODEL_KEY_PATTERN},
-        }])
+    _validate_model_key(payload.model_key, item.model_key)
     duplicate = db.scalar(
         select(LLMModelConfig).where(LLMModelConfig.model_key == payload.model_key, LLMModelConfig.id != model_id)
     )

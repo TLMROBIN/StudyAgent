@@ -2480,7 +2480,7 @@ async def stream_chat_endpoint(request: Request, db: DbSession, current_user: Cu
         original_iterator = response.body_iterator
 
         async def consume():
-            retry_frame = None
+            failure_frame = None
             try:
                 while True:
                     with db_pool_scope("chat_stream"):
@@ -2489,16 +2489,16 @@ async def stream_chat_endpoint(request: Request, db: DbSession, current_user: Cu
                         if attempt is not None:
                             attempt.status = getattr(background_request.state, "chat_terminal_status", attempt.status)
                             task_db.commit()
-                        if retry_frame is not None:
-                            data = json.loads(retry_frame.split("data: ", 1)[1])
+                        if failure_frame is not None:
+                            data = json.loads(failure_frame.split("data: ", 1)[1])
                             data["retry_allowed"] = bool(attempt is not None and attempt.status == "retryable")
                             yield _sse_event("error", data)
                         break
                     if (
                         attempt is not None and isinstance(frame, str) and frame.startswith("event: error\n")
-                        and getattr(background_request.state, "chat_retryable_rejection", False)
+                        and getattr(background_request.state, "chat_resend_allowed", False)
                     ):
-                        retry_frame = frame
+                        failure_frame = frame
                         continue
                     yield frame
             finally:
@@ -2908,7 +2908,10 @@ async def _stream_chat(
                 attachment_record.ocr_status = "failed"
                 db.add(attachment_record)
                 db.commit()
-            raise HTTPException(status_code=502, detail="图片识别失败，请联系管理员老师或稍后再试。")
+            raise HTTPException(status_code=502, detail={
+                "code": "image_recognition_failed",
+                "message": "图片识别失败，请联系管理员老师或稍后再试。",
+            })
         if attachment_record:
             attachment_record.ocr_status = {
                 "paddleocr": "paddleocr",
@@ -4377,6 +4380,9 @@ async def _stream_chat(
             })
         except LLMCallError as exc:
             should_send_done = False
+            if not provider_stream_started:
+                settle_usage()
+                request.state.chat_resend_allowed = True
             request.state.chat_retryable_rejection = (
                 exc.code in {"upstream_busy", "selected_model_unavailable"}
                 and exc.rejected_before_output and not provider_stream_started
@@ -4386,6 +4392,7 @@ async def _stream_chat(
             yield _sse_event("error", {
                 "code": exc.code,
                 "message": exc.public_message,
+                "resend_allowed": not provider_stream_started,
                 "request_id": payload.request_id,
             })
         except (asyncio.CancelledError, GeneratorExit):

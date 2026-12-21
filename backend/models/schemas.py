@@ -915,7 +915,7 @@ LLM_MODEL_KEY_PATTERN = r"^[a-z0-9_-]+$"
 
 
 class LLMModelConfigCreate(BaseModel):
-    model_key: str = Field(pattern=LLM_MODEL_KEY_PATTERN, min_length=1, max_length=64)
+    model_key: str = Field(min_length=1, max_length=64)
     display_name: str = Field(min_length=1, max_length=80)
     description: str = Field(default="", max_length=255)
     provider_account_id: int
@@ -931,8 +931,7 @@ class LLMModelConfigCreate(BaseModel):
 
 
 class LLMModelConfigUpdate(LLMModelConfigCreate):
-    # The update handler permits an exact match to the stored legacy key.
-    model_key: str = Field(min_length=1, max_length=64)
+    pass
 
 
 class LLMModelConfigRead(BaseModel):

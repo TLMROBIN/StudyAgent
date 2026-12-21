@@ -105,7 +105,10 @@ def test_independent_admin_model_assignments(model_environment):
     with factory() as db:
         db.add(SystemConfig(key=CHAT_ROUTING_KEY, value='{"student_keys": null, "topic_primary_key": null}'))
         db.commit()
-    assert admin_api.get(ROUTING_PATH).json()["topic_keys"] == [MINIMAX]
+    legacy = admin_api.get(ROUTING_PATH).json()
+    assert legacy["topic_keys"] == [MINIMAX]
+    assert legacy["image_keys"] == [VISION[0]]
+    assert legacy["fallback_keys"] == [] and legacy["assignments"]["topic_fallback_keys"] == []
     assert set(admin_api.get(ROUTING_PATH).json()["student_keys"]) == {QWEN, MINIMAX, GLM, "other"}
     for assignment in (
         {"student_keys": ["missing"]}, {"student_keys": [MINIMAX]}, {"student_keys": [VISION[0]]}, {"student_keys": [MINIMAX, MINIMAX]},
@@ -172,6 +175,10 @@ def test_independent_admin_model_assignments(model_environment):
     assert chat_api.get(f"/api/chat/history/{past_id}").json()["messages"][0]["llm_model_key"] == MINIMAX
     with factory() as db:
         assert db.get(LLMModelConfig, mini["id"]).archived_at is not None
+    restored = admin_api.post("/api/llm-providers/models", json={**mini, "display_name": "恢复的答疑模型"})
+    assert restored.status_code == 201 and restored.json()["id"] == mini["id"]
+    assert chat_api.get(f"/api/chat/history/{past_id}").json()["messages"][0]["llm_model_key"] == MINIMAX
+
 
 
 

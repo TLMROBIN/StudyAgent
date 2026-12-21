@@ -20,6 +20,21 @@ try {
   await assert.rejects(streamChat(payload, () => {}, { retryAttempts: 2, retryDelayMs: 1 }), { message: failure })
   assert.equal(calls, 1, 'model failure must not trigger an automatic retry')
 
+  for (const [status, code, resendAllowed] of [
+    [502, 'image_recognition_failed', true],
+    [503, 'topic_classifier_unavailable', true],
+    [502, 'bad_gateway', false],
+  ] as const) {
+    globalThis.fetch = async () => Response.json({ detail: { code, message: '暂时不可用' } }, { status })
+    await assert.rejects(streamChat(payload, () => {}), (error) =>
+      error instanceof StreamResponseError && error.status === status && error.resendAllowed === resendAllowed)
+  }
+  globalThis.fetch = async () => new Response(
+    'event: error\ndata: {"code":"upstream_busy","resend_allowed":true,"retry_allowed":false}\n\n',
+  )
+  await assert.rejects(streamChat(payload, () => {}), (error) =>
+    error instanceof StreamResponseError && error.resendAllowed && !error.retryAllowed)
+
   globalThis.fetch = async (url, options) => {
     assert.equal(url, '/api/chat/stream/retry')
     assert.equal((options?.body as FormData).get('retry_of'), 'previous-request')
@@ -125,7 +140,7 @@ try {
   }
   await assert.rejects(
     streamChat(payload, ({ event }) => savedWhileUnsettled.push(event), { resumeRequestId: 'unconfirmed-request' }),
-    (error) => error instanceof StreamResponseError && error.code === 'quota_settlement_unconfirmed' && !error.retryAllowed,
+    (error) => error instanceof StreamResponseError && error.code === 'quota_settlement_unconfirmed' && !error.retryAllowed && !error.resendAllowed,
   )
   assert.deepEqual(savedWhileUnsettled, ['meta', 'chunk'])
   assert.equal(calls, 1)

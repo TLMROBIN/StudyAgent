@@ -781,7 +781,10 @@ function isSessionExpiredError(error: unknown): boolean {
 export class StreamResponseError extends Error {
   status: number
 
-  constructor(message: string, status: number, readonly code?: string, readonly retryAllowed = false) {
+  constructor(
+    message: string, status: number, readonly code?: string,
+    readonly retryAllowed = false, readonly resendAllowed = false,
+  ) {
     super(message)
     this.name = 'StreamResponseError'
     this.status = status
@@ -797,13 +800,17 @@ export class ChatGenerationInProgressError extends StreamResponseError {
 
 function streamResponseError(payload: string, status: number): StreamResponseError {
   const message = extractResponseDetail(payload, status)
-  if (status === 429 || status === 503) {
+  if (status === 429 || status === 502 || status === 503) {
     try {
       const detail = JSON.parse(payload)?.detail
       if (status === 429 && detail?.code === 'chat_generation_in_progress'
         && typeof detail.active_request_id === 'string'
         && detail.active_request_id.length > 0 && detail.active_request_id.length <= 64) {
         return new ChatGenerationInProgressError(message, detail.active_request_id)
+      }
+      if ((status === 502 && detail?.code === 'image_recognition_failed')
+        || (status === 503 && detail?.code === 'topic_classifier_unavailable')) {
+        return new StreamResponseError(message, status, detail.code, false, true)
       }
       if (detail?.code === 'llm_quota_exhausted' || detail?.code === 'llm_quota_unavailable'
         || detail?.code === 'chat_queue_admission_refused') {
@@ -902,6 +909,7 @@ export async function streamChat(
             throw new StreamResponseError(
               parsedEvent.data.message || '模型调用失败，请联系管理员老师或稍后再试。',
               502, code, (code === 'upstream_busy' || code === 'selected_model_unavailable') && parsedEvent.data.retry_allowed === true,
+              parsedEvent.data.resend_allowed === true,
             )
           }
           if (event === 'done') {

@@ -348,6 +348,7 @@ interface SubmittedDraft {
   text: string
   imageMessageId: number | null
   userMessageId?: number
+  resendAllowed?: boolean
 }
 const submittedDraft = shallowRef<SubmittedDraft | null>(null)
 const retryMessageId = ref<number | null>(null)
@@ -359,7 +360,7 @@ const latestFailedQuestion = computed(() => {
 const matchesSubmittedDraft = computed(() => {
   const draft = submittedDraft.value
   if (draft && activeDraftStorageKey.value === buildDraftStorageKey()) {
-    return draft.text === form.message.trim() && draft.imageMessageId === draftImageMessageId.value
+    return draft.resendAllowed !== true && draft.text === form.message.trim() && draft.imageMessageId === draftImageMessageId.value
       && Boolean(pendingImageFile.value) === (draft.imageMessageId !== null)
   }
   // An older image draft can still point to a submitted turn, even after newer messages.
@@ -569,13 +570,14 @@ function restoreDraftSubmission(storageKey: string) {
   })
 }
 
-function rememberDraftSubmission(storageKey: string, pending: PendingChat) {
+function rememberDraftSubmission(storageKey: string, pending: PendingChat, resendAllowed = false) {
   const draft = {
     requestId: pending.requestId,
     conversationId: pending.conversationId,
     text: pending.message,
     imageMessageId: pending.hadImage ? pending.userMessageId ?? 0 : null,
     userMessageId: pending.userMessageId,
+    resendAllowed,
   }
   retryMessageId.value = null
   submittedDraft.value = draft
@@ -2369,7 +2371,8 @@ async function runMessage(
     console.error(error)
     // A lost connection keeps its pointer so reopening can attach again.
     const status = requestStatus(error)
-    if (pending.userMessageId || retry || status === 422 || (error instanceof StreamResponseError
+    const resendAllowed = error instanceof StreamResponseError && error.resendAllowed
+    if (resendAllowed || pending.userMessageId || retry || status === 422 || (error instanceof StreamResponseError
       && ['llm_quota_exhausted', 'llm_quota_unavailable', 'upstream_quota'].includes(error.code ?? ''))) {
       void loadChatModels()
     }
@@ -2409,10 +2412,10 @@ async function runMessage(
         Boolean(pending.hadImage || image || recoveredAttachment), pending.userMessageId,
       )
     }
-    if (!revision && !generationConflict && (pending.userMessageId || recovery || outcomeUnknown)) {
+    if (!revision && !generationConflict && (resendAllowed || pending.userMessageId || recovery || outcomeUnknown)) {
       rememberDraftSubmission(buildDraftStorageKey(), retryAdmissionRefused && retry
         ? { ...pending, requestId: retry.requestId }
-        : pending)
+        : pending, resendAllowed)
     }
     if (image && !pendingImageFile.value && (!revision || (!generationConflict && !draftText.trim()))) {
       updatePendingImage(image, false, pending.userMessageId ?? 0)

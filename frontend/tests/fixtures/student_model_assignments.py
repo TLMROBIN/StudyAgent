@@ -90,6 +90,8 @@ def upstream(request):
             "printed_answer": "参考答案 C",
         }
         return httpx.Response(200, json={"choices": [{"message": {"content": json.dumps(image_summary)}}]})
+    if body["model"] == "qwen/qwen3.7-plus/v2" and "斜面上的合力方向如何判断" in json.dumps(body, ensure_ascii=False):
+        return httpx.Response(429)
     frames = [
         {"choices": [{"delta": {"reasoning_content": "private-chain-sentinel"}}]},
         {"choices": [{"delta": {"content": "你能先说说研究对象受到了哪些力吗？"}}]},
