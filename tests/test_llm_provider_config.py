@@ -353,7 +353,8 @@ def test_model_routing_reports_actual_menu_backup_and_image_order():
     for key, fields in (
         ("default-text", {"is_primary": True, "sort_order": 5}),
         ("backup-image", {"is_fallback": True, "capability_vision": True, "sort_order": 2}),
-        ("image-only", {"capability_text": False, "capability_vision": True, "sort_order": 1}),
+        ("image-only", {"provider_model": "qwen/vision/v1", "capability_text": False, "capability_vision": True, "sort_order": 1}),
+        ("image-duplicate", {"capability_text": False, "capability_vision": True, "sort_order": 3}),
         ("disabled-account", {"provider_account_id": disabled_id, "capability_vision": True, "vision_understanding_priority": True}),
         ("disabled-model", {"is_enabled": False, "capability_vision": True}),
     ):
@@ -363,8 +364,26 @@ def test_model_routing_reports_actual_menu_backup_and_image_order():
     assert summary["student_keys"] == ["default-text", "backup-image", "disabled-account"]
     assert summary["direct_text_keys"] == ["default-text", "backup-image"]
     assert summary["fallback_keys"] == ["backup-image"]
+    assert summary["default_text_chain"] == ["default-text", "backup-image"]
+    assert summary["manual_text_fallback_keys"]["default-text"] == []
     assert summary["image_keys"] == ["image-only", "backup-image"]
     assert summary["image_first_keys"] == ["disabled-account"]
+    assert summary["image_preferred_keys"] == ["backup-image"]
+    assert summary["delete_blockers"]["default-text"] == ["enabled_primary", "default_answer"]
+    assert summary["delete_blockers"]["image-only"] == ["enabled_vision"]
+    assert summary["delete_blockers"]["disabled-model"] == []
+    image = next(row for row in client.get(path).json() if row["model_key"] == "image-only")
+    image_path = f"{path}/{image['id']}"
+    assert client.delete(image_path).status_code == 409
+    assert client.put(image_path, json={**image, "is_enabled": False}).status_code == 200
+    assert client.get(f"{path}/routing").json()["delete_blockers"]["image-only"] == []
+    assert client.delete(image_path).status_code == 204
+    alternate_account_id = _create_esm_account(client)
+    backup = next(row for row in client.get(path).json() if row["model_key"] == "backup-image")
+    assert client.put(f"{path}/{backup['id']}", json={
+        **backup, "provider_account_id": alternate_account_id,
+    }).status_code == 200
+    assert client.get(f"{path}/routing").json()["manual_text_fallback_keys"]["default-text"] == ["backup-image"]
 
 
 @pytest.mark.parametrize(("scenario", "expected"), [
@@ -403,6 +422,10 @@ def test_admin_model_probe_is_bounded_and_never_uses_backup(monkeypatch, scenari
         if body["stream"]:
             return httpx.Response(200, text='data: {"choices":[{"delta":{"content":"OK"}}]}\n\ndata: [DONE]\n\n')
         assert body["messages"][0]["content"][1]["image_url"]["url"].startswith("data:image/png;base64,")
+        if body["max_completion_tokens"] < 256:
+            return httpx.Response(200, json={"choices": [{
+                "finish_reason": "length", "message": {"content": "", "reasoning_content": "probe reasoning"},
+            }]})
         return httpx.Response(200, json={"choices": [{"message": {"content": "blue" if scenario == "ok" else "red"}}]})
 
     async def http_client():
@@ -539,6 +562,30 @@ def test_provider_account_delete_serializes_against_model_writes(tmp_path, monke
     engine.dispose()
 
 
+@pytest.mark.parametrize("legacy_key", ["glm-5.3-flash-chat", "qwen3.8-flash-vision"])
+def test_admin_can_edit_existing_dotted_model_key_without_allowing_new_ones(legacy_key):
+    factory = _build_session_factory()
+    client = _build_provider_test_client(factory, _create_admin(factory))
+    path = "/api/llm-providers/models"
+    payload = _esm_model_payload(_create_esm_account(client))
+    created = client.post(path, json=payload).json()
+    with factory() as db:
+        db.get(LLMModelConfig, created["id"]).model_key = legacy_key
+        db.commit()
+    existing = {**payload, "model_key": legacy_key, "display_name": "Updated"}
+    model_path = f"{path}/{created['id']}"
+    assert client.post(path, json=existing).status_code == 422
+    response = client.put(model_path, json=existing)
+    assert response.status_code == 200
+    assert response.json()["model_key"] == legacy_key
+    assert response.json()["display_name"] == "Updated"
+    assert response.json()["provider_model"] == payload["provider_model"]
+    rejected = client.put(model_path, json={**existing, "model_key": "new.invalid"})
+    assert rejected.status_code == 422
+    assert rejected.json()["detail"][0]["loc"] == ["body", "model_key"]
+    assert client.get(path).json()[0]["model_key"] == legacy_key
+
+
 def test_admin_cannot_delete_model_config_with_usage_history():
     session_factory = _build_session_factory()
     admin = _create_admin(session_factory)
@@ -563,7 +610,7 @@ def test_admin_cannot_delete_model_config_with_usage_history():
             "description": "高速答疑模型",
             "provider_account_id": account_response.json()["id"],
             "provider_model": "MiniMax-M2.7-highspeed",
-            "is_enabled": True,
+            "is_enabled": False,
             "is_primary": False,
             "is_fallback": False,
             "sort_order": 10,
@@ -599,6 +646,7 @@ def test_admin_cannot_delete_model_config_with_usage_history():
 
     assert delete_response.status_code == 409
     assert client.get("/api/llm-providers/models").json()[0]["id"] == model_id
+    assert client.get("/api/llm-providers/models/routing").json()["delete_blockers"]["minimax-m27"] == ["usage_history"]
     with session_factory() as db:
         assert db.scalar(select(LLMUsageEvent.id)) is not None
 

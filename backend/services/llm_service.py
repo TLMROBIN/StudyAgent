@@ -522,10 +522,11 @@ class LLMService:
                                 {"type": "text", "text": "Name the dominant color of this image in English. Reply with one word."},
                                 {"type": "image_url", "image_url": {"url": image_url}},
                             ]}],
-                            max_completion_tokens=64, temperature=0,
+                            # Providers can spend completion tokens on reasoning before emitting the color.
+                            max_completion_tokens=256, temperature=0,
                         )
                         success = answer.strip().lower().strip(".!") == "blue"
-                        error = "未识别合成图片的颜色，请检查模型是否支持 image_url 数据地址"
+                        error = "未识别合成图片的颜色，请检查上游可见输出和 image_url 数据地址兼容性"
             except (TimeoutError, httpx.TimeoutException):
                 success, error = False, "上游请求超时，请检查供应商服务并稍后重试"
             except (httpx.HTTPStatusError, LLMCallError) as exc:

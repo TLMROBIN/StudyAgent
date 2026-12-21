@@ -111,6 +111,12 @@ def test_independent_admin_model_assignments(model_environment):
     assert routing.json()["fallback_keys"] == [GLM]
     assert routing.json()["image_keys"] == list(VISION)
     assert routing.json()["topic_keys"] == [MINIMAX, GLM]
+    assert routing.json()["topic_routes"] == [
+        {"role": "primary", "model_key": MINIMAX, "source": "admin", "configured": True},
+        {"role": "fallback", "model_key": GLM, "source": "settings", "configured": True},
+    ]
+    assert routing.json()["delete_blockers"][MINIMAX] == ["student_assignment", "topic_primary"]
+    assert routing.json()["delete_blockers"][GLM] == ["topic_fallback", "enabled_fallback"]
     assert [row["key"] for row in chat_api.get("/api/chat/models").json()] == [QWEN, MINIMAX]
     assert [row["key"] for row in chat_api.get("/api/chat/models/status").json()] == [QWEN, MINIMAX]
 

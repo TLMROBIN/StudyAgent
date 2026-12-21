@@ -1,5 +1,8 @@
+import re
+
 import httpx
 from fastapi import APIRouter, HTTPException, Request, status
+from fastapi.exceptions import RequestValidationError
 from sqlalchemy import delete, select, update
 from sqlalchemy.orm import selectinload
 
@@ -12,6 +15,7 @@ from backend.models.llm_provider import LLMProviderConfig
 from backend.models.llm_usage import LLMUsageEvent
 from backend.models.system_config import SystemConfig
 from backend.models.schemas import (
+    LLM_MODEL_KEY_PATTERN,
     LLMModelConfigCreate,
     LLMModelConfigRead,
     LLMModelConfigUpdate,
@@ -232,19 +236,42 @@ def list_model_configs(db: DbSession, current_user: CurrentAdmin) -> list[LLMMod
 
 @router.get("/models/routing")
 def read_model_routing(db: DbSession, current_user: CurrentAdmin) -> dict:
-    menu = db.scalars(chat_model_menu_query().options(selectinload(LLMModelConfig.provider_account))).all()
+    message_history, usage_history = _model_history_queries(LLMModelConfig)
+    rows = db.execute(select(LLMModelConfig, message_history, usage_history)
+                      .options(selectinload(LLMModelConfig.provider_account))
+                      .order_by(LLMModelConfig.sort_order, LLMModelConfig.id)).all()
+    menu = sorted(
+        (model for model, _, _ in rows if model.is_enabled and model.capability_text),
+        key=lambda model: (not model.is_primary, model.sort_order, model.id),
+    )
     default_key = menu[0].model_key if menu else llm_service.DEFAULT_CHAT_MODEL_KEY
     default_uses_generic = not menu or not menu[0].provider_account or not menu[0].provider_account.is_enabled
     generic = (legacy_chat_providers(db) or llm_service.providers) if default_uses_generic else []
     available_text = [model for model in menu if _has_enabled_account(model)]
     fallbacks = sorted((model for model in available_text if model.is_fallback), key=lambda model: (model.sort_order, model.id))
-    vision = db.scalars(
-        select(LLMModelConfig)
-        .options(selectinload(LLMModelConfig.provider_account))
-        .where(LLMModelConfig.is_enabled.is_(True), LLMModelConfig.capability_vision.is_(True))
-        .order_by(LLMModelConfig.sort_order.asc(), LLMModelConfig.id.asc())
-    ).all()
+    default_text_chain = []
+    if not default_uses_generic:
+        if _has_enabled_account(menu[0]):
+            default_text_chain.append(default_key)
+        default_text_chain.extend(model.model_key for model in fallbacks if model.model_key != default_key)
+    vision = [model for model, _, _ in rows if model.is_enabled and model.capability_vision]
+    image_candidates = {}
+    for model in vision:
+        account = model.provider_account
+        if account and account.is_enabled:
+            image_candidates.setdefault((account.provider_name, account.base_url, model.provider_model), model)
     assignments = read_chat_assignments(db)
+    settings = llm_service.settings
+    topic_primary = assignments.topic_primary_key or settings.topic_classifier_primary_model_key.strip()
+    topic_fallback = settings.topic_classifier_fallback_model_key.strip()
+    topic_routes = [
+        {"role": role, "model_key": key, "source": source, "configured": any(m.model_key == key for m in available_text)}
+        for role, key, source in (
+            ("primary", topic_primary, "admin" if assignments.topic_primary_key else "settings"),
+            ("fallback", topic_fallback if topic_fallback != topic_primary else "", "settings"),
+        )
+        if key
+    ]
     return {
         "default_key": default_key,
         "builtin_default": not menu,
@@ -257,9 +284,31 @@ def read_model_routing(db: DbSession, current_user: CurrentAdmin) -> dict:
         "assignments": assignments.model_dump(),
         "direct_text_keys": [model.model_key for model in available_text],
         "fallback_keys": [model.model_key for model in fallbacks],
-        "image_keys": [model.model_key for model in vision if _has_enabled_account(model)],
+        "default_text_chain": default_text_chain,
+        "manual_text_fallback_keys": {
+            model.model_key: [fallback.model_key for fallback in fallbacks if (
+                fallback.provider_account_id != model.provider_account_id
+                and fallback.provider_account.provider_name == model.provider_account.provider_name
+                and fallback.provider_model == model.provider_model
+            )]
+            for model in menu if model.provider_account is not None
+        },
+        "image_keys": [model.model_key for model in image_candidates.values() if _has_enabled_account(model)],
         "image_first_keys": [model.model_key for model in vision if model.vision_understanding_priority],
-        "topic_keys": assignments.topic_keys(llm_service.settings),
+        "image_preferred_keys": [
+            model.model_key for model in available_text if model.capability_vision and (
+                model.model_key == default_key or assignments.allows_student_model(model.model_key)
+            )
+        ],
+        "topic_keys": assignments.topic_keys(settings),
+        "topic_routes": topic_routes,
+        "delete_blockers": {
+            model.model_key: _model_delete_blockers(
+                model, assignments, topic_primary, topic_fallback, default_key if menu else None,
+                has_message, has_usage,
+            )
+            for model, has_message, has_usage in rows
+        },
     }
 
 
@@ -319,13 +368,33 @@ def _referenced_model_keys(db) -> set[str]:
     return set(assignments.student_keys or ()) | set(assignments.topic_keys(llm_service.settings))
 
 
+def _model_history_queries(model):
+    return (
+        select(Message.id).where(Message.llm_model_key == model.model_key).exists(),
+        select(LLMUsageEvent.id).where(
+            (LLMUsageEvent.model_config_id == model.id) | (LLMUsageEvent.actual_model_key == model.model_key),
+        ).exists(),
+    )
+
+
 def _model_has_history(db, item: LLMModelConfig) -> bool:
-    return db.scalar(select(
-        select(Message.id).where(Message.llm_model_key == item.model_key).exists()
-        | select(LLMUsageEvent.id).where(
-            (LLMUsageEvent.model_config_id == item.id) | (LLMUsageEvent.actual_model_key == item.model_key),
-        ).exists()
-    ))
+    messages, usage = _model_history_queries(item)
+    return db.scalar(select(messages | usage))
+
+
+def _model_delete_blockers(item, assignments, topic_primary, topic_fallback, default_key, has_message, has_usage):
+    key = item.model_key
+    return [reason for reason, active in (
+        ("student_assignment", key in (assignments.student_keys or ())),
+        ("topic_primary", key == topic_primary),
+        ("topic_fallback", key == topic_fallback),
+        ("enabled_primary", item.is_enabled and item.is_primary),
+        ("enabled_fallback", item.is_enabled and item.is_fallback),
+        ("enabled_vision", item.is_enabled and item.capability_vision),
+        ("default_answer", key == default_key),
+        ("message_history", has_message),
+        ("usage_history", has_usage),
+    ) if active]
 
 
 def _has_enabled_account(model: LLMModelConfig) -> bool:
@@ -426,6 +495,14 @@ def update_model_config(
     )
     if not item:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Model config not found")
+    if payload.model_key != item.model_key and not re.fullmatch(LLM_MODEL_KEY_PATTERN, payload.model_key):
+        raise RequestValidationError([{
+            "type": "string_pattern_mismatch",
+            "loc": ("body", "model_key"),
+            "msg": "模型标识只允许小写英文字母、数字、下划线和连字符。已有标识可以原样保留。",
+            "input": payload.model_key,
+            "ctx": {"pattern": LLM_MODEL_KEY_PATTERN},
+        }])
     duplicate = db.scalar(
         select(LLMModelConfig).where(LLMModelConfig.model_key == payload.model_key, LLMModelConfig.id != model_id)
     )
