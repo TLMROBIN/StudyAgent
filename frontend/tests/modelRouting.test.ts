@@ -353,4 +353,26 @@ const disabledOcrStage = describeModelStages(disabledOcrModel, specialNorm, acco
 assert.match(disabledOcrStage.stages[0].headline, /OCR 前视觉（账户不可用）/)
 assert.equal(disabledOcrStage.stages[0].tone, 'warning')
 
-console.log('PASS modelRouting unit tests (all 9 groups)')
+// 10. A sole fallback keeps its role and is attempted first.
+const fallbackRoute = fullRoutingRaw.topic_routes![1]
+const fallbackOnlyRaw = {
+  ...fullRoutingRaw,
+  assignments: { ...fullRoutingRaw.assignments!, topic_primary_key: null },
+  topic_keys: [fallbackRoute.model_key],
+  topic_routes: [fallbackRoute],
+}
+const describeGlmTopic = (raw: LLMModelRouting) =>
+  describeModelStages(sixModels[0], normalizeModelRouting(raw, sixModels)!, accountsById, resolveName).stages[0]
+const soleFallback = describeGlmTopic(fallbackOnlyRaw)
+assert.equal(soleFallback.headline, '备用模型（第 1 顺位）')
+assert.match(soleFallback.details[0], /首先尝试/)
+assert.match(soleFallback.details[1], /TOPIC_CLASSIFIER_FALLBACK_MODEL_KEY/)
+const notReady = describeGlmTopic({ ...fallbackOnlyRaw, topic_routes: [{ ...fallbackRoute, configured: false }] })
+assert.equal(notReady.headline, soleFallback.headline)
+assert.equal(notReady.tone, 'warning')
+assert.match(notReady.details[2], /目录账户未就绪/)
+const legacySingleton = describeGlmTopic({ ...fallbackOnlyRaw, topic_routes: undefined })
+assert.equal(legacySingleton.headline, '配置模型（第 1 顺位）')
+assert.match(legacySingleton.details[1], /旧版接口未提供主备角色及来源/)
+
+console.log('PASS modelRouting unit tests (all 10 groups)')

@@ -264,13 +264,15 @@ def read_model_routing(db: DbSession, current_user: CurrentAdmin) -> dict:
     settings = llm_service.settings
     topic_primary = assignments.topic_primary_key or settings.topic_classifier_primary_model_key.strip()
     topic_fallback = settings.topic_classifier_fallback_model_key.strip()
+    topic_keys = assignments.topic_keys(settings)
     topic_routes = [
-        {"role": role, "model_key": key, "source": source, "configured": any(m.model_key == key for m in available_text)}
-        for role, key, source in (
-            ("primary", topic_primary, "admin" if assignments.topic_primary_key else "settings"),
-            ("fallback", topic_fallback if topic_fallback != topic_primary else "", "settings"),
-        )
-        if key
+        {
+            "role": "primary" if key == topic_primary else "fallback",
+            "model_key": key,
+            "source": "admin" if key == assignments.topic_primary_key else "settings",
+            "configured": any(model.model_key == key for model in available_text),
+        }
+        for key in topic_keys
     ]
     return {
         "default_key": default_key,
@@ -300,7 +302,7 @@ def read_model_routing(db: DbSession, current_user: CurrentAdmin) -> dict:
                 model.model_key == default_key or assignments.allows_student_model(model.model_key)
             )
         ],
-        "topic_keys": assignments.topic_keys(settings),
+        "topic_keys": topic_keys,
         "topic_routes": topic_routes,
         "delete_blockers": {
             model.model_key: _model_delete_blockers(

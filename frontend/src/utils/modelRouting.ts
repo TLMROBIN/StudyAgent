@@ -6,6 +6,11 @@ import type {
   LLMTopicRoute,
 } from './api'
 
+interface TopicRoute extends Omit<LLMTopicRoute, 'role' | 'source'> {
+  role: LLMTopicRoute['role'] | null
+  source: LLMTopicRoute['source'] | null
+}
+
 export const INTERNAL_MODEL_KEY_RE = /^[a-z0-9_-]{1,64}$/
 
 export interface NormalizedModelRouting {
@@ -22,7 +27,7 @@ export interface NormalizedModelRouting {
   imageFirstKeys: string[]
   imagePreferredKeys: string[]
   topicKeys: string[]
-  topicRoutes: LLMTopicRoute[]
+  topicRoutes: TopicRoute[]
   deleteBlockers: Record<string, string[]> | null
   hasStructuredBlockers: boolean
   hasManualFallbackContract: boolean
@@ -179,14 +184,14 @@ export function normalizeModelRouting(
         .map(model => model.model_key)
 
   const hasTopicRouteContract = Array.isArray(raw.topic_routes)
-  const topicRoutes: LLMTopicRoute[] = hasTopicRouteContract && raw.topic_routes
+  const topicRoutes: TopicRoute[] = hasTopicRouteContract && raw.topic_routes
     ? raw.topic_routes.filter((item): item is LLMTopicRoute =>
         Boolean(item && typeof item.model_key === 'string' && (item.role === 'primary' || item.role === 'fallback')),
       )
     : topicKeys.slice(0, 2).map((key, index) => ({
-        role: index === 0 ? 'primary' : 'fallback',
+        role: index > 0 ? 'fallback' : topicKeys.length > 1 || assignments.topic_primary_key === key ? 'primary' : null,
         model_key: key,
-        source: index === 0 && assignments.topic_primary_key === key ? 'admin' : 'settings',
+        source: assignments.topic_primary_key === key ? 'admin' : topicKeys.length > 1 ? 'settings' : null,
         configured: directTextKeys.includes(key),
       }))
 
@@ -224,7 +229,8 @@ export function normalizeModelRouting(
   }
 }
 
-export function topicSourceLabel(source: 'admin' | 'settings', role: 'primary' | 'fallback'): string {
+export function topicSourceLabel(source: TopicRoute['source'], role: TopicRoute['role']): string {
+  if (role === null) return '旧版接口未提供主备角色及来源'
   if (source === 'admin') {
     return '后台「模型用途」分配'
   }
@@ -379,9 +385,10 @@ export function describeModelStages(
   }
 
   // 3. 输入学科判断阶段
-  const matchedTopicRoutes = routing.topicRoutes.filter(route => route.model_key === key)
-  for (const route of matchedTopicRoutes) {
-    const isPrimary = route.role === 'primary'
+  const topicIndex = routing.topicRoutes.findIndex(route => route.model_key === key)
+  const route = routing.topicRoutes[topicIndex]
+  if (route) {
+    const roleLabel = route.role === 'primary' ? '主模型' : route.role === 'fallback' ? '备用模型' : '配置模型'
     const sourceText = topicSourceLabel(route.source, route.role)
     const configText = route.configured
       ? '目录账户已配置（不代表实时配额或在线健康）'
@@ -389,9 +396,11 @@ export function describeModelStages(
     stages.push({
       stage: 'topic',
       stageLabel: '输入学科判断',
-      headline: isPrimary ? '主模型（第 1 顺位）' : '备用模型（第 2 顺位）',
+      headline: `${roleLabel}（第 ${topicIndex + 1} 顺位）`,
       details: [
-        isPrimary ? '触发：规则与本地模型未判定时优先调用' : '触发：学科判断主模型不可用或失败时兜底',
+        topicIndex === 0
+          ? '触发：规则与本地模型未判定时首先尝试'
+          : '触发：学科判断主模型不可用或失败时兜底',
         `配置来源：${sourceText}`,
         `配置状态：${configText}`,
       ],
@@ -430,7 +439,7 @@ export function describeModelStages(
     || visionRank >= 0
     || isPreferredVision
     || isOcrFirst
-    || matchedTopicRoutes.length > 0
+    || topicIndex >= 0
 
   let noUsageReason: string | null = null
   if (!hasActiveRouting) {

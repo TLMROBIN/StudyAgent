@@ -386,6 +386,40 @@ def test_model_routing_reports_actual_menu_backup_and_image_order():
     assert client.get(f"{path}/routing").json()["manual_text_fallback_keys"]["default-text"] == ["backup-image"]
 
 
+@pytest.mark.parametrize(("primary", "admin_override", "expected"), [
+    ("", False, [("fallback", "classification-backup", "settings", True)]),
+    ("classification-backup", False, [("primary", "classification-backup", "settings", True)]),
+    ("missing-primary", False, [
+        ("primary", "missing-primary", "settings", False),
+        ("fallback", "classification-backup", "settings", True),
+    ]),
+    ("configured-primary", True, [
+        ("primary", "configured-primary", "admin", True),
+        ("fallback", "classification-backup", "settings", True),
+    ]),
+])
+def test_model_routing_reports_configured_topic_attempt_order(monkeypatch, primary, admin_override, expected):
+    settings = llm_provider.llm_service.settings
+    monkeypatch.setattr(settings, "topic_classifier_primary_model_key", primary if not admin_override else "")
+    monkeypatch.setattr(settings, "topic_classifier_fallback_model_key", "classification-backup")
+    factory = _build_session_factory()
+    client = _build_provider_test_client(factory, _create_admin(factory))
+    account_id = _create_esm_account(client)
+    path = "/api/llm-providers/models"
+    for key in ("configured-primary", "classification-backup"):
+        assert client.post(path, json={**_esm_model_payload(account_id), "model_key": key}).status_code == 201
+    if admin_override:
+        assert client.put(f"{path}/routing", json={"topic_primary_key": primary}).status_code == 200
+    response = client.get(f"{path}/routing")
+    assert response.status_code == 200
+    summary = response.json()
+    assert summary["topic_keys"] == [key for _, key, _, _ in expected]
+    assert summary["topic_routes"] == [
+        {"role": role, "model_key": key, "source": source, "configured": configured}
+        for role, key, source, configured in expected
+    ]
+
+
 @pytest.mark.parametrize(("scenario", "expected"), [
     ("ok", "已验证"),
     (401, "认证失败"),

@@ -758,7 +758,7 @@ onMounted(() => {
         <b>输入学科判断</b>
         <span v-if="routing.topicRoutes.length">
           {{ routing.topicRoutes.map(route => modelName(route.model_key)).join(' → ') }}
-          （<template v-for="(route, index) in routing.topicRoutes" :key="`${route.role}-${route.model_key}`"><template v-if="index > 0">；</template>{{ route.role === 'primary' ? '主' : '备' }}：{{ route.source === 'admin' ? '后台分配' : '部署设置' }}<template v-if="!route.configured">·目录未就绪</template></template>）
+          （<template v-for="(route, index) in routing.topicRoutes" :key="`${route.role}-${route.model_key}`"><template v-if="index > 0">；</template><template v-if="route.role">{{ route.role === 'primary' ? '主' : '备' }}：{{ route.source === 'admin' ? '后台分配' : '部署设置' }}</template><template v-else>主备及来源未提供</template><template v-if="!route.configured">·目录未就绪</template></template>）
         </span>
         <span v-else>未分配</span>
         <button
@@ -1029,7 +1029,7 @@ onMounted(() => {
             当前生效链：
             <template v-for="(route, index) in routing.topicRoutes" :key="`${route.role}-${route.model_key}`">
               <template v-if="index > 0"> → </template>
-              {{ route.role === 'primary' ? '主' : '备' }}：{{ modelName(route.model_key) }}（{{ topicSourceLabel(route.source, route.role) }}，{{ route.configured ? '目录账户已配置' : '目录账户未就绪' }}）
+              <template v-if="route.role">{{ route.role === 'primary' ? '主' : '备' }}：</template>{{ modelName(route.model_key) }}（{{ topicSourceLabel(route.source, route.role) }}，{{ route.configured ? '目录账户已配置' : '目录账户未就绪' }}）
             </template>
           </p>
           <button type="submit" class="primary-button" :disabled="loading || savingRouting">保存模型用途</button>
