@@ -10,71 +10,112 @@ import {
   deleteLLMProviderAccount,
   fetchLLMModelConfigs,
   fetchLLMModelRouting,
-  updateLLMModelRouting,
-  probeLLMModel,
-  type LLMModelRouting,
-  type LLMModelProbe,
-  type LLMProbeCheck,
   fetchLLMProviderAccounts,
   fetchLLMUsageSummary,
+  probeLLMModel,
   type LLMModelConfig,
   type LLMModelConfigPayload,
+  type LLMModelProbe,
+  type LLMModelRouting,
   type LLMProviderAccount,
   type LLMProviderAccountPayload,
   type LLMUsageSummary,
   updateLLMModelConfig,
+  updateLLMModelRouting,
   updateLLMProviderAccount,
 } from '../utils/api'
+import {
+  describeDeleteBlockers,
+  describeModelStages,
+  describeProbeCheck,
+  isAccountUsable,
+  isLegacyModelKey,
+  normalizeModelRouting,
+  topicSourceLabel,
+  validateModelKeyInput,
+  type DispositionTarget,
+  type ModelDeleteBlockerReport,
+  type ModelStageReport,
+} from '../utils/modelRouting'
 
 const accounts = ref<LLMProviderAccount[]>([])
 const models = ref<LLMModelConfig[]>([])
 const usage = ref<LLMUsageSummary[]>([])
 const loading = ref(false)
+const loadError = ref('')
+const routingLoadError = ref('')
 const savingModel = ref(false)
 const deletingAccountId = ref<number | null>(null)
+const deletingModelId = ref<number | null>(null)
 const editingAccountId = ref<number | null>(null)
 const editingModelId = ref<number | null>(null)
 const accountOpen = ref(false)
 const modelOpen = ref(false)
 const savingAccount = ref(false)
 const modelError = ref('')
+const modelInvalidField = ref('')
 const accountError = ref('')
 const activeTab = ref('models')
-const routing = ref<LLMModelRouting | null>(null)
+const rawRouting = ref<LLMModelRouting | null>(null)
 const routingRestricted = ref(false)
 const studentModelKeys = ref<string[]>([])
 const topicPrimaryKey = ref<string | null>(null)
 const savingRouting = ref(false)
 const routingError = ref('')
+
+const routing = computed(() => normalizeModelRouting(rawRouting.value, models.value))
+const accountsById = computed(() => new Map(accounts.value.map(account => [account.id, account])))
 const eligibleRoutingModels = computed(() => models.value.filter(model =>
-  routing.value?.direct_text_keys.includes(model.model_key),
+  routing.value?.directTextKeys.includes(model.model_key),
 ))
+
 const probeResults = reactive<Record<number, LLMModelProbe>>({})
 const probeErrors = reactive<Record<number, string>>({})
 const probing = reactive<Record<number, boolean>>({})
 const lastDefault = ref('')
 const lastDefaultModelId = ref<number | null>(null)
 let probeGeneration = 0
+
 const errorIds: Record<string, string> = {
-  model_key: 'model-key', provider_model: 'upstream-model', display_name: 'model-name',
-  provider_account_id: 'model-provider', user_daily_request_limit: 'daily-requests',
-  user_daily_token_limit: 'daily-tokens', max_completion_tokens: 'completion-tokens',
-  provider_rolling_5h_request_limit: 'rolling-requests', provider_weekly_request_limit: 'weekly-requests',
+  model_key: 'model-key',
+  provider_model: 'upstream-model',
+  display_name: 'model-name',
+  provider_account_id: 'model-provider',
+  user_daily_request_limit: 'daily-requests',
+  user_daily_token_limit: 'daily-tokens',
+  max_completion_tokens: 'completion-tokens',
+  provider_rolling_5h_request_limit: 'rolling-requests',
+  provider_weekly_request_limit: 'weekly-requests',
 }
 
 const accountDefaults: LLMProviderAccountPayload = {
-  provider_name: '', display_name: '', base_url: '', api_key: '',
-  account_billing_type: 'pay_as_you_go', is_enabled: true,
+  provider_name: '',
+  display_name: '',
+  base_url: '',
+  api_key: '',
+  account_billing_type: 'pay_as_you_go',
+  is_enabled: true,
 }
 const accountForm = reactive({ ...accountDefaults, api_key: '' })
+
 const modelDefaults = {
-  model_key: '', display_name: '', description: '', provider_account_id: 0, provider_model: '',
+  model_key: '',
+  display_name: '',
+  description: '',
+  provider_account_id: 0,
+  provider_model: '',
   billing_mode: 'request_count' as 'request_count' | 'token_usage' | 'free_local',
-  user_daily_request_limit: 20 as number | undefined, user_daily_token_limit: 50000 as number | undefined,
-  max_completion_tokens: 1024 as number | undefined, provider_rolling_5h_request_limit: undefined as number | undefined,
-  provider_weekly_request_limit: undefined as number | undefined, count_cache_hit: false,
-  capability_vision: false, vision_understanding_priority: false,
-  is_primary: false, is_fallback: false, is_enabled: false,
+  user_daily_request_limit: 20 as number | undefined,
+  user_daily_token_limit: 50000 as number | undefined,
+  max_completion_tokens: 1024 as number | undefined,
+  provider_rolling_5h_request_limit: undefined as number | undefined,
+  provider_weekly_request_limit: undefined as number | undefined,
+  count_cache_hit: false,
+  capability_vision: false,
+  vision_understanding_priority: false,
+  is_primary: false,
+  is_fallback: false,
+  is_enabled: false,
 }
 const modelForm = reactive({ ...modelDefaults })
 
@@ -83,38 +124,87 @@ const modelSubmitText = computed(() => editingModelId.value ? '保存模型' : '
 const accountSubmitText = computed(() => editingAccountId.value ? '保存账户' : '创建账户')
 const modelNames = computed(() => new Map(models.value.map(model => [model.model_key, model.display_name])))
 const accountNames = computed(() => new Map(accounts.value.map(account => [account.id, account.display_name])))
+
 const suggestedKey = computed(() => {
   const code = modelForm.provider_model.trim().split('/')
   if (/^v[0-9]+$/i.test(code[code.length - 1] ?? '')) code.pop()
-  const base = (code[code.length - 1] ?? '').toLowerCase().replace(/[^a-z0-9_-]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 60)
+  const base = (code[code.length - 1] ?? '')
+    .toLowerCase()
+    .replace(/[^a-z0-9_-]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 60)
   if (!base) return ''
   let key = base
   for (let suffix = 2; modelNames.value.has(key); suffix++) key = `${base}-${suffix}`
   return key
 })
 
+const stageReports = computed(() => {
+  const map = new Map<number, ModelStageReport>()
+  for (const item of models.value) {
+    map.set(item.id, describeModelStages(item, routing.value, accountsById.value, modelName))
+  }
+  return map
+})
+
+const blockerReports = computed(() => {
+  const map = new Map<number, ModelDeleteBlockerReport>()
+  for (const item of models.value) {
+    map.set(item.id, describeDeleteBlockers(item, routing.value))
+  }
+  return map
+})
+
+const selectedModelRecord = computed(() => models.value.find(model => model.id === editingModelId.value) ?? null)
+const selectedModelBlockers = computed(() => {
+  const current = selectedModelRecord.value
+  if (!current) return null
+  return blockerReports.value.get(current.id) ?? describeDeleteBlockers(current, routing.value)
+})
+const isEditingLegacyKey = computed(() => Boolean(selectedModelRecord.value && isLegacyModelKey(selectedModelRecord.value.model_key)))
+const isModelKeyLocked = computed(() => {
+  const current = selectedModelRecord.value
+  if (!current) return false
+  const report = selectedModelBlockers.value
+  if (!report || !report.known) return true
+  return report.hasKeyRenameLock
+})
+
+const defaultModelRecord = computed(() => {
+  const key = routing.value?.defaultKey
+  return key ? models.value.find(model => model.model_key === key) ?? null : null
+})
+
 function modelName(key: string) {
   return modelNames.value.get(key) ?? (key === 'glm-5.3-flash-chat' ? 'GLM-5.3-Flash' : key)
 }
 
-function selectedModel() {
-  return models.value.find(model => model.id === editingModelId.value)
+function accountStatusNote(item: LLMModelConfig): string | null {
+  const account = accountsById.value.get(item.provider_account_id)
+  if (!account) return '供应商账户缺失'
+  if (!account.is_enabled) return '供应商账户已停用'
+  if (!account.has_api_key) return '供应商 API Key 待配置'
+  if (!account.base_url) return '供应商 Base URL 缺失'
+  return null
 }
 
-function routeLabels(item: LLMModelConfig) {
-  const active = routing.value
-  if (!active) return ['用途待加载']
-  const key = item.model_key
-  const roles: string[] = []
-  if (key === active.default_key) roles.push('默认答疑')
-  const fallbackRank = active.fallback_keys.indexOf(key)
-  if (fallbackRank >= 0) roles.push(`答疑备用 ${fallbackRank + 1}`)
-  const visionRank = active.image_keys.indexOf(key)
-  if (visionRank >= 0) roles.push(`拍照候选 ${visionRank + 1}`)
-  if (active.image_first_keys.includes(key)) roles.push('选中时视觉优先')
-  const topicRank = active.topic_keys.indexOf(key)
-  if (topicRank >= 0) roles.push(topicRank === 0 ? '学科判断主模型' : '学科判断备用')
-  return roles.length ? roles : ['用途未分配']
+function stageReportFor(item: LLMModelConfig): ModelStageReport {
+  return stageReports.value.get(item.id) ?? describeModelStages(item, routing.value, accountsById.value, modelName)
+}
+
+function blockerReportFor(item: LLMModelConfig): ModelDeleteBlockerReport {
+  return blockerReports.value.get(item.id) ?? describeDeleteBlockers(item, routing.value)
+}
+
+function uniqueActions(report: ModelDeleteBlockerReport) {
+  const seen = new Set<DispositionTarget>()
+  const result: { label: string; target: DispositionTarget }[] = []
+  for (const entry of report.items) {
+    if (!entry.action || seen.has(entry.action.target)) continue
+    seen.add(entry.action.target)
+    result.push(entry.action)
+  }
+  return result
 }
 
 async function loadData() {
@@ -122,24 +212,46 @@ async function loadData() {
   for (const id of Object.keys(probeResults)) delete probeResults[Number(id)]
   for (const id of Object.keys(probeErrors)) delete probeErrors[Number(id)]
   loading.value = true
+  loadError.value = ''
+  routingLoadError.value = ''
   try {
-    const [nextAccounts, nextModels, nextUsage, nextRouting] = await Promise.all([
-      fetchLLMProviderAccounts(), fetchLLMModelConfigs(),
-      fetchLLMUsageSummary().catch(() => []), fetchLLMModelRouting(),
+    const [accountsRes, modelsRes, usageRes, routingRes] = await Promise.allSettled([
+      fetchLLMProviderAccounts(),
+      fetchLLMModelConfigs(),
+      fetchLLMUsageSummary(),
+      fetchLLMModelRouting(),
     ])
-    accounts.value = nextAccounts
-    models.value = nextModels
-    usage.value = nextUsage
-    setRouting(nextRouting)
-  } catch {
-    ElMessage.error('模型管理数据加载失败，请刷新重试')
+
+    if (accountsRes.status === 'fulfilled') {
+      accounts.value = accountsRes.value
+    }
+    if (modelsRes.status === 'fulfilled') {
+      models.value = modelsRes.value
+    }
+    if (usageRes.status === 'fulfilled') {
+      usage.value = usageRes.value
+    } else {
+      usage.value = []
+    }
+
+    if (accountsRes.status === 'rejected' || modelsRes.status === 'rejected') {
+      loadError.value = '模型或供应商列表加载失败，请点击刷新重试。'
+      ElMessage.error('模型管理数据加载失败，请刷新重试')
+    }
+
+    if (routingRes.status === 'fulfilled') {
+      setRouting(routingRes.value)
+    } else {
+      rawRouting.value = null
+      routingLoadError.value = '路由与删除保护摘要加载失败，当前已降级展示模型列表；删除时仍需确认并由服务端校验。'
+    }
   } finally {
     loading.value = false
   }
 }
 
 function setRouting(next: LLMModelRouting) {
-  routing.value = next
+  rawRouting.value = next
   routingRestricted.value = next.assignments?.student_keys != null
   studentModelKeys.value = (next.assignments?.student_keys ?? []).filter(key => key !== next.default_key)
   topicPrimaryKey.value = next.assignments?.topic_primary_key ?? null
@@ -149,11 +261,13 @@ async function saveRouting() {
   savingRouting.value = true
   routingError.value = ''
   try {
-    setRouting(await updateLLMModelRouting({
+    const updated = await updateLLMModelRouting({
       student_keys: routingRestricted.value && routing.value
-        ? [routing.value.default_key, ...studentModelKeys.value] : null,
+        ? [routing.value.defaultKey, ...studentModelKeys.value]
+        : null,
       topic_primary_key: topicPrimaryKey.value || null,
-    }))
+    })
+    setRouting(updated)
     ElMessage.success('模型用途已更新')
   } catch (error) {
     const detail = isAxiosError(error) ? error.response?.data?.detail : null
@@ -178,15 +292,26 @@ function editAccount(item: LLMProviderAccount) {
   resetAccountForm()
   editingAccountId.value = item.id
   Object.assign(accountForm, {
-    provider_name: item.provider_name, display_name: item.display_name, base_url: item.base_url,
-    account_billing_type: item.account_billing_type, is_enabled: item.is_enabled,
+    provider_name: item.provider_name,
+    display_name: item.display_name,
+    base_url: item.base_url,
+    account_billing_type: item.account_billing_type,
+    is_enabled: item.is_enabled,
   })
   accountOpen.value = true
+}
+
+function clearModelFieldError(field?: string) {
+  if (!field || modelInvalidField.value === field) {
+    modelInvalidField.value = ''
+    modelError.value = ''
+  }
 }
 
 function addModel() {
   editingModelId.value = null
   modelError.value = ''
+  modelInvalidField.value = ''
   const previous = modelForm.provider_account_id
   Object.assign(modelForm, modelDefaults)
   modelForm.provider_account_id = accounts.value.find(account => account.id === previous)?.id
@@ -194,14 +319,21 @@ function addModel() {
   modelOpen.value = true
 }
 
-function editModel(item: LLMModelConfig) {
+async function editModel(item: LLMModelConfig, focusElementId?: string) {
   editingModelId.value = item.id
   modelError.value = ''
+  modelInvalidField.value = ''
   Object.assign(modelForm, {
-    model_key: item.model_key, display_name: item.display_name, description: item.description,
-    provider_account_id: item.provider_account_id, provider_model: item.provider_model,
-    capability_vision: item.capability_vision, vision_understanding_priority: item.vision_understanding_priority,
-    is_enabled: item.is_enabled, is_primary: item.is_primary, is_fallback: item.is_fallback,
+    model_key: item.model_key,
+    display_name: item.display_name,
+    description: item.description,
+    provider_account_id: item.provider_account_id,
+    provider_model: item.provider_model,
+    capability_vision: item.capability_vision,
+    vision_understanding_priority: item.vision_understanding_priority,
+    is_enabled: item.is_enabled,
+    is_primary: item.is_primary,
+    is_fallback: item.is_fallback,
     billing_mode: item.quota_policy.billing_mode,
     user_daily_request_limit: item.quota_policy.user_daily_request_limit ?? undefined,
     user_daily_token_limit: item.quota_policy.user_daily_token_limit ?? undefined,
@@ -211,17 +343,65 @@ function editModel(item: LLMModelConfig) {
     count_cache_hit: item.quota_policy.count_cache_hit,
   })
   modelOpen.value = true
+  if (focusElementId) {
+    await nextTick()
+    const el = document.getElementById(focusElementId)
+    el?.scrollIntoView({ behavior: 'smooth', block: 'center' })
+    el?.focus()
+  }
+}
+
+async function scrollToSection(sectionId: string, focusElementId?: string) {
+  activeTab.value = 'models'
+  await nextTick()
+  const section = document.getElementById(sectionId)
+  section?.scrollIntoView({ behavior: 'smooth', block: 'start' })
+  const focusTarget = focusElementId ? document.getElementById(focusElementId) : section
+  focusTarget?.focus()
+}
+
+async function handleDispositionAction(item: LLMModelConfig | null, target: DispositionTarget) {
+  switch (target) {
+    case 'edit-primary':
+      if (item) {
+        await editModel(item, 'model-primary')
+      } else if (defaultModelRecord.value) {
+        await editModel(defaultModelRecord.value, 'model-primary')
+      }
+      break
+    case 'edit-fallback':
+      if (item) await editModel(item, 'model-fallback')
+      break
+    case 'edit-vision':
+      if (item) await editModel(item, 'model-vision')
+      break
+    case 'edit-enabled':
+      if (item) await editModel(item, 'model-enabled')
+      break
+    case 'routing-student':
+      modelOpen.value = false
+      await scrollToSection('routing-assignments-section', 'routing-restricted-toggle')
+      break
+    case 'routing-topic':
+      modelOpen.value = false
+      await scrollToSection('routing-assignments-section', 'topic-primary')
+      break
+    case 'accounts-tab':
+      modelOpen.value = false
+      activeTab.value = 'accounts'
+      break
+  }
 }
 
 function restoreDefault() {
   const previous = models.value.find(model => model.model_key === lastDefault.value)
   const replacement = models.value.find(model => model.id === lastDefaultModelId.value)
   if (previous) {
-    editModel(previous)
+    void editModel(previous, 'model-primary')
     modelForm.is_enabled = true
     modelForm.is_primary = true
   } else if (replacement) {
-    editModel(replacement)
+    void editModel(replacement, 'model-primary')
     modelForm.is_enabled = false
     modelForm.is_primary = false
     modelForm.is_fallback = false
@@ -229,7 +409,7 @@ function restoreDefault() {
 }
 
 function buildModelPayload(): LLMModelConfigPayload {
-  const original = selectedModel()
+  const original = selectedModelRecord.value
   return {
     model_key: modelForm.model_key.trim() || suggestedKey.value,
     display_name: modelForm.display_name.trim(),
@@ -242,7 +422,9 @@ function buildModelPayload(): LLMModelConfigPayload {
     is_enabled: modelForm.is_enabled,
     is_primary: modelForm.is_primary,
     is_fallback: modelForm.is_fallback,
-    sort_order: original && original.is_primary === modelForm.is_primary ? original.sort_order : modelForm.is_primary ? 10 : 100,
+    sort_order: original && original.is_primary === modelForm.is_primary
+      ? original.sort_order
+      : modelForm.is_primary ? 10 : 100,
     quota_policy: {
       billing_mode: modelForm.billing_mode,
       user_daily_request_limit: modelForm.billing_mode === 'request_count' ? modelForm.user_daily_request_limit : null,
@@ -262,8 +444,10 @@ async function submitAccount() {
   if (savingAccount.value) return
   accountError.value = ''
   const payload = {
-    ...accountForm, display_name: accountForm.display_name.trim(),
-    provider_name: accountForm.provider_name.trim(), base_url: accountForm.base_url.trim(),
+    ...accountForm,
+    display_name: accountForm.display_name.trim(),
+    provider_name: accountForm.provider_name.trim(),
+    base_url: accountForm.base_url.trim(),
     api_key: accountForm.api_key.trim() || undefined,
   }
   if (!payload.display_name || !payload.provider_name || !payload.base_url) {
@@ -287,8 +471,9 @@ async function submitAccount() {
     accountOpen.value = false
     resetAccountForm()
     await loadData()
-  } catch {
-    accountError.value = '供应商账户保存失败，请检查字段后重试'
+  } catch (error) {
+    const detail = isAxiosError(error) ? error.response?.data?.detail : null
+    accountError.value = typeof detail === 'string' ? detail : '供应商账户保存失败，请检查字段后重试'
   } finally {
     savingAccount.value = false
   }
@@ -296,20 +481,28 @@ async function submitAccount() {
 
 async function showModelError(message: string, field?: string) {
   modelError.value = message
+  modelInvalidField.value = field ?? ''
   await nextTick()
-  if (field) document.getElementById(errorIds[field])?.focus()
+  if (field && errorIds[field]) {
+    document.getElementById(errorIds[field])?.focus()
+  }
 }
 
 function nextDefaultKey(payload: LLMModelConfigPayload) {
-  const ordered = models.value.filter(model => model.is_enabled && model.capability_text && model.id !== editingModelId.value)
+  const ordered = models.value
+    .filter(model => model.is_enabled && model.capability_text && model.id !== editingModelId.value)
     .map(model => ({
-      id: model.id, model_key: model.model_key, sort_order: model.sort_order,
+      id: model.id,
+      model_key: model.model_key,
+      sort_order: model.sort_order,
       is_primary: payload.is_primary ? false : model.is_primary,
     }))
   if (payload.is_enabled && payload.capability_text) {
     ordered.push({
       id: editingModelId.value ?? Number.MAX_SAFE_INTEGER,
-      model_key: payload.model_key, sort_order: payload.sort_order ?? 100, is_primary: !!payload.is_primary,
+      model_key: payload.model_key,
+      sort_order: payload.sort_order ?? 100,
+      is_primary: !!payload.is_primary,
     })
   }
   ordered.sort((a, b) => Number(b.is_primary) - Number(a.is_primary) || a.sort_order - b.sort_order || a.id - b.id)
@@ -319,12 +512,18 @@ function nextDefaultKey(payload: LLMModelConfigPayload) {
 async function submitModel() {
   if (savingModel.value) return
   modelError.value = ''
+  modelInvalidField.value = ''
   const payload = buildModelPayload()
+  const original = selectedModelRecord.value
+
   if (!canCreateModel.value) return showModelError('请选择供应商账户', 'provider_account_id')
-  if (!payload.provider_model) return showModelError('请填写供应商的上游模型名', 'provider_model')
-  if (!/^[a-z0-9_-]{1,64}$/.test(payload.model_key)) {
-    return showModelError('模型 Key 需填写 1–64 位小写字母、数字、下划线或连字符', 'model_key')
+  if (!payload.provider_model) return showModelError('请填写供应商模型 ID（按供应商接口文档原样填写）', 'provider_model')
+
+  const keyValidationError = validateModelKeyInput(payload.model_key, original?.model_key)
+  if (keyValidationError) {
+    return showModelError(keyValidationError, 'model_key')
   }
+
   if (!payload.display_name) return showModelError('请填写显示名称', 'display_name')
   const quotas = payload.quota_policy
   if (quotas.billing_mode === 'request_count' && !quotas.user_daily_request_limit) {
@@ -336,24 +535,28 @@ async function submitModel() {
   if (quotas.billing_mode === 'token_usage' && !quotas.max_completion_tokens) {
     return showModelError('请填写单次输出的 Token 上限', 'max_completion_tokens')
   }
+
   savingModel.value = true
   try {
-    const before = routing.value?.default_key
+    const before = routing.value?.defaultKey
     const after = nextDefaultKey(payload)
-    const changesDefault = before && before !== after
-    const original = selectedModel()
-    const changesDefaultProvider = original && original.model_key === before && payload.model_key === after
-      && (original.provider_account_id !== payload.provider_account_id || original.provider_model !== payload.provider_model)
-    const replacesBuiltin = routing.value?.builtin_default && payload.is_enabled && payload.model_key === after
+    const changesDefault = Boolean(before && before !== after)
+    const changesDefaultProvider = Boolean(
+      original
+      && original.model_key === before
+      && payload.model_key === after
+      && (original.provider_account_id !== payload.provider_account_id || original.provider_model !== payload.provider_model),
+    )
+    const replacesBuiltin = Boolean(routing.value?.builtinDefault && payload.is_enabled && payload.model_key === after)
     if (changesDefault || changesDefaultProvider || replacesBuiltin) {
       const currentName = before ? modelName(before) : '内置答疑'
       const nextName = after === payload.model_key ? payload.display_name : modelName(after)
-      const routeChange = changesDefaultProvider
+      const routeChange = changesDefaultProvider && original
         ? `${accountNames.value.get(original.provider_account_id)} / ${original.provider_model} → ${accountNames.value.get(payload.provider_account_id)} / ${payload.provider_model}`
         : `${currentName} → ${nextName}`
       try {
         await ElMessageBox.confirm(
-          `${routeChange}。此设置用于未选择模型的答疑。`,
+          `${routeChange}。此设置用于未手选模型的默认答疑。`,
           '更改默认答疑模型',
           { confirmButtonText: '确认更改', cancelButtonText: '返回编辑', type: 'warning' },
         )
@@ -362,8 +565,10 @@ async function submitModel() {
       }
     }
     const modelId = editingModelId.value
-    const saved = modelId ? await updateLLMModelConfig(modelId, payload) : await createLLMModelConfig(payload)
-    if (changesDefault) {
+    const saved = modelId
+      ? await updateLLMModelConfig(modelId, payload)
+      : await createLLMModelConfig(payload)
+    if (changesDefault && before) {
       lastDefault.value = before
       lastDefaultModelId.value = saved.id
     }
@@ -374,13 +579,21 @@ async function submitModel() {
     const response = isAxiosError(error) ? error.response : undefined
     if (response?.status === 409 && typeof response.data?.detail === 'string') {
       return response.data.detail === 'Model key already exists'
-        ? showModelError('模型 Key 已存在，请更换后重试', 'model_key')
+        ? showModelError('内部模型 Key 已存在，请更换后重试', 'model_key')
         : showModelError(response.data.detail)
     }
-    if (response?.status === 404) return showModelError('供应商账户或模型配置已不存在，请刷新后重试', 'provider_account_id')
+    if (response?.status === 404) {
+      return showModelError('供应商账户或模型配置已不存在，请刷新后重试', 'provider_account_id')
+    }
     if (response?.status === 422) {
-      const location = Array.isArray(response.data?.detail) ? response.data.detail[0]?.loc : undefined
-      return showModelError('模型配置校验失败，请检查对应字段与取值范围', Array.isArray(location) ? location[location.length - 1] : undefined)
+      const firstDetail = Array.isArray(response.data?.detail) ? response.data.detail[0] : undefined
+      const location = Array.isArray(firstDetail?.loc) ? firstDetail.loc[firstDetail.loc.length - 1] : undefined
+      const serverMsg = typeof firstDetail?.msg === 'string' && firstDetail.msg
+        ? firstDetail.msg
+        : typeof response.data?.detail === 'string'
+          ? response.data.detail
+          : '模型配置校验失败，请检查对应字段与取值范围'
+      return showModelError(serverMsg, typeof location === 'string' ? location : undefined)
     }
     return showModelError('模型配置保存失败，请稍后重试')
   } finally {
@@ -407,22 +620,16 @@ async function testModel(item: LLMModelConfig) {
   }
 }
 
-function checkLabel(name: string, check?: LLMProbeCheck) {
-  if (check?.status === 'passed') return `${name}已验证 · ${check.elapsed_ms} ms`
-  if (check?.status === 'failed') return `${name}失败 · ${check.elapsed_ms} ms`
-  return `${name}未验证`
-}
-
 async function deleteAccount(item: LLMProviderAccount) {
   if (deletingAccountId.value !== null) return
   deletingAccountId.value = item.id
   try {
     try {
-      await ElMessageBox.confirm(`确认删除供应商账户 ${item.display_name}？系统会检查模型配置和历史引用。`, '删除供应商账户', {
-        confirmButtonText: '删除',
-        cancelButtonText: '取消',
-        type: 'warning',
-      })
+      await ElMessageBox.confirm(
+        `确认删除供应商账户 ${item.display_name}？系统会检查模型配置和历史引用。`,
+        '删除供应商账户',
+        { confirmButtonText: '删除', cancelButtonText: '取消', type: 'warning' },
+      )
     } catch {
       return
     }
@@ -431,8 +638,13 @@ async function deleteAccount(item: LLMProviderAccount) {
     } catch (error) {
       const response = isAxiosError(error) ? error.response : undefined
       const detail = response?.data?.detail
-      ElMessage.error(response?.status === 409 && typeof detail === 'string' ? detail
-        : response?.status === 404 ? '供应商账户已不存在，请刷新列表' : '供应商账户删除失败，请稍后重试')
+      ElMessage.error(
+        response?.status === 409 && typeof detail === 'string'
+          ? detail
+          : response?.status === 404
+            ? '供应商账户已不存在，请刷新列表'
+            : '供应商账户删除失败，请稍后重试',
+      )
       return
     }
     if (editingAccountId.value === item.id) resetAccountForm()
@@ -444,30 +656,39 @@ async function deleteAccount(item: LLMProviderAccount) {
 }
 
 async function deleteModel(item: LLMModelConfig) {
-  try {
-    await ElMessageBox.confirm(`确认删除模型 ${item.display_name}（${item.model_key}）？`, '删除模型配置', {
-      confirmButtonText: '删除',
-      cancelButtonText: '取消',
-      type: 'warning',
-    })
-  } catch {
-    return
-  }
+  const report = blockerReportFor(item)
+  if (report.blocked || deletingModelId.value !== null) return
 
+  deletingModelId.value = item.id
   try {
-    await deleteLLMModelConfig(item.id)
-  } catch (error) {
-    const detail = isAxiosError(error) ? error.response?.data?.detail : null
-    ElMessage.error(typeof detail === 'string' ? detail : '无法删除模型，请刷新后重试')
-    return
+    try {
+      await ElMessageBox.confirm(
+        `确认删除模型 ${item.display_name}（内部 Key：${item.model_key}）？删除操作不可撤销，服务端将再次校验路由与历史引用。`,
+        '删除模型配置',
+        { confirmButtonText: '确认删除', cancelButtonText: '取消', type: 'warning' },
+      )
+    } catch {
+      return
+    }
+
+    try {
+      await deleteLLMModelConfig(item.id)
+    } catch (error) {
+      const detail = isAxiosError(error) ? error.response?.data?.detail : null
+      ElMessage.error(typeof detail === 'string' ? detail : '无法删除模型，请刷新后重试')
+      await loadData()
+      return
+    }
+    delete probeResults[item.id]
+    delete probeErrors[item.id]
+    if (editingModelId.value === item.id) {
+      modelOpen.value = false
+    }
+    ElMessage.success('模型配置已删除')
+    await loadData()
+  } finally {
+    deletingModelId.value = null
   }
-  delete probeResults[item.id]
-  delete probeErrors[item.id]
-  if (editingModelId.value === item.id) {
-    modelOpen.value = false
-  }
-  ElMessage.success('模型配置已删除')
-  await loadData()
 }
 
 onMounted(() => {
@@ -486,89 +707,364 @@ onMounted(() => {
       </div>
     </header>
 
-    <div v-if="routing" class="routing-summary" aria-label="当前模型路由">
-      <span><b>默认答疑</b> {{ modelName(routing.default_key) }}<template v-if="routing.builtin_default">（内置入口）</template><template v-else-if="!routing.direct_text_keys.includes(routing.default_key)">（直连配置不可用）</template></span>
-      <span v-if="routing.default_uses_generic"><b>通用答疑</b> {{ routing.generic_models.join(' → ') || '未分配' }}</span>
-      <span v-else><b>答疑备用</b> {{ routing.fallback_keys.filter(key => key !== routing?.default_key).map(modelName).join(' → ') || '未分配' }}</span>
-      <span><b>学科判断</b> {{ routing.topic_keys.map(modelName).join(' → ') || '未分配' }}</span>
-      <span><b>拍照候选</b> {{ routing.image_keys.slice(0, 2).map(modelName).join(' → ') || '未分配' }}<template v-if="routing.image_keys.length > 2"> · 共 {{ routing.image_keys.length }} 个</template></span>
-      <button v-if="lastDefault && lastDefault !== routing.default_key && (modelNames.has(lastDefault) || models.some(model => model.id === lastDefaultModelId))" class="ghost-button restore-button" type="button" @click="restoreDefault">恢复默认为 {{ modelName(lastDefault) }}</button>
+    <div v-if="loadError" class="status-banner status-banner--error" role="alert">
+      <span>{{ loadError }}</span>
+      <button class="ghost-button banner-button" type="button" :disabled="loading" @click="loadData">重试</button>
     </div>
+
+    <div v-if="routingLoadError" class="status-banner status-banner--warn" role="alert">
+      <span>{{ routingLoadError }}</span>
+      <button class="ghost-button banner-button" type="button" :disabled="loading" @click="loadData">重新获取路由</button>
+    </div>
+
+    <section v-if="routing" class="routing-summary" aria-label="当前模型路由总览">
+      <div class="summary-item">
+        <b>默认答疑</b>
+        <span>
+          <template v-if="routing.defaultUsesGeneric">
+            {{ modelName(routing.defaultKey) }}（直连不可用，回退通用供应商：{{ routing.genericModels.join(' → ') || '未配置' }}）
+          </template>
+          <template v-else>
+            {{ routing.defaultTextChain.length ? routing.defaultTextChain.map(modelName).join(' → ') : modelName(routing.defaultKey) }}
+            <template v-if="routing.builtinDefault">（内置入口）</template>
+            <template v-else-if="routing.defaultTextChain.length <= 1">（无默认文字备用）</template>
+          </template>
+        </span>
+        <button
+          v-if="routing.defaultUsesGeneric"
+          class="inline-guide-btn"
+          type="button"
+          @click="handleDispositionAction(null, 'accounts-tab')"
+        >检查供应商</button>
+        <button
+          v-else-if="defaultModelRecord"
+          class="inline-guide-btn"
+          type="button"
+          @click="handleDispositionAction(defaultModelRecord, 'edit-primary')"
+        >编辑默认</button>
+      </div>
+
+      <div class="summary-item">
+        <b>手选菜单</b>
+        <span>{{ routing.studentKeys.length ? routing.studentKeys.map(modelName).join('、') : '未开放' }}</span>
+        <button
+          class="inline-guide-btn"
+          type="button"
+          @click="handleDispositionAction(null, 'routing-student')"
+        >调整用途</button>
+      </div>
+
+      <div class="summary-item">
+        <b>输入学科判断</b>
+        <span v-if="routing.topicRoutes.length">
+          {{ routing.topicRoutes.map(route => modelName(route.model_key)).join(' → ') }}
+          （<template v-for="(route, index) in routing.topicRoutes" :key="`${route.role}-${route.model_key}`"><template v-if="index > 0">；</template>{{ route.role === 'primary' ? '主' : '备' }}：{{ route.source === 'admin' ? '后台分配' : '部署设置' }}<template v-if="!route.configured">·目录未就绪</template></template>）
+        </span>
+        <span v-else>未分配</span>
+        <button
+          class="inline-guide-btn"
+          type="button"
+          @click="handleDispositionAction(null, 'routing-topic')"
+        >配置主模型</button>
+      </div>
+
+      <div class="summary-item">
+        <b>全局拍照候选</b>
+        <span>
+          <template v-if="routing.imageKeys.length">
+            {{ routing.imageKeys.map((key, idx) => `${idx + 1}. ${modelName(key)}`).join(' → ') }}
+          </template>
+          <template v-else>未分配</template>
+        </span>
+      </div>
+
+      <button
+        v-if="lastDefault && lastDefault !== routing.defaultKey && (modelNames.has(lastDefault) || models.some(model => model.id === lastDefaultModelId))"
+        class="ghost-button restore-button"
+        type="button"
+        @click="restoreDefault"
+      >恢复默认为 {{ modelName(lastDefault) }}</button>
+    </section>
 
     <el-tabs v-model="activeTab">
       <el-tab-pane label="模型" name="models">
-        <p id="probe-scope" class="model-note">测试只调用该模型，使用合成文本和图片，可能产生供应商用量。</p>
-        <ul v-if="models.length" class="model-list" aria-label="已配置模型">
-          <li v-for="item in models" :key="item.id" class="model-row">
+        <p id="probe-scope" class="model-note">
+          当前配置与实时连接探测分开展示；「测试连接」仅对单个已保存模型发送合成文本/图片，不会自动变更路由，可能产生少量供应商用量。
+        </p>
+
+        <ul v-if="models.length" class="model-list" role="list" aria-label="已配置模型">
+          <li v-for="item in models" :key="item.id" class="model-row" :data-model-key="item.model_key">
+            <!-- 1. 模型标识与基础配置 -->
             <div class="model-identity">
-              <strong>{{ item.display_name }}</strong>
-              <span class="model-meta">{{ accountNames.get(item.provider_account_id) || '供应商账户缺失' }} · <code>{{ item.model_key }}</code></span>
-              <code class="model-upstream" :title="item.provider_model">{{ item.provider_model }}</code>
-            </div>
-            <div class="model-assignment">
-              <div class="detail-chip-group">
-                <span class="detail-chip" :class="{ 'detail-chip--success': item.is_enabled }">{{ item.is_enabled ? '已启用' : '已停用' }}</span>
-                <span class="detail-chip">{{ !routing ? '可选状态待加载' : routing.student_keys.includes(item.model_key) ? '学生端可选' : '学生端不可选' }}</span>
+              <div class="identity-head">
+                <strong>{{ item.display_name }}</strong>
+                <div class="detail-chip-group">
+                  <span class="detail-chip" :class="{ 'detail-chip--success': item.is_enabled }">
+                    {{ item.is_enabled ? '已启用' : '已停用' }}
+                  </span>
+                  <span class="detail-chip">
+                    {{ !routing ? '菜单状态待加载' : routing.studentKeys.includes(item.model_key) ? '学生端可选' : '学生端不可选' }}
+                  </span>
+                </div>
               </div>
-              <div class="model-roles">{{ routeLabels(item).join(' · ') }}</div>
-              <small v-if="routing?.student_keys.includes(item.model_key) && !routing.direct_text_keys.includes(item.model_key)">直连配置不可用，按路由回退</small>
+
+              <div class="id-lines">
+                <span class="model-meta">
+                  供应商账户：{{ accountNames.get(item.provider_account_id) || '供应商账户缺失' }}
+                  <span v-if="accountStatusNote(item)" class="warn-pill">{{ accountStatusNote(item) }}</span>
+                </span>
+                <span class="model-meta">
+                  内部 Key：<code>{{ item.model_key }}</code>
+                  <span v-if="isLegacyModelKey(item.model_key)" class="legacy-pill">含点旧 Key</span>
+                </span>
+                <span class="model-meta">
+                  供应商 ID：<code class="model-upstream" :title="item.provider_model">{{ item.provider_model }}</code>
+                </span>
+              </div>
             </div>
+
+            <!-- 2. 当前用途、历史引用与删除保护 -->
+            <div class="model-assignment">
+              <template v-if="routing">
+                <div v-if="stageReportFor(item).hasCurrentUsage" class="stage-list" aria-label="当前答疑阶段用途">
+                  <div
+                    v-for="entry in stageReportFor(item).stages"
+                    :key="`${entry.stage}-${entry.headline}`"
+                    class="stage-card"
+                    :class="`stage-card--${entry.tone}`"
+                  >
+                    <div class="stage-head">
+                      <span class="stage-badge">{{ entry.stageLabel }}</span>
+                      <span class="stage-headline">{{ entry.headline }}</span>
+                    </div>
+                    <ul class="stage-details" role="list">
+                      <li v-for="detail in entry.details" :key="detail">{{ detail }}</li>
+                    </ul>
+                  </div>
+                  <p v-if="stageReportFor(item).hiddenMenuNote" class="subtle-note">
+                    {{ stageReportFor(item).hiddenMenuNote }}
+                  </p>
+                </div>
+
+                <div v-else class="no-usage-box">
+                  <span class="detail-chip detail-chip--muted">无当前用途</span>
+                  <span class="no-usage-reason">{{ stageReportFor(item).noUsageReason }}</span>
+                </div>
+
+                <!-- 独立的历史引用说明 -->
+                <div v-if="stageReportFor(item).history" class="history-ref-box" aria-label="历史引用说明">
+                  <span class="history-badge">历史引用</span>
+                  <div class="history-body">
+                    <span>{{ stageReportFor(item).history!.summary }}</span>
+                    <span v-if="stageReportFor(item).history!.retryNote" class="history-retry-note">
+                      {{ stageReportFor(item).history!.retryNote }}
+                    </span>
+                  </div>
+                </div>
+              </template>
+
+              <div v-else class="no-usage-box">
+                <span class="detail-chip detail-chip--muted">用途待加载</span>
+                <span class="no-usage-reason">路由摘要暂不可用，可先查看或编辑基础配置。</span>
+              </div>
+
+              <!-- 结构化删除阻断与安全处置 -->
+              <div
+                v-if="blockerReportFor(item).blocked"
+                :id="`delete-blocker-${item.id}`"
+                class="blocker-panel"
+                aria-label="删除阻断原因与安全处置"
+              >
+                <div class="blocker-head">
+                  <span class="blocker-title">删除受限（{{ blockerReportFor(item).items.length }} 项）</span>
+                  <div class="blocker-chips">
+                    <span
+                      v-for="blocker in blockerReportFor(item).items"
+                      :key="blocker.code"
+                      class="blocker-chip"
+                      :class="`blocker-chip--${blocker.category}`"
+                    >{{ blocker.label }}</span>
+                  </div>
+                </div>
+                <p class="blocker-summary">{{ blockerReportFor(item).summaryDisposition }}</p>
+                <div v-if="uniqueActions(blockerReportFor(item)).length" class="blocker-actions">
+                  <button
+                    v-for="act in uniqueActions(blockerReportFor(item))"
+                    :key="`${act.target}-${act.label}`"
+                    class="inline-guide-btn"
+                    type="button"
+                    @click="handleDispositionAction(item, act.target)"
+                  >{{ act.label }}</button>
+                </div>
+                <details class="blocker-details">
+                  <summary>查看逐项阻断与处置说明</summary>
+                  <ul class="blocker-detail-list" role="list">
+                    <li v-for="blocker in blockerReportFor(item).items" :key="blocker.code">
+                      <strong>{{ blocker.label }}：</strong>{{ blocker.disposition }}
+                    </li>
+                  </ul>
+                </details>
+              </div>
+              <p v-else-if="!blockerReportFor(item).known && routing" :id="`delete-blocker-${item.id}`" class="subtle-note">
+                {{ blockerReportFor(item).summaryDisposition }}
+              </p>
+            </div>
+
+            <!-- 3. 操作与独立连接探测结果 -->
             <div class="model-controls">
               <div class="table-action-group">
-                <button class="ghost-button" type="button" aria-describedby="probe-scope" :aria-label="`测试连接 ${item.display_name}`" :disabled="probing[item.id]" @click="testModel(item)">{{ probing[item.id] ? '测试中…' : '测试连接' }}</button>
-                <button class="ghost-button" type="button" :aria-label="`编辑 ${item.display_name}`" @click="editModel(item)">编辑</button>
+                <button
+                  class="ghost-button"
+                  type="button"
+                  aria-describedby="probe-scope"
+                  :aria-label="`测试连接 ${item.display_name}`"
+                  :disabled="probing[item.id]"
+                  @click="testModel(item)"
+                >{{ probing[item.id] ? '测试中…' : '测试连接' }}</button>
+                <button
+                  class="ghost-button"
+                  type="button"
+                  :aria-label="`编辑 ${item.display_name}`"
+                  @click="editModel(item)"
+                >编辑</button>
+                <button
+                  class="ghost-button danger-text"
+                  type="button"
+                  :aria-label="`删除 ${item.display_name}`"
+                  :aria-describedby="blockerReportFor(item).blocked || !blockerReportFor(item).known ? `delete-blocker-${item.id}` : undefined"
+                  :disabled="blockerReportFor(item).blocked || deletingModelId !== null"
+                  @click="deleteModel(item)"
+                >{{ blockerReportFor(item).blocked ? '删除受限' : '删除' }}</button>
               </div>
-              <div class="probe-results" role="status" aria-live="polite">
+
+              <div class="probe-panel" role="status" aria-live="polite" :aria-label="`${item.display_name} 连接探测结果`">
+                <span class="probe-panel-title">连接探测（手动，与当前配置分开）</span>
                 <template v-if="!probing[item.id]">
-                  <span>{{ checkLabel('文本流式', probeResults[item.id]?.text) }}</span>
-                  <span>{{ checkLabel('图片', probeResults[item.id]?.vision) }}</span>
-                  <span v-if="probeErrors[item.id]" class="danger-text">{{ probeErrors[item.id] }}</span>
-                  <span v-if="probeResults[item.id]?.text.detail && probeResults[item.id]?.text.status === 'failed'" class="danger-text">{{ probeResults[item.id].text.detail }}</span>
-                  <span v-if="probeResults[item.id]?.vision.detail && probeResults[item.id]?.vision.status === 'failed'" class="danger-text">{{ probeResults[item.id].vision.detail }}</span>
+                  <div class="probe-checks">
+                    <span
+                      class="probe-pill"
+                      :class="`probe-pill--${describeProbeCheck('文本流式', probeResults[item.id]?.text, item.capability_text).tone}`"
+                    >
+                      <span aria-hidden="true">{{ describeProbeCheck('文本流式', probeResults[item.id]?.text, item.capability_text).symbol }}</span>
+                      {{ describeProbeCheck('文本流式', probeResults[item.id]?.text, item.capability_text).label }}
+                    </span>
+                    <span
+                      class="probe-pill"
+                      :class="`probe-pill--${describeProbeCheck('图片', probeResults[item.id]?.vision, item.capability_vision).tone}`"
+                    >
+                      <span aria-hidden="true">{{ describeProbeCheck('图片', probeResults[item.id]?.vision, item.capability_vision).symbol }}</span>
+                      {{ describeProbeCheck('图片', probeResults[item.id]?.vision, item.capability_vision).label }}
+                    </span>
+                  </div>
+                  <p v-if="probeErrors[item.id]" class="probe-error-detail">{{ probeErrors[item.id] }}</p>
+                  <p v-if="probeResults[item.id]?.text.status === 'failed' && probeResults[item.id]?.text.detail" class="probe-error-detail">
+                    文本：{{ probeResults[item.id].text.detail }}
+                  </p>
+                  <p v-if="probeResults[item.id]?.vision.status === 'failed' && probeResults[item.id]?.vision.detail" class="probe-error-detail">
+                    图片：{{ probeResults[item.id].vision.detail }}
+                  </p>
+                  <p
+                    v-if="probeErrors[item.id] || probeResults[item.id]?.text.status === 'failed' || probeResults[item.id]?.vision.status === 'failed'"
+                    class="probe-disclaimer"
+                  >
+                    仅反映本次手动探测，不代表该模型已自动移出当前配置。
+                  </p>
                 </template>
-                <span v-else>正在测试已保存的配置</span>
+                <span v-else class="probe-loading">正在测试已保存的配置…</span>
               </div>
             </div>
           </li>
         </ul>
         <p v-else-if="!loading" class="model-note">暂无模型配置。先在供应商页保存账户，再添加模型。</p>
-        <form v-if="routing" class="route-notes route-settings" @submit.prevent="saveRouting">
-          <h3>模型用途</h3>
-          <label>
-            <input v-model="routingRestricted" type="checkbox" :disabled="savingRouting" />
+
+        <form
+          v-if="routing"
+          id="routing-assignments-section"
+          class="route-notes route-settings"
+          tabindex="-1"
+          aria-labelledby="routing-assignments-heading"
+          @submit.prevent="saveRouting"
+        >
+          <h3 id="routing-assignments-heading">模型用途</h3>
+          <label class="checkbox-label-inline" for="routing-restricted-toggle">
+            <input id="routing-restricted-toggle" v-model="routingRestricted" type="checkbox" :disabled="savingRouting" />
             限定学生可选模型
           </label>
-          <p>默认答疑 {{ modelName(routing.default_key) }} 始终显示。勾选后，可额外开放以下模型。</p>
-          <el-select v-if="routingRestricted" v-model="studentModelKeys" multiple aria-label="学生可选模型" :disabled="savingRouting">
-            <el-option v-for="model in eligibleRoutingModels.filter(item => item.model_key !== routing?.default_key)"
-              :key="model.model_key" :label="model.display_name" :value="model.model_key" />
+          <p>默认答疑 {{ modelName(routing.defaultKey) }} 始终显示。勾选后，可额外开放以下文本直连可用模型。</p>
+          <el-select
+            v-if="routingRestricted"
+            v-model="studentModelKeys"
+            multiple
+            aria-label="学生可选模型"
+            :disabled="savingRouting"
+          >
+            <el-option
+              v-for="model in eligibleRoutingModels.filter(item => item.model_key !== routing?.defaultKey)"
+              :key="model.model_key"
+              :label="model.display_name"
+              :value="model.model_key"
+            />
           </el-select>
-          <label for="topic-primary">学科判断主模型</label>
-          <el-select id="topic-primary" v-model="topicPrimaryKey" clearable placeholder="沿用环境配置" :disabled="savingRouting">
-            <el-option v-for="model in eligibleRoutingModels" :key="model.model_key" :label="model.display_name" :value="model.model_key" />
+
+          <label for="topic-primary">输入学科判断主模型</label>
+          <el-select
+            id="topic-primary"
+            v-model="topicPrimaryKey"
+            clearable
+            placeholder="留空则沿用部署环境变量配置"
+            :disabled="savingRouting"
+          >
+            <el-option
+              v-for="model in eligibleRoutingModels"
+              :key="model.model_key"
+              :label="model.display_name"
+              :value="model.model_key"
+            />
           </el-select>
-          <p>仅在规则和本地模型未判定时使用。备用沿用环境配置。</p>
+          <p>
+            仅在规则和本地模型未判定时触发。留空沿用部署环境变量 <code>TOPIC_CLASSIFIER_PRIMARY_MODEL_KEY</code>；
+            学科判断备用为部署设置级（<code>TOPIC_CLASSIFIER_FALLBACK_MODEL_KEY</code>），不在本页或「系统参数」页修改，须在服务端部署配置调整。
+          </p>
+          <p v-if="routing.topicRoutes.length" class="topic-route-current">
+            当前生效链：
+            <template v-for="(route, index) in routing.topicRoutes" :key="`${route.role}-${route.model_key}`">
+              <template v-if="index > 0"> → </template>
+              {{ route.role === 'primary' ? '主' : '备' }}：{{ modelName(route.model_key) }}（{{ topicSourceLabel(route.source, route.role) }}，{{ route.configured ? '目录账户已配置' : '目录账户未就绪' }}）
+            </template>
+          </p>
           <button type="submit" class="primary-button" :disabled="loading || savingRouting">保存模型用途</button>
           <p v-if="routingError" role="alert" class="danger-text">{{ routingError }}</p>
         </form>
+
         <details v-if="routing" class="route-notes">
-          <summary>路由条件</summary>
-          <p>未指定模型时使用默认答疑，学生原有选择可优先。答疑备用仅在已选模型有可用直连路由且未输出时尝试，已选备用不会再次调用自己。</p>
-          <p>拍照优先尝试选中的可用视觉模型，其余候选按顺序补位。支持视觉优先的模型可在选中后优先尝试视觉；图片处理也可能使用本地 OCR。</p>
+          <summary>路由条件与退役说明</summary>
+          <p><strong>文字答疑：</strong>未指定模型时按默认答疑链顺位尝试，直连不可用时回退通用供应商；学生手选仅允许同供应商名、同上游模型的其他账户备用，失败不会跨模型切换；输出话题复核等辅助调用沿用答疑所选模型，与输入学科判断主备独立。</p>
+          <p><strong>拍照读图：</strong>所选或默认答疑模型若支持视觉，在拍照时前移优先；其余候选按全局顺位（按 sort_order、ID 与同目标去重）兜底；是否早于本地 OCR 取决于学科与所选模型「OCR 前视觉」开关。</p>
+          <p><strong>输入学科判断：</strong>仅在规则和本地模型未判定时按主→备顺位调用；主模型可在本页覆盖，备用由服务端部署环境变量控制。</p>
+          <p><strong>历史保留与退役：</strong>存在历史消息或用量引用的模型受硬删除保护；退役请先迁出当前用途，再取消「启用模型」作为停用归档，保留原行与内部 Key。</p>
         </details>
       </el-tab-pane>
 
       <el-tab-pane label="供应商" name="accounts" lazy>
-        <ul v-if="accounts.length" class="model-list" aria-label="供应商账户">
+        <ul v-if="accounts.length" class="model-list" role="list" aria-label="供应商账户">
           <li v-for="item in accounts" :key="item.id" class="model-row account-row">
-            <div class="model-identity"><strong>{{ item.display_name }}</strong><code class="model-upstream">{{ item.base_url }}</code></div>
+            <div class="model-identity">
+              <strong>{{ item.display_name }}</strong>
+              <code class="model-upstream">{{ item.base_url }}</code>
+            </div>
             <div class="model-assignment">
               <span>{{ item.provider_name }} · {{ item.is_enabled ? '已启用' : '已停用' }}</span>
-              <span class="model-meta">{{ item.has_api_key ? 'API Key 已配置' : 'API Key 待配置' }}</span>
+              <span class="model-meta">{{ item.has_api_key ? 'API Key 已配置（不回显明文）' : 'API Key 待配置' }}</span>
             </div>
             <div class="table-action-group">
               <button class="ghost-button" type="button" :aria-label="`编辑供应商 ${item.display_name}`" @click="editAccount(item)">编辑</button>
-              <button class="ghost-button danger-text" type="button" :aria-label="`删除供应商 ${item.display_name}`" :disabled="deletingAccountId !== null" @click="deleteAccount(item)">删除</button>
+              <button
+                class="ghost-button danger-text"
+                type="button"
+                :aria-label="`删除供应商 ${item.display_name}`"
+                :disabled="deletingAccountId !== null"
+                @click="deleteAccount(item)"
+              >删除</button>
             </div>
           </li>
         </ul>
@@ -577,7 +1073,7 @@ onMounted(() => {
 
       <el-tab-pane label="今日用量" name="usage" lazy>
         <el-table :data="usage" stripe>
-          <el-table-column prop="model_key" label="模型" min-width="140" />
+          <el-table-column prop="model_key" label="内部模型 Key" min-width="140" />
           <el-table-column prop="billing_mode" label="计费模式" width="120" />
           <el-table-column prop="request_count" label="请求数" width="120" />
           <el-table-column prop="total_tokens" label="Tokens" width="120" />
@@ -585,18 +1081,59 @@ onMounted(() => {
       </el-tab-pane>
     </el-tabs>
 
-    <el-dialog v-model="accountOpen" :title="editingAccountId ? '编辑供应商账户' : '添加供应商'" width="min(560px, 94vw)" :close-on-click-modal="false" :close-on-press-escape="!savingAccount" :show-close="!savingAccount">
+    <!-- 供应商弹窗 -->
+    <el-dialog
+      v-model="accountOpen"
+      :title="editingAccountId ? '编辑供应商账户' : '添加供应商'"
+      width="min(560px, 94vw)"
+      :close-on-click-modal="false"
+      :close-on-press-escape="!savingAccount"
+      :show-close="!savingAccount"
+    >
       <form class="model-editor" @submit.prevent="submitAccount">
         <div class="model-editor-fields">
-          <label for="account-name">显示名称</label><el-input id="account-name" v-model="accountForm.display_name" maxlength="64" />
-          <label for="account-provider">供应商标识</label><el-input id="account-provider" v-model="accountForm.provider_name" maxlength="64" />
-          <label for="account-url">Base URL</label><el-input id="account-url" v-model="accountForm.base_url" maxlength="255" />
-          <label for="account-key">API Key</label><el-input id="account-key" v-model="accountForm.api_key" type="password" show-password :placeholder="editingAccountId ? '留空保留现有 Key' : ''" />
+          <label for="account-name">显示名称</label>
+          <el-input id="account-name" v-model="accountForm.display_name" maxlength="64" />
+
+          <label for="account-provider">供应商标识</label>
+          <el-input
+            id="account-provider"
+            v-model="accountForm.provider_name"
+            maxlength="64"
+            autocorrect="off"
+            autocapitalize="none"
+            spellcheck="false"
+          />
+
+          <label for="account-url">Base URL</label>
+          <el-input
+            id="account-url"
+            v-model="accountForm.base_url"
+            maxlength="255"
+            autocorrect="off"
+            autocapitalize="none"
+            spellcheck="false"
+          />
+
+          <label for="account-key">API Key</label>
+          <el-input
+            id="account-key"
+            v-model="accountForm.api_key"
+            type="password"
+            show-password
+            autocomplete="new-password"
+            :placeholder="editingAccountId ? '留空保留现有 Key（服务端不回显明文）' : '输入供应商 API Key'"
+          />
+
           <label for="account-billing">账户计费类型</label>
           <el-select id="account-billing" v-model="accountForm.account_billing_type">
-            <el-option label="Token Plan" value="token_plan" /><el-option label="按量付费" value="pay_as_you_go" /><el-option label="本地模型" value="local" />
+            <el-option label="Token Plan" value="token_plan" />
+            <el-option label="按量付费" value="pay_as_you_go" />
+            <el-option label="本地模型" value="local" />
           </el-select>
-          <label for="account-enabled">启用账户</label><input id="account-enabled" v-model="accountForm.is_enabled" type="checkbox" class="model-toggle" />
+
+          <label for="account-enabled">启用账户</label>
+          <input id="account-enabled" v-model="accountForm.is_enabled" type="checkbox" class="model-toggle" />
         </div>
         <p v-if="accountError" class="form-error" role="alert">{{ accountError }}</p>
         <div class="editor-actions">
@@ -606,40 +1143,164 @@ onMounted(() => {
       </form>
     </el-dialog>
 
-    <el-dialog v-model="modelOpen" :title="editingModelId ? '编辑模型' : '添加模型'" width="min(640px, 94vw)" :close-on-click-modal="false" :close-on-press-escape="!savingModel" :show-close="!savingModel">
+    <!-- 模型编辑弹窗 -->
+    <el-dialog
+      v-model="modelOpen"
+      :title="editingModelId ? '编辑模型' : '添加模型'"
+      width="min(660px, 94vw)"
+      :close-on-click-modal="false"
+      :close-on-press-escape="!savingModel"
+      :show-close="!savingModel"
+    >
       <form class="model-editor" @submit.prevent="submitModel">
         <div class="model-editor-fields">
           <label for="model-provider">供应商账户</label>
-          <el-select id="model-provider" v-model="modelForm.provider_account_id" placeholder="选择供应商">
-            <el-option v-for="account in accounts" :key="account.id" :label="account.display_name" :value="account.id" />
+          <el-select
+            id="model-provider"
+            v-model="modelForm.provider_account_id"
+            placeholder="选择供应商"
+            @change="clearModelFieldError('provider_account_id')"
+          >
+            <el-option
+              v-for="account in accounts"
+              :key="account.id"
+              :label="`${account.display_name}${isAccountUsable(account) ? '' : '（未就绪）'}`"
+              :value="account.id"
+            />
           </el-select>
-          <label for="upstream-model">上游模型名</label><el-input id="upstream-model" v-model="modelForm.provider_model" maxlength="128" placeholder="供应商 Model Code，例如 qwen/qwen4-max/v1" />
-          <label for="model-key">内部模型 Key</label><el-input id="model-key" v-model="modelForm.model_key" maxlength="64" :readonly="!!editingModelId" :placeholder="suggestedKey ? `留空采用 ${suggestedKey}` : '例如 qwen4-max'" />
-          <label for="model-name">显示名称</label><el-input id="model-name" v-model="modelForm.display_name" maxlength="80" />
-          <label for="model-description">描述</label><el-input id="model-description" v-model="modelForm.description" maxlength="255" />
+
+          <label for="upstream-model">供应商模型 ID</label>
+          <div class="field-stack">
+            <el-input
+              id="upstream-model"
+              v-model="modelForm.provider_model"
+              maxlength="128"
+              autocorrect="off"
+              autocapitalize="none"
+              spellcheck="false"
+              aria-describedby="upstream-model-hint"
+              :aria-invalid="modelInvalidField === 'provider_model' ? 'true' : undefined"
+              placeholder="例如 Qwen/Qwen3-VL-30B-A3B-Instruct 或 glm-5.3-flash"
+              @input="clearModelFieldError('provider_model')"
+            />
+            <span id="upstream-model-hint" class="field-hint">
+              上游请求实际发送的模型 ID，按供应商文档原样填写（可含斜杠、大小写或小数点），与下方系统内部 Key 独立。
+            </span>
+          </div>
+
+          <label for="model-key">内部模型 Key</label>
+          <div class="field-stack">
+            <el-input
+              id="model-key"
+              v-model="modelForm.model_key"
+              maxlength="64"
+              autocorrect="off"
+              autocapitalize="none"
+              spellcheck="false"
+              :readonly="isModelKeyLocked"
+              aria-describedby="model-key-hint"
+              :aria-invalid="modelInvalidField === 'model_key' ? 'true' : undefined"
+              :placeholder="suggestedKey ? `留空采用 ${suggestedKey}` : '例如 qwen4-max'"
+              @input="clearModelFieldError('model_key')"
+            />
+            <span id="model-key-hint" class="field-hint">
+              <template v-if="editingModelId && isEditingLegacyKey">
+                当前保留历史含点内部 Key（系统内唯一标识、额度与历史关联依赖稳定 Key，与上方供应商模型 ID 独立）。保持原值可直接编辑其他字段并保存；仅修改 Key 或新增时校验 1–64 位小写字母、数字、下划线或连字符。
+              </template>
+              <template v-else-if="editingModelId && isModelKeyLocked">
+                系统内部唯一标识，已被当前用途或历史记录引用，保持原值锁定；如需变更上游模型请修改上方「供应商模型 ID」。
+              </template>
+              <template v-else-if="editingModelId">
+                系统内部唯一标识（与上方供应商模型 ID 独立）。保持原值可直接保存；若实际修改 Key，须为 1–64 位小写字母、数字、下划线或连字符。
+              </template>
+              <template v-else>
+                系统内部唯一标识（1–64 位小写字母、数字、下划线或连字符），与上方供应商模型 ID 独立；留空将自动建议。
+              </template>
+            </span>
+          </div>
+
+          <label for="model-name">显示名称</label>
+          <el-input
+            id="model-name"
+            v-model="modelForm.display_name"
+            maxlength="80"
+            :aria-invalid="modelInvalidField === 'display_name' ? 'true' : undefined"
+            @input="clearModelFieldError('display_name')"
+          />
+
+          <label for="model-description">描述</label>
+          <el-input id="model-description" v-model="modelForm.description" maxlength="255" />
+
           <label for="model-billing">计费模式</label>
           <el-select id="model-billing" v-model="modelForm.billing_mode">
-            <el-option label="按请求次数" value="request_count" /><el-option label="按 Token" value="token_usage" /><el-option label="本地免费" value="free_local" />
+            <el-option label="按请求次数" value="request_count" />
+            <el-option label="按 Token" value="token_usage" />
+            <el-option label="本地免费" value="free_local" />
           </el-select>
+
           <template v-if="modelForm.billing_mode === 'request_count'">
-            <label for="daily-requests">每人每日（次）</label><el-input-number id="daily-requests" v-model="modelForm.user_daily_request_limit" :min="1" controls-position="right" />
-            <label for="rolling-requests">供应商每 5 小时（次）</label><el-input-number id="rolling-requests" v-model="modelForm.provider_rolling_5h_request_limit" :min="1" controls-position="right" placeholder="留空不限" />
-            <label for="weekly-requests">供应商每周（次）</label><el-input-number id="weekly-requests" v-model="modelForm.provider_weekly_request_limit" :min="1" controls-position="right" placeholder="留空不限" />
+            <label for="daily-requests">每人每日（次）</label>
+            <el-input-number id="daily-requests" v-model="modelForm.user_daily_request_limit" :min="1" controls-position="right" />
+            <label for="rolling-requests">供应商每 5 小时（次）</label>
+            <el-input-number id="rolling-requests" v-model="modelForm.provider_rolling_5h_request_limit" :min="1" controls-position="right" placeholder="留空不限" />
+            <label for="weekly-requests">供应商每周（次）</label>
+            <el-input-number id="weekly-requests" v-model="modelForm.provider_weekly_request_limit" :min="1" controls-position="right" placeholder="留空不限" />
           </template>
           <template v-if="modelForm.billing_mode === 'token_usage'">
-            <label for="daily-tokens">每人每日（Token）</label><el-input-number id="daily-tokens" v-model="modelForm.user_daily_token_limit" :min="1" controls-position="right" />
-            <label for="completion-tokens">单次输出（Token）</label><el-input-number id="completion-tokens" v-model="modelForm.max_completion_tokens" :min="1" controls-position="right" />
+            <label for="daily-tokens">每人每日（Token）</label>
+            <el-input-number id="daily-tokens" v-model="modelForm.user_daily_token_limit" :min="1" controls-position="right" />
+            <label for="completion-tokens">单次输出（Token）</label>
+            <el-input-number id="completion-tokens" v-model="modelForm.max_completion_tokens" :min="1" controls-position="right" />
           </template>
-          <label for="model-cache">缓存命中计入额度</label><input id="model-cache" v-model="modelForm.count_cache_hit" type="checkbox" class="model-toggle" />
-          <label for="model-enabled">启用模型</label><input id="model-enabled" v-model="modelForm.is_enabled" type="checkbox" class="model-toggle" />
-          <label for="model-primary">设为默认答疑</label><input id="model-primary" v-model="modelForm.is_primary" type="checkbox" class="model-toggle" :disabled="!modelForm.is_enabled && !modelForm.is_primary" />
-          <label for="model-fallback">设为答疑备用</label><input id="model-fallback" v-model="modelForm.is_fallback" type="checkbox" class="model-toggle" :disabled="!modelForm.is_enabled && !modelForm.is_fallback" />
-          <label for="model-vision">支持图片理解</label><input id="model-vision" v-model="modelForm.capability_vision" type="checkbox" class="model-toggle" />
-          <label for="model-vision-first">选中时视觉优先</label><input id="model-vision-first" v-model="modelForm.vision_understanding_priority" type="checkbox" class="model-toggle" :disabled="!modelForm.capability_vision" />
+
+          <label for="model-cache">缓存命中计入额度</label>
+          <input id="model-cache" v-model="modelForm.count_cache_hit" type="checkbox" class="model-toggle" />
+
+          <label for="model-enabled">启用模型</label>
+          <input id="model-enabled" v-model="modelForm.is_enabled" type="checkbox" class="model-toggle" />
+
+          <label for="model-primary">设为默认答疑</label>
+          <input id="model-primary" v-model="modelForm.is_primary" type="checkbox" class="model-toggle" :disabled="!modelForm.is_enabled && !modelForm.is_primary" />
+
+          <label for="model-fallback">设为答疑备用</label>
+          <input id="model-fallback" v-model="modelForm.is_fallback" type="checkbox" class="model-toggle" :disabled="!modelForm.is_enabled && !modelForm.is_fallback" />
+
+          <label for="model-vision">支持图片理解</label>
+          <input id="model-vision" v-model="modelForm.capability_vision" type="checkbox" class="model-toggle" />
+
+          <label for="model-vision-first">选中时 OCR 前视觉优先</label>
+          <input id="model-vision-first" v-model="modelForm.vision_understanding_priority" type="checkbox" class="model-toggle" :disabled="!modelForm.capability_vision" />
         </div>
+
+        <div
+          v-if="selectedModelRecord && selectedModelBlockers?.blocked"
+          id="dialog-delete-blocker"
+          class="blocker-panel blocker-panel--dialog"
+        >
+          <div class="blocker-head">
+            <span class="blocker-title">删除受限（{{ selectedModelBlockers.items.length }} 项）</span>
+            <div class="blocker-chips">
+              <span
+                v-for="blocker in selectedModelBlockers.items"
+                :key="blocker.code"
+                class="blocker-chip"
+                :class="`blocker-chip--${blocker.category}`"
+              >{{ blocker.label }}</span>
+            </div>
+          </div>
+          <p class="blocker-summary">{{ selectedModelBlockers.summaryDisposition }}</p>
+        </div>
+
         <p v-if="modelError" class="form-error" role="alert">{{ modelError }}</p>
         <div class="editor-actions">
-          <button v-if="selectedModel()" class="ghost-button danger-text" type="button" :disabled="savingModel" @click="deleteModel(selectedModel()!)">删除模型</button>
+          <button
+            v-if="selectedModelRecord"
+            class="ghost-button danger-text"
+            type="button"
+            :aria-describedby="selectedModelBlockers?.blocked ? 'dialog-delete-blocker' : undefined"
+            :disabled="savingModel || deletingModelId !== null || Boolean(selectedModelBlockers?.blocked)"
+            @click="deleteModel(selectedModelRecord)"
+          >{{ selectedModelBlockers?.blocked ? '删除受限' : '删除模型' }}</button>
           <button class="ghost-button" type="button" :disabled="savingModel" @click="modelOpen = false">取消</button>
           <button class="primary-button" type="submit" :disabled="savingModel">{{ modelSubmitText }}</button>
         </div>
@@ -649,44 +1310,524 @@ onMounted(() => {
 </template>
 
 <style scoped>
-.model-workspace { padding: clamp(14px, 2vw, 22px); }
-.model-toolbar, .model-row { display: grid; align-items: start; gap: 12px; }
-.model-toolbar { grid-template-columns: 1fr auto; align-items: center; margin-bottom: 12px; }
-.model-toolbar h2 { margin: 0; font-size: 24px; }
-.routing-summary { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 18px; padding: 9px 12px; background: #e9f2ee; border-radius: 8px; color: #233d35; font-size: 13px; }
-.routing-summary b { margin-right: 4px; }
-.restore-button { min-height: 36px; }
-.model-note { margin: 0 0 8px; color: var(--muted, #526178); font-size: 13px; }
-.model-list { margin: 0; padding: 0; list-style: none; }
-.model-row { grid-template-columns: minmax(0, 1fr) minmax(0, 1.05fr) minmax(180px, 1fr); padding: 12px 0; border-top: 1px solid var(--line, #dce5df); }
-.model-identity, .model-assignment, .model-controls { display: grid; align-content: start; min-width: 0; gap: 5px; }
-.model-identity strong { font-size: 16px; }
-.model-meta, .model-upstream, .probe-results, .model-assignment small { color: var(--muted, #526178); font-size: 12px; overflow-wrap: anywhere; }
-.model-roles { color: #195747; font-size: 13px; }
-.probe-results { display: flex; flex-wrap: wrap; gap: 2px 8px; }
-.danger-text { color: #b91c1c; }
-.probe-results .danger-text { flex-basis: 100%; }
-.model-toolbar button, .model-row button, .editor-actions button { min-height: 44px; }
-.model-controls button, .account-row button { padding: 5px 9px; }
-.route-notes { margin-top: 8px; font-size: 13px; color: var(--muted, #526178); }
-.route-notes summary { min-height: 44px; display: list-item; padding: 10px 0; cursor: pointer; }
-.route-notes p { margin: 4px 0 8px; }
-.model-editor { display: flex; flex-direction: column; max-height: 62vh; gap: 8px; }
-.model-editor-fields { display: grid; grid-template-columns: minmax(115px, auto) minmax(0, 1fr); align-items: center; gap: 9px 12px; min-height: 0; overflow: auto; padding: 2px 4px; }
-.model-editor .el-select { width: 100%; }
-.model-toggle { width: 18px; height: 18px; accent-color: #0f766e; }
-.form-error { margin: 0; color: #b91c1c; }
-.editor-actions { display: flex; flex-wrap: wrap; gap: 8px; justify-content: flex-end; border-top: 1px solid var(--line, #dce5df); padding: 8px 0 0; }
-@media (max-width: 620px) {
-  .model-row { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
-  .model-controls { grid-column: 1 / -1; }
-  .model-editor-fields { grid-template-columns: 1fr; }
+.model-workspace {
+  padding: clamp(14px, 2vw, 22px);
+}
+.model-toolbar,
+.model-row {
+  display: grid;
+  align-items: start;
+  gap: 12px;
+}
+.model-toolbar {
+  grid-template-columns: 1fr auto;
+  align-items: center;
+  margin-bottom: 12px;
+}
+.model-toolbar h2 {
+  margin: 0;
+  font-size: 24px;
+}
+.status-banner {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+  padding: 9px 12px;
+  margin-bottom: 10px;
+  border-radius: 8px;
+  font-size: 13px;
+}
+.status-banner--error {
+  border: 1px solid #f0c2bc;
+  background: #fef2f2;
+  color: #991b1b;
+}
+.status-banner--warn {
+  border: 1px solid #ead8a8;
+  background: #fdf9eb;
+  color: #7c4a03;
+}
+.banner-button {
+  min-height: 36px;
+  padding: 4px 10px;
+}
+.routing-summary {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 18px;
+  padding: 10px 12px;
+  background: #e9f2ee;
+  border: 1px solid #d2e4dc;
+  border-radius: 8px;
+  color: #203932;
+  font-size: 13px;
+}
+.summary-item {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 6px;
+  min-width: 0;
+}
+.summary-item b {
+  color: #12483b;
+}
+.inline-guide-btn {
+  padding: 2px 8px;
+  min-height: 30px;
+  border: 1px solid #b8d3c9;
+  border-radius: 6px;
+  background: #ffffff;
+  color: #0f5c52;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.inline-guide-btn:hover {
+  background: #eff7f4;
+  border-color: #0f766e;
+}
+.inline-guide-btn:focus-visible,
+.model-workspace button:focus-visible,
+.model-workspace summary:focus-visible,
+.route-settings:focus-visible {
+  outline: 2px solid #0f766e;
+  outline-offset: 2px;
+}
+.restore-button {
+  min-height: 36px;
+}
+.model-note {
+  margin: 0 0 8px;
+  color: var(--muted, #526178);
+  font-size: 13px;
+}
+.model-list {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.model-row {
+  grid-template-columns: minmax(210px, 0.9fr) minmax(300px, 1.55fr) minmax(220px, 0.95fr);
+  padding: 14px 0;
+  border-top: 1px solid var(--line, #dce5df);
+}
+.account-row {
+  grid-template-columns: minmax(200px, 1fr) minmax(180px, 1fr) auto;
+}
+.model-identity,
+.model-assignment,
+.model-controls {
+  display: grid;
+  align-content: start;
+  min-width: 0;
+  gap: 6px;
+}
+.identity-head {
+  display: grid;
+  gap: 6px;
+}
+.model-identity strong {
+  font-size: 16px;
+  line-height: 1.3;
+}
+.id-lines {
+  display: grid;
+  gap: 3px;
+}
+.model-meta,
+.model-upstream,
+.subtle-note {
+  color: var(--muted, #526178);
+  font-size: 12px;
+  overflow-wrap: anywhere;
+  line-height: 1.45;
+}
+.subtle-note {
+  margin: 0;
+}
+.warn-pill,
+.legacy-pill {
+  display: inline-block;
+  margin-left: 4px;
+  padding: 1px 6px;
+  border-radius: 4px;
+  font-size: 11px;
+  font-weight: 600;
+}
+.warn-pill {
+  background: #fef3c7;
+  color: #854d0e;
+  border: 1px solid #f3d58d;
+}
+.legacy-pill {
+  background: #edf2f7;
+  color: #334155;
+  border: 1px solid #cbd5e1;
+}
+.stage-list {
+  display: grid;
+  gap: 6px;
+}
+.stage-card {
+  padding: 6px 8px;
+  border-radius: 6px;
+  border: 1px solid #d9e6e0;
+  background: #f7faf8;
+  font-size: 12px;
+}
+.stage-card--warning {
+  border-color: #edd9a3;
+  background: #fefcf3;
+}
+.stage-card--muted {
+  border-color: #e2e8f0;
+  background: #f8fafc;
+}
+.stage-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 6px;
+  margin-bottom: 3px;
+}
+.stage-badge {
+  display: inline-block;
+  padding: 1px 6px;
+  border-radius: 4px;
+  background: #dff0ea;
+  color: #124d42;
+  font-weight: 700;
+  font-size: 11px;
+}
+.stage-card--warning .stage-badge {
+  background: #fae8b8;
+  color: #7c4a03;
+}
+.stage-headline {
+  color: #163e35;
+  font-weight: 600;
+}
+.stage-details {
+  margin: 0;
+  padding-left: 15px;
+  color: #42544f;
+  line-height: 1.45;
+}
+.no-usage-box {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 8px;
+  border: 1px dashed #cbd5d0;
+  border-radius: 6px;
+  background: #f9faf9;
+}
+.no-usage-reason {
+  color: var(--muted, #526178);
+  font-size: 12px;
+}
+.history-ref-box {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  padding: 6px 8px;
+  border-radius: 6px;
+  border: 1px solid #d5dde8;
+  background: #f4f7fb;
+  font-size: 12px;
+  color: #334155;
+}
+.history-badge {
+  flex: 0 0 auto;
+  padding: 1px 6px;
+  border-radius: 4px;
+  background: #e2e8f0;
+  color: #1e293b;
+  font-weight: 700;
+  font-size: 11px;
+}
+.history-body {
+  display: grid;
+  gap: 2px;
+  min-width: 0;
+  line-height: 1.45;
+}
+.history-retry-note {
+  color: #5b4520;
+}
+.blocker-panel {
+  display: grid;
+  gap: 5px;
+  padding: 7px 9px;
+  border-radius: 6px;
+  border: 1px solid #efd5ce;
+  background: #fdf7f5;
+  font-size: 12px;
+}
+.blocker-panel--dialog {
+  margin-top: 2px;
+}
+.blocker-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 6px;
+}
+.blocker-title {
+  color: #9a2a1e;
+  font-weight: 700;
+}
+.blocker-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+.blocker-chip {
+  padding: 1px 6px;
+  border-radius: 4px;
+  font-size: 11px;
+  font-weight: 600;
+}
+.blocker-chip--active_route {
+  background: #fee2e2;
+  color: #991b1b;
+}
+.blocker-chip--settings_fallback {
+  background: #fef3c7;
+  color: #854d0e;
+}
+.blocker-chip--history {
+  background: #e2e8f0;
+  color: #334155;
+}
+.blocker-summary {
+  margin: 0;
+  color: #59322c;
+  line-height: 1.45;
+}
+.blocker-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.blocker-details {
+  color: #4b5563;
+}
+.blocker-details summary {
+  cursor: pointer;
+  padding: 4px 0;
+  font-weight: 600;
+  color: #0f5c52;
+}
+.blocker-detail-list {
+  margin: 4px 0 0;
+  padding-left: 16px;
+  display: grid;
+  gap: 3px;
+  line-height: 1.45;
+}
+.probe-panel {
+  display: grid;
+  gap: 5px;
+  padding: 8px 9px;
+  border-radius: 8px;
+  border: 1px solid #dde4e0;
+  background: #fafcfb;
+  font-size: 12px;
+}
+.probe-panel-title {
+  color: #4c5c56;
+  font-size: 11px;
+  font-weight: 700;
+}
+.probe-checks {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+.probe-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 7px;
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 600;
+}
+.probe-pill--passed {
+  background: #e7f6ee;
+  color: #14532d;
+  border: 1px solid #b8e1ca;
+}
+.probe-pill--failed {
+  background: #fef2f2;
+  color: #991b1b;
+  border: 1px solid #f4c2c2;
+}
+.probe-pill--untested {
+  background: #f1f5f9;
+  color: #475569;
+  border: 1px solid #cbd5e1;
+}
+.probe-error-detail {
+  margin: 0;
+  color: #b91c1c;
+  overflow-wrap: anywhere;
+  line-height: 1.4;
+}
+.probe-disclaimer,
+.probe-loading {
+  margin: 0;
+  color: var(--muted, #526178);
+  font-size: 11px;
+  line-height: 1.4;
+}
+.danger-text {
+  color: #b91c1c;
+}
+.model-toolbar button,
+.model-controls .table-action-group button,
+.account-row button,
+.editor-actions button {
+  min-height: 44px;
+}
+.model-controls .table-action-group button,
+.account-row button {
+  padding: 5px 10px;
+}
+.route-notes {
+  margin-top: 10px;
+  font-size: 13px;
+  color: var(--muted, #526178);
+}
+.route-notes summary {
+  min-height: 44px;
+  display: list-item;
+  padding: 10px 0;
+  cursor: pointer;
+  color: #184a3f;
+  font-weight: 600;
+}
+.route-notes p {
+  margin: 4px 0 8px;
+  line-height: 1.5;
+}
+.topic-route-current {
+  color: #1b4338;
+  font-size: 12px;
+}
+.checkbox-label-inline {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--ink, #202a26);
+  font-weight: 600;
+}
+.model-editor {
+  display: flex;
+  flex-direction: column;
+  max-height: 68vh;
+  gap: 8px;
+}
+.model-editor-fields {
+  display: grid;
+  grid-template-columns: minmax(120px, auto) minmax(0, 1fr);
+  align-items: start;
+  gap: 10px 12px;
+  min-height: 0;
+  overflow: auto;
+  padding: 2px 4px;
+}
+.model-editor-fields > label {
+  padding-top: 6px;
+  font-weight: 600;
+  font-size: 13px;
+}
+.field-stack {
+  display: grid;
+  gap: 4px;
+  min-width: 0;
+}
+.field-hint {
+  color: var(--muted, #526178);
+  font-size: 12px;
+  line-height: 1.45;
+}
+.model-editor .el-select {
+  width: 100%;
+}
+.model-toggle {
+  width: 18px;
+  height: 18px;
+  margin-top: 6px;
+  accent-color: #0f766e;
+}
+.form-error {
+  margin: 0;
+  color: #b91c1c;
+  font-size: 13px;
+}
+.editor-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  justify-content: flex-end;
+  border-top: 1px solid var(--line, #dce5df);
+  padding: 8px 0 0;
 }
 .route-settings {
   display: grid;
   gap: 0.6rem;
   justify-items: start;
+  padding: 12px;
+  border: 1px solid var(--line, #dce5df);
+  border-radius: 8px;
+  background: #fafcfb;
 }
-.route-settings h3, .route-settings p { margin: 0; }
-.route-settings .el-select { width: min(100%, 28rem); }
+.route-settings h3,
+.route-settings p {
+  margin: 0;
+}
+.route-settings h3 {
+  font-size: 16px;
+  color: var(--ink, #202a26);
+}
+.route-settings .el-select {
+  width: min(100%, 28rem);
+}
+
+/* Tablet landscape adaptation: avoid 3 cramped columns when sidebar is expanded */
+@media (max-width: 1180px) {
+  .model-row {
+    grid-template-columns: minmax(210px, 1fr) minmax(260px, 1.35fr);
+  }
+  .model-controls {
+    grid-column: 1 / -1;
+    grid-template-columns: auto minmax(260px, 1fr);
+    align-items: start;
+    gap: 10px 14px;
+  }
+  .account-row {
+    grid-template-columns: minmax(180px, 1fr) minmax(160px, 1fr) auto;
+  }
+}
+
+@media (max-width: 720px) {
+  .model-row,
+  .account-row,
+  .model-controls {
+    grid-template-columns: 1fr;
+  }
+  .model-editor-fields {
+    grid-template-columns: 1fr;
+  }
+  .model-editor-fields > label {
+    padding-top: 0;
+  }
+}
 </style>

@@ -233,6 +233,24 @@ export interface ChatModelAssignments {
   topic_primary_key: string | null
 }
 
+export interface LLMTopicRoute {
+  role: 'primary' | 'fallback'
+  model_key: string
+  source: 'admin' | 'settings'
+  configured: boolean
+}
+
+export type LLMDeleteBlocker =
+  | 'student_assignment'
+  | 'topic_primary'
+  | 'topic_fallback'
+  | 'enabled_primary'
+  | 'enabled_fallback'
+  | 'enabled_vision'
+  | 'default_answer'
+  | 'message_history'
+  | 'usage_history'
+
 export interface LLMModelRouting {
   default_key: string
   builtin_default: boolean
@@ -241,10 +259,15 @@ export interface LLMModelRouting {
   student_keys: string[]
   direct_text_keys: string[]
   fallback_keys: string[]
+  default_text_chain?: string[]
+  manual_text_fallback_keys?: Record<string, string[]>
   image_keys: string[]
   image_first_keys: string[]
+  image_preferred_keys?: string[]
   topic_keys: string[]
-  assignments: ChatModelAssignments
+  topic_routes?: LLMTopicRoute[]
+  delete_blockers?: Record<string, string[]>
+  assignments?: ChatModelAssignments
 }
 
 export interface LLMProbeCheck {
