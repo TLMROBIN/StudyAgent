@@ -80,6 +80,61 @@ def test_interactive_thinking_option_is_scoped_to_measured_text_routes(provider_
     assert "thinking" not in captured[2]
 
 
+@pytest.mark.parametrize("name,base_url,model,esm_thinking", [
+    ("ESM", "https://model-router.edu-aliyun.com/v1", "qwen/qwen3.8-flash", True),
+    ("esm", "https://model-router.edu-aliyun.com/v1", "qwen/qwen3.7-plus/v2", True),
+    ("ESM", "https://example.test/v1", "qwen/qwen3.8-flash", False),
+    ("other", "https://model-router.edu-aliyun.com/v1", "qwen/qwen3.8-flash", False),
+    ("ESM", "https://model-router.edu-aliyun.com/v1", "qwen/qwen4-max/v1", False),
+    ("minimax", "https://example.test/v1", "MiniMax-M3.1-Flash", False),
+])
+def test_esm_thinking_is_scoped_to_verified_models_and_endpoint(name, base_url, model, esm_thinking):
+    sent = []
+
+    def upstream(request):
+        body = json.loads(request.content)
+        sent.append(body)
+        if body["stream"]:
+            frames = [
+                {"choices": [{"delta": {"reasoning_content": "private reasoning"}}]},
+                {"choices": [{"delta": {"content": "<think>hidden analysis</think>先判断合力方向。"}}]},
+            ]
+            return httpx.Response(200, text="".join(f"data: {json.dumps(frame)}\n\n" for frame in frames) + "data: [DONE]\n\n")
+        return httpx.Response(200, json={"choices": [{"message": {"content": "academic"}}]})
+
+    async def run():
+        service = LLMService()
+        provider = ProviderState(name=name, base_url=base_url, model=model, api_key="fixture")
+        service._chat_http_client = httpx.AsyncClient(transport=httpx.MockTransport(upstream))
+        service._vision_http_client = service._chat_http_client
+        try:
+            for deep_reasoning in (False, True):
+                messages = [{"role": "user", "content": "先判断受力。"}]
+                if deep_reasoning:
+                    messages[0]["content"] = [{"type": "text", "text": "先判断受力。"}, {
+                        "type": "image_url", "image_url": {"url": "data:image/png;base64,fixture"},
+                    }]
+                events = [event async for event in service._stream_openai_compatible_events(
+                    provider, messages, deep_reasoning=deep_reasoning,
+                )]
+                assert "private reasoning" not in "".join(event.content for event in events)
+                assert [event.content for event in events if event.type == "chunk"] == ["先判断合力方向。"]
+            await service._complete_openai_compatible(provider, [], client_kind="chat")
+            await service._complete_openai_compatible(provider, [], client_kind="vision")
+            assert await service._probe_openai_compatible(provider) == (True, "")
+        finally:
+            await service.aclose()
+
+    asyncio.run(run())
+    assert len(sent) == 5
+    if esm_thinking:
+        assert [body["enable_thinking"] for body in sent] == [False, True, False, False, False]
+    else:
+        assert all("enable_thinking" not in body for body in sent)
+    if name == "minimax":
+        assert [body.get("reasoning_effort") for body in sent] == ["low", "high", "low", "low", None]
+
+
 def test_thinking_filter_strips_complete_think_block():
     content_filter = ThinkingContentFilter()
     output = content_filter.feed("<think>先分析</think>最终回答")

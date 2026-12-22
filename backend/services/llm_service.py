@@ -437,6 +437,9 @@ class LLMService:
             "stream": False,
             "max_completion_tokens": 8,
         }
+        options = self._interactive_text_options(provider)
+        if "enable_thinking" in options:
+            payload["enable_thinking"] = options["enable_thinking"]
         url = self._chat_completions_url(provider.base_url)
         try:
             client = await self._get_chat_http_client()
@@ -1261,9 +1264,8 @@ class LLMService:
         }
         if max_completion_tokens:
             payload["max_completion_tokens"] = max_completion_tokens
-        if client_kind == "chat" or provider.model.lower() == "minimax-m3.1-flash":
-            options = self._interactive_text_options(provider)
-            options.pop("enable_thinking", None)  # ESM was verified on the streaming endpoint.
+        options = self._interactive_text_options(provider)
+        if "enable_thinking" in options or client_kind == "chat" or provider.model.lower() == "minimax-m3.1-flash":
             payload.update(options)
         url = self._chat_completions_url(provider.base_url)
         timeout = httpx.Timeout(timeout_seconds or self.settings.effective_chat_image_vision_timeout_seconds)
@@ -1299,7 +1301,7 @@ class LLMService:
     @staticmethod
     def _model_reasoning_options(provider_name: str, base_url: str | None, model: str, *, deep_reasoning: bool) -> dict:
         if (
-            provider_name.casefold() == "esm" and model == "qwen/qwen3.7-plus/v2"
+            provider_name.casefold() == "esm" and model in {"qwen/qwen3.7-plus/v2", "qwen/qwen3.8-flash"}
             and LLMService._chat_completions_url(base_url or "") == "https://model-router.edu-aliyun.com/v1/chat/completions"
         ):
             return {"enable_thinking": deep_reasoning}

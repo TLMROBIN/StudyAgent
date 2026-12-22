@@ -429,14 +429,15 @@ def test_model_routing_reports_configured_topic_attempt_order(monkeypatch, prima
     ]
 
 
-@pytest.mark.parametrize(("scenario", "expected"), [
-    ("ok", "已验证"),
-    (401, "认证失败"),
-    (429, "限流"),
-    ("timeout", "超时"),
-    ("no-image", "未识别"),
+@pytest.mark.parametrize(("scenario", "expected", "upstream_model"), [
+    ("ok", "已验证", "qwen/qwen4-max/v1"),
+    ("ok", "已验证", "qwen/qwen3.8-flash"),
+    (401, "认证失败", "qwen/qwen4-max/v1"),
+    (429, "限流", "qwen/qwen4-max/v1"),
+    ("timeout", "超时", "qwen/qwen4-max/v1"),
+    ("no-image", "未识别", "qwen/qwen4-max/v1"),
 ])
-def test_admin_model_probe_is_bounded_and_never_uses_backup(monkeypatch, scenario, expected):
+def test_admin_model_probe_is_bounded_and_never_uses_backup(monkeypatch, scenario, expected, upstream_model):
     factory = _build_session_factory()
     admin = _create_admin(factory)
     client = _build_provider_test_client(factory, admin)
@@ -446,7 +447,7 @@ def test_admin_model_probe_is_bounded_and_never_uses_backup(monkeypatch, scenari
         **_esm_model_payload(account_id), "model_key": "backup", "provider_model": "backup-only", "is_fallback": True,
     }).status_code == 201
     model = client.post(path, json={
-        **_esm_model_payload(account_id), "capability_vision": True, "is_enabled": False,
+        **_esm_model_payload(account_id), "provider_model": upstream_model, "capability_vision": True, "is_enabled": False,
     })
     assert model.status_code == 201
     model_id = model.json()["id"]
@@ -456,7 +457,7 @@ def test_admin_model_probe_is_bounded_and_never_uses_backup(monkeypatch, scenari
         body = json.loads(request.content)
         sent.append(body)
         assert str(request.url) == "https://model-router.edu-aliyun.com/v1/chat/completions"
-        assert body["model"] == "qwen/qwen4-max/v1"
+        assert body["model"] == upstream_model
         assert request.headers["Authorization"] == "Bearer synthetic-only"
         if scenario == "timeout":
             raise httpx.ReadTimeout("mock timeout")
@@ -502,6 +503,10 @@ def test_admin_model_probe_is_bounded_and_never_uses_backup(monkeypatch, scenari
         assert active.post(probe_path).status_code == 429
         active.portal.call(http.aclose)
     assert len(sent) == 2
+    if upstream_model == "qwen/qwen3.8-flash":
+        assert [body["enable_thinking"] for body in sent] == [False, False]
+    else:
+        assert all("enable_thinking" not in body for body in sent)
     with factory() as db:
         assert db.scalars(select(LLMUsageEvent)).all() == snapshot_before == []
 

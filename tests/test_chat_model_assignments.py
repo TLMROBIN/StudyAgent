@@ -26,6 +26,7 @@ from test_llm_provider_config import _build_provider_test_client, _create_admin
 
 QWEN = "esm-qwen3-7-plus"
 QWEN_UPSTREAM = "qwen/qwen3.7-plus/v2"
+QWEN_FLASH_UPSTREAM = "qwen/qwen3.8-flash"
 MINIMAX = "minimax-m3-1-flash"
 MINIMAX_UPSTREAM = "MiniMax-M3.1-Flash"
 GLM = "glm-5.3-flash-chat"
@@ -362,3 +363,86 @@ def test_laya_and_independent_metered_classifier_routes(model_environment, monke
         for table in (Conversation, Message, LLMUsageEvent):
             assert db.scalars(select(table)).all() == []
     asyncio.run(classifier.aclose())
+
+
+def test_esm_flash_classification_uses_short_visible_output_without_answer_quota(model_environment):
+    factory, student, admin, service = model_environment
+    with factory() as db:
+        db.scalar(select(LLMModelConfig).where(LLMModelConfig.model_key == QWEN)).provider_model = QWEN_FLASH_UPSTREAM
+        db.commit()
+    admin_api = _build_provider_test_client(factory, admin)
+    assert admin_api.put(ROUTING_PATH, json={"topic_primary_key": QWEN}).status_code == 200
+    deliveries = iter((
+        (200, {"choices": [{"message": {"content": "academic"}}]}),
+        (200, {"choices": [{"message": {"content": "off_topic"}}]}),
+        (200, {"choices": [{"message": {"content": "", "reasoning_content": "private reasoning"}}]}),
+        (503, {"error": {"message": "synthetic outage"}}),
+    ))
+    sent = []
+
+    def upstream(request):
+        body = json.loads(request.content)
+        sent.append(body)
+        status, response = next(deliveries)
+        return httpx.Response(status, json=response)
+
+    service._chat_http_client = httpx.AsyncClient(transport=httpx.MockTransport(upstream))
+    classifier = IntentClassifyService(llm=service, store_backend=MemoryStore())
+
+    async def classify():
+        try:
+            for question, expected in (
+                ("斜面上的合外力如何确定？", "academic"),
+                ("推荐一部电视剧。", "off_topic"),
+                ("动量定理的适用范围是什么？", None),
+                ("向心加速度如何判断方向？", None),
+            ):
+                assert await classifier._classify_topic_llm(
+                    question=question, subject="物理", normalized=question, model_key=None,
+                    timeout_seconds=None, kind="input", context=None, followup_prompt=None,
+                ) == expected
+        finally:
+            await classifier.aclose()
+
+    asyncio.run(classify())
+    assert len(sent) == 4
+    for body in sent:
+        assert body["model"] == QWEN_FLASH_UPSTREAM
+        assert body["stream"] is False
+        assert body["enable_thinking"] is False
+        assert body["max_completion_tokens"] == 8
+        assert "只输出 academic 或 off_topic" in body["messages"][0]["content"]
+    with factory() as db:
+        model = db.scalar(select(LLMModelConfig).where(LLMModelConfig.model_key == QWEN))
+        quota = chat_router.llm_quota_service.quota_snapshot_for_user(db=db, user=student, model_config=model)
+        assert quota.remaining_requests == 100
+        assert db.scalars(select(LLMUsageEvent)).all() == []
+
+
+@pytest.mark.parametrize("model_key,image_keys", [(QWEN, []), (MINIMAX, [QWEN])])
+def test_esm_flash_image_extraction_disables_thinking(model_environment, model_key, image_keys):
+    factory, _, admin, service = model_environment
+    with factory() as db:
+        model = db.scalar(select(LLMModelConfig).where(LLMModelConfig.model_key == QWEN))
+        model.provider_model = QWEN_FLASH_UPSTREAM
+        model.capability_vision = True
+        model.vision_understanding_priority = True
+        db.commit()
+    admin_api = _build_provider_test_client(factory, admin)
+    assert admin_api.put(ROUTING_PATH, json={"image_keys": image_keys}).status_code == 200
+    sent = []
+
+    def upstream(request):
+        sent.append(json.loads(request.content))
+        return httpx.Response(200, json={"choices": [{"message": {"content": "质量 7.3 kg，合力 18.6 N"}}]})
+
+    service._vision_http_client = httpx.AsyncClient(transport=httpx.MockTransport(upstream))
+    result = asyncio.run(service.extract_image_text(
+        image_bytes=_make_test_image_bytes(), mime_type="image/png", subject="物理", model_key=model_key,
+    ))
+    assert result == "质量 7.3 kg，合力 18.6 N"
+    assert len(sent) == 1
+    assert sent[0]["model"] == QWEN_FLASH_UPSTREAM
+    assert sent[0]["stream"] is False
+    assert sent[0]["enable_thinking"] is False
+    assert sent[0]["messages"][0]["content"][1]["type"] == "image_url"
