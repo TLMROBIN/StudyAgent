@@ -1,5 +1,8 @@
 export const VIEWPORT_HEIGHT_PROPERTY = '--app-viewport-height'
 const KEYBOARD_SHRINK_THRESHOLD_PX = 120
+const COMPACT_VIEWPORT_MAX_HEIGHT_PX = 500
+const SHORT_VIEWPORT_MAX_HEIGHT_PX = 390
+const TIGHT_VIEWPORT_MAX_HEIGHT_PX = 300
 
 type ViewportEventTarget = {
   addEventListener?: (type: string, listener: () => void) => void
@@ -74,7 +77,9 @@ export function syncViewportHeight(win: ViewportWindow | null = defaultWindow())
   root.style.setProperty('--app-viewport-offset-top', `${Math.max(0, win?.visualViewport?.offsetTop || 0)}px`)
   if (root.dataset) {
     root.dataset.keyboardOpen = String(keyboardOpen)
-    root.dataset.compactViewport = String(height < 500)
+    root.dataset.compactViewport = String(height < COMPACT_VIEWPORT_MAX_HEIGHT_PX)
+    root.dataset.shortViewport = String(height <= SHORT_VIEWPORT_MAX_HEIGHT_PX)
+    root.dataset.tightViewport = String(height <= TIGHT_VIEWPORT_MAX_HEIGHT_PX)
     // Older Android WebViews can report a full viewport and zero safe-area
     // insets even while three-button system navigation overlays the page.
     root.dataset.androidViewport = String(/Android/i.test(win?.navigator?.userAgent || ''))
@@ -89,10 +94,10 @@ export function installViewportHeight(win: ViewportWindow | null = defaultWindow
 
   const sync = () => {
     syncViewportHeight(win)
-    // Ordinary pages scroll; the fixed chat shell instead follows visualViewport.
+    // Ordinary pages and modal editors scroll; the fixed chat shell instead follows visualViewport.
     if (typeof document !== 'undefined') {
       const active = document.activeElement as HTMLElement | null
-      if (active?.matches('.student-feedback-page textarea')) {
+      if (active?.matches('.student-feedback-page textarea, .formula-editor-dialog textarea, .formula-editor-dialog input')) {
         active.scrollIntoView({ block: 'nearest' })
       }
     }

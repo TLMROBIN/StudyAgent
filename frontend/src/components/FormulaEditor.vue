@@ -109,27 +109,27 @@ function endComposition() {
       <button id="formula-edit-tab" type="button" role="tab" aria-controls="formula-source-panel" :aria-selected="mobileTab === 'edit'" @click="mobileTab = 'edit'">编辑</button>
       <button id="formula-preview-tab" type="button" role="tab" aria-controls="formula-preview-panel" :aria-selected="mobileTab === 'preview'" :disabled="composing" @click="rememberSelection(); mobileTab = 'preview'">预览</button>
     </div>
+    <div class="formula-structure" :class="{ 'formula-structure--mobile-hidden': mobileTab === 'preview' }">
+      <div class="formula-editor-toolbar" aria-label="按结构填写公式">
+        <button v-for="item in structures" :key="item.label" type="button" class="ghost-button" :disabled="disabled || composing" @mousedown.prevent @click="openStructure(item)">填写{{ item.label }}</button>
+        <button type="button" class="ghost-button" :disabled="disabled || composing || !selectedEquation" @mousedown.prevent @click="formatSelectedEquation">整理所选公式</button>
+      </div>
+      <div v-if="structure" class="formula-structure-form">
+        <label v-for="(field, index) in structure.fields" :key="field">
+          {{ field }}
+          <input v-model="structureFields[index]" :disabled="disabled" type="text" maxlength="80" @compositionstart="composing = true" @compositionend="composing = false" @change="composing = false" />
+        </label>
+        <p v-if="structureSource" class="message-body" v-html="renderRichText(structureSource)"></p>
+        <p v-else-if="structure.subscript">下标可填多个字符，如 12。手写示例 <code>$x_{12}$</code>。</p>
+        <p v-else>填写各部分，可用字母、数字和运算符。</p>
+        <div class="formula-editor-toolbar">
+          <button type="button" class="primary-button" :disabled="disabled || composing || !structureSource" @click="insertStructure">插入公式</button>
+          <button type="button" class="ghost-button" :disabled="composing" @click="structure = null; focusEditor()">取消</button>
+        </div>
+      </div>
+    </div>
     <div class="formula-editor-columns" :data-active-tab="mobileTab">
       <section id="formula-source-panel" class="formula-editor-source" aria-labelledby="formula-source-label">
-        <div class="formula-structure">
-          <div class="formula-editor-toolbar" aria-label="按结构填写公式">
-            <button v-for="item in structures" :key="item.label" type="button" class="ghost-button" :disabled="disabled || composing" @mousedown.prevent @click="openStructure(item)">填写{{ item.label }}</button>
-            <button type="button" class="ghost-button" :disabled="disabled || composing || !selectedEquation" @mousedown.prevent @click="formatSelectedEquation">整理所选公式</button>
-          </div>
-          <div v-if="structure" class="formula-structure-form">
-            <label v-for="(field, index) in structure.fields" :key="field">
-              {{ field }}
-              <input v-model="structureFields[index]" :disabled="disabled" type="text" maxlength="80" @compositionstart="composing = true" @compositionend="composing = false" @change="composing = false" />
-            </label>
-            <p v-if="structureSource" class="message-body" v-html="renderRichText(structureSource)"></p>
-            <p v-else-if="structure.subscript">下标可填多个字符，如 12。手写示例 <code>$x_{12}$</code>。</p>
-            <p v-else>填写各部分，可用字母、数字和运算符。</p>
-            <div class="formula-editor-toolbar">
-              <button type="button" class="primary-button" :disabled="disabled || composing || !structureSource" @click="insertStructure">插入公式</button>
-              <button type="button" class="ghost-button" :disabled="composing" @click="structure = null; focusEditor()">取消</button>
-            </div>
-          </div>
-        </div>
         <label id="formula-source-label" for="formula-source">Markdown 源码</label>
         <textarea id="formula-source" ref="textarea" v-model="draft" :disabled="disabled" spellcheck="false" placeholder="输入文字和公式，例如：我认为 $F = ma$，但不知道如何确定加速度。" @input="rememberSelection" @select="rememberSelection" @click="rememberSelection" @keyup="rememberSelection" @blur="rememberSelection" @compositionstart="composing = true" @compositionend="endComposition" @change="endComposition" />
       </section>

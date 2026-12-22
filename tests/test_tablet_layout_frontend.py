@@ -123,3 +123,19 @@ def test_chat_stream_preserves_follow_latest_only_on_resize():
     assert "ResizeObserver" in source
     assert "if (heightChanged && followLatest.value)" in source
     assert "if (lastStreamClientHeight > 0 && el.clientHeight !== lastStreamClientHeight)" in source
+
+
+def test_short_viewport_rules_use_js_flags_and_avoid_dvh_or_inset():
+    css = Path("frontend/src/styles.css").read_text()
+    viewport = Path("frontend/src/utils/viewportHeight.ts").read_text()
+
+    assert "root.dataset.shortViewport = String(height <= SHORT_VIEWPORT_MAX_HEIGHT_PX)" in viewport
+    assert "root.dataset.tightViewport = String(height <= TIGHT_VIEWPORT_MAX_HEIGHT_PX)" in viewport
+    assert 'html[data-short-viewport="true"] .student-study-page .chat-controls' in css
+    assert 'html[data-tight-viewport="true"] .student-study-page .chat-controls' in css
+    assert 'html[data-short-viewport="true"] .formula-editor-dialog.el-dialog' in css
+    assert 'html[data-short-viewport="true"] .student-study-page .chat-controls .chat-model-default-tag' in css
+    assert ".chat-model-caret" in css
+    assert "flex: 0 0 auto;" in css[css.index(".chat-model-caret") : css.index("}", css.index(".chat-model-caret"))]
+    assert "100dvh" not in css
+    assert "63dvh" not in css

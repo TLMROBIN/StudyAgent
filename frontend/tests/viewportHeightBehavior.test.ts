@@ -21,17 +21,34 @@ const stop = installViewportHeight(win)
 assert.equal(properties['--app-viewport-height'], '768px')
 assert.equal(root.dataset.androidViewport, 'true')
 assert.equal(root.dataset.keyboardOpen, 'false')
-win.visualViewport.height = 320
+assert.equal(root.dataset.shortViewport, 'false')
+assert.equal(root.dataset.tightViewport, 'false')
+win.visualViewport.height = 405
+visualEvents.get('resize')!()
+assert.equal(root.dataset.compactViewport, 'true')
+assert.equal(root.dataset.shortViewport, 'false')
+assert.equal(root.dataset.tightViewport, 'false')
+win.visualViewport.height = 384
+visualEvents.get('resize')!()
+assert.equal(root.dataset.compactViewport, 'true')
+assert.equal(root.dataset.shortViewport, 'true')
+assert.equal(root.dataset.tightViewport, 'false')
+assert.equal(root.dataset.keyboardOpen, 'true')
+win.visualViewport.height = 250
 win.visualViewport.offsetTop = 100
 visualEvents.get('resize')!()
-assert.equal(properties['--app-viewport-height'], '320px')
+assert.equal(properties['--app-viewport-height'], '250px')
 assert.equal(properties['--app-viewport-offset-top'], '100px')
 assert.equal(root.dataset.compactViewport, 'true')
+assert.equal(root.dataset.shortViewport, 'true')
+assert.equal(root.dataset.tightViewport, 'true')
 assert.equal(root.dataset.keyboardOpen, 'true')
 win.visualViewport.height = 768
 win.visualViewport.offsetTop = 0
 visualEvents.get('resize')!()
 assert.equal(root.dataset.compactViewport, 'false')
+assert.equal(root.dataset.shortViewport, 'false')
+assert.equal(root.dataset.tightViewport, 'false')
 assert.equal(root.dataset.keyboardOpen, 'false')
 // Large-density landscape viewport (e.g. d160: 1106 -> 666) is >= 500px yet still has keyboard open.
 win.innerWidth = 1920

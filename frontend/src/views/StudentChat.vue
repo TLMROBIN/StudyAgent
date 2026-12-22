@@ -3073,16 +3073,17 @@ onMounted(async () => {
             ref="modelPickerTrigger"
             type="button"
             class="ghost-button chat-model-trigger"
+            :class="{ 'chat-model-trigger--problem': Boolean(selectedModelProblem) }"
             aria-haspopup="dialog"
             :aria-expanded="modelPickerOpen"
             :disabled="sending"
-            :title="selectedModel?.name"
+            :title="selectedModel ? `${selectedModel.name} · ${selectedModelQuota}${selectedModelProblem ? ` · ${selectedModelProblem}` : ''}` : undefined"
             @click="openModelPicker"
           >
             <strong>
               <span class="sr-only">答疑模型 · </span>
-              {{ selectedModel?.name || '默认答疑' }}<template v-if="!chosenModel && selectedModel">（默认）</template>
-              <span aria-hidden="true">⌄</span>
+              <span class="chat-model-name">{{ selectedModel?.name || '默认答疑' }}<span v-if="!chosenModel && selectedModel" class="chat-model-default-tag">（默认）</span></span>
+              <span class="chat-model-caret" aria-hidden="true">⌄</span>
             </strong>
             <small>{{ selectedModelQuota }}<template v-if="selectedModelProblem"> · {{ selectedModelProblem }}</template></small>
           </button>
