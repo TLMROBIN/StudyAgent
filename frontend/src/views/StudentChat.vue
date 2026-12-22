@@ -37,13 +37,23 @@ import {
 import { forceLoginRedirect } from '../utils/navigation'
 import {
   createCroppedImageFile,
+  createRotatedImageBlob,
+  defaultCropRect,
+  moveCropRect,
   previewRectToNaturalRect,
+  resizeCropRect,
+  scaleCropRect,
+  type CropHandle,
   type CropRect,
+  type CropRotation,
+  type ImageSize,
 } from '../utils/imageCrop'
 import {
   CHAT_IMAGE_TOO_LARGE_MESSAGE,
   HEIC_EXPORT_MESSAGE,
   INVALID_IMAGE_MESSAGE,
+  MAX_CHAT_IMAGE_BYTES,
+  MAX_CHAT_IMAGE_LONG_EDGE,
   prepareChatImageUpload,
 } from '../utils/chatImageUpload'
 import { collectInlineAssetIds, renderRichText, type InlineRichTextAsset } from '../utils/richText'
@@ -194,9 +204,36 @@ let draftImageLoad = 0
 const cropDialogVisible = ref(false)
 const cropSourceFile = ref<File | null>(null)
 const cropSourceUrl = ref('')
+const cropRotatedUrl = ref('')
+const cropRotation = ref<CropRotation>(0)
+const cropImageReady = ref(false)
+const cropRotating = ref(false)
 const cropSelection = reactive<CropRect>({ x: 0, y: 0, width: 1, height: 1 })
+const cropStageSize = reactive<ImageSize>({ width: 0, height: 0 })
+const cropNaturalSize = reactive<ImageSize>({ width: 0, height: 0 })
 const cropDragging = ref(false)
 const cropApplying = ref(false)
+const cropDisplayUrl = computed(() => cropRotatedUrl.value || cropSourceUrl.value)
+const cropNaturalDimensions = computed(() => {
+  if (!cropImageReady.value || cropStageSize.width <= 0 || cropNaturalSize.width <= 0) {
+    return null
+  }
+  return previewRectToNaturalRect(
+    { ...cropSelection },
+    { width: cropStageSize.width, height: cropStageSize.height },
+    { width: cropNaturalSize.width, height: cropNaturalSize.height },
+  )
+})
+const CROP_HANDLES: ReadonlyArray<{ id: CropHandle; label: string }> = [
+  { id: 'nw', label: '拖动左上角调整裁剪区域' },
+  { id: 'n', label: '拖动上边缘调整裁剪区域' },
+  { id: 'ne', label: '拖动右上角调整裁剪区域' },
+  { id: 'e', label: '拖动右边缘调整裁剪区域' },
+  { id: 'se', label: '拖动右下角调整裁剪区域' },
+  { id: 's', label: '拖动下边缘调整裁剪区域' },
+  { id: 'sw', label: '拖动左下角调整裁剪区域' },
+  { id: 'w', label: '拖动左边缘调整裁剪区域' },
+]
 const previousSubject = ref(form.subject)
 const chatSubjects = ref<ChatSubjectOption[]>([])
 const chatSubjectsLoading = ref(false)
@@ -218,10 +255,13 @@ let modelStatusTimer: ReturnType<typeof window.setInterval> | null = null
 let cropPointerStart: {
   pointerId: number
   mode: 'draw' | 'move' | 'resize'
+  handle?: CropHandle
   x: number
   y: number
   initial: CropRect
 } | null = null
+let cropRotateToken = 0
+let cropResizeObserver: ResizeObserver | null = null
 const localAttachmentUrls = new Set<string>()
 const { assetUrl, assetFailed, markAssetFailed, openAsset, preloadAssets, ensureAssetUrl } = useAuthorizedAssets()
 const authStore = useAuthStore()
@@ -1426,16 +1466,48 @@ function resetPendingImage(options: { preservePreview?: boolean } = {}) {
   if (galleryInputRef.value) {
     galleryInputRef.value.value = ''
   }
+  if (fileInputRef.value) {
+    fileInputRef.value.value = ''
+  }
+}
+
+function disconnectCropResizeObserver() {
+  cropResizeObserver?.disconnect()
+  cropResizeObserver = null
 }
 
 function resetCropDialog() {
+  disconnectCropResizeObserver()
+  cropRotateToken += 1
+  revokeLocalAttachmentUrl(cropRotatedUrl.value)
   revokeLocalAttachmentUrl(cropSourceUrl.value)
   cropDialogVisible.value = false
   cropSourceFile.value = null
   cropSourceUrl.value = ''
+  cropRotatedUrl.value = ''
+  cropRotation.value = 0
+  cropImageReady.value = false
+  cropRotating.value = false
   cropDragging.value = false
   cropApplying.value = false
+  cropStageSize.width = 0
+  cropStageSize.height = 0
+  cropNaturalSize.width = 0
+  cropNaturalSize.height = 0
   cropPointerStart = null
+}
+
+function cancelCropDialog() {
+  if (cropApplying.value) {
+    return
+  }
+  cropDialogVisible.value = false
+}
+
+function handleCropDialogClosed() {
+  if (!cropDialogVisible.value) {
+    resetCropDialog()
+  }
 }
 
 function updatePendingImage(file: File, remember = true, messageId: number | null = null) {
@@ -1469,10 +1541,10 @@ async function handleImageSelection(event: Event) {
   try {
     const prepared = await prepareChatImageUpload(file)
     if (storageKey !== buildDraftStorageKey()) return
-    updatePendingImage(prepared.file)
     prepared.qualityWarnings.forEach((qualityWarning) => {
       ElMessage.warning(qualityWarning)
     })
+    openCropDialog(prepared.file)
   } catch (error) {
     console.error(error)
     ElMessage.error(safeImageFailureMessage(error, '图片处理失败，请重试'))
@@ -1492,17 +1564,109 @@ function openCropDialog(file: File) {
   cropDialogVisible.value = true
 }
 
+function loadImageElement(src: string): Promise<HTMLImageElement> {
+  return new Promise((resolve, reject) => {
+    const image = new Image()
+    image.onload = () => resolve(image)
+    image.onerror = () => reject(new Error('图片裁剪失败，请重试'))
+    image.src = src
+  })
+}
+
 function initializeCropSelection() {
   const image = cropImageRef.value
-  if (!image) {
+  if (!image || image.clientWidth <= 0 || image.clientHeight <= 0 || image.naturalWidth <= 0 || image.naturalHeight <= 0) {
     return
   }
-  const width = image.clientWidth
-  const height = image.clientHeight
-  cropSelection.width = Math.max(1, Math.round(width))
-  cropSelection.height = Math.max(1, Math.round(height))
-  cropSelection.x = 0
-  cropSelection.y = 0
+  const width = Math.max(1, Math.round(image.clientWidth))
+  const height = Math.max(1, Math.round(image.clientHeight))
+  cropStageSize.width = width
+  cropStageSize.height = height
+  cropNaturalSize.width = image.naturalWidth
+  cropNaturalSize.height = image.naturalHeight
+  const initial = defaultCropRect({ width, height })
+  cropSelection.x = initial.x
+  cropSelection.y = initial.y
+  cropSelection.width = initial.width
+  cropSelection.height = initial.height
+  cropImageReady.value = true
+  observeCropImageResize(image)
+}
+
+function observeCropImageResize(image: HTMLImageElement) {
+  disconnectCropResizeObserver()
+  if (typeof ResizeObserver === 'undefined') {
+    return
+  }
+  cropResizeObserver = new ResizeObserver(() => {
+    const target = cropImageRef.value
+    if (!target || !cropImageReady.value || cropPointerStart) {
+      return
+    }
+    const nextWidth = Math.max(1, Math.round(target.clientWidth))
+    const nextHeight = Math.max(1, Math.round(target.clientHeight))
+    if (nextWidth === cropStageSize.width && nextHeight === cropStageSize.height) {
+      return
+    }
+    const scaled = scaleCropRect(
+      { ...cropSelection },
+      { width: cropStageSize.width, height: cropStageSize.height },
+      { width: nextWidth, height: nextHeight },
+    )
+    cropStageSize.width = nextWidth
+    cropStageSize.height = nextHeight
+    cropSelection.x = scaled.x
+    cropSelection.y = scaled.y
+    cropSelection.width = scaled.width
+    cropSelection.height = scaled.height
+  })
+  cropResizeObserver.observe(image)
+}
+
+function resetCropSelection() {
+  if (cropApplying.value || cropRotating.value) {
+    return
+  }
+  initializeCropSelection()
+}
+
+async function rotateCropImage() {
+  if (!cropSourceUrl.value || !cropSourceFile.value || cropApplying.value || cropRotating.value) {
+    return
+  }
+  const nextRotation = ((cropRotation.value + 90) % 360) as CropRotation
+  const token = ++cropRotateToken
+  cropRotating.value = true
+  cropImageReady.value = false
+  try {
+    if (nextRotation === 0) {
+      revokeLocalAttachmentUrl(cropRotatedUrl.value)
+      cropRotatedUrl.value = ''
+      cropRotation.value = 0
+      return
+    }
+    const sourceImage = await loadImageElement(cropSourceUrl.value)
+    if (token !== cropRotateToken) {
+      return
+    }
+    const mimeType = cropSourceFile.value.type === 'image/png' ? 'image/png' : 'image/jpeg'
+    const rotatedBlob = await createRotatedImageBlob(sourceImage, nextRotation, mimeType)
+    if (token !== cropRotateToken) {
+      return
+    }
+    const nextUrl = URL.createObjectURL(rotatedBlob)
+    revokeLocalAttachmentUrl(cropRotatedUrl.value)
+    cropRotatedUrl.value = nextUrl
+    cropRotation.value = nextRotation
+  } catch (error) {
+    console.error(error)
+    cropImageReady.value = Boolean(cropImageRef.value?.naturalWidth)
+    ElMessage.error(safeImageFailureMessage(error, '图片裁剪失败，请重试'))
+  } finally {
+    if (token === cropRotateToken) {
+      cropRotating.value = false
+    }
+  }
 }
 
 function cropSelectionStyle() {
@@ -1526,18 +1690,23 @@ function cropPointerPosition(event: PointerEvent) {
   }
 }
 
-function clampPreviewCrop(rect: CropRect): CropRect {
+function cropBounds(): ImageSize {
   const image = cropImageRef.value
-  if (!image) {
-    return rect
+  return {
+    width: Math.max(1, Math.round(image?.clientWidth || cropStageSize.width || 1)),
+    height: Math.max(1, Math.round(image?.clientHeight || cropStageSize.height || 1)),
   }
-  const x = Math.max(0, Math.min(rect.x, image.clientWidth - 1))
-  const y = Math.max(0, Math.min(rect.y, image.clientHeight - 1))
+}
+
+function clampPreviewCrop(rect: CropRect): CropRect {
+  const bounds = cropBounds()
+  const x = Math.max(0, Math.min(rect.x, bounds.width - 1))
+  const y = Math.max(0, Math.min(rect.y, bounds.height - 1))
   return {
     x,
     y,
-    width: Math.max(1, Math.min(rect.width, image.clientWidth - x)),
-    height: Math.max(1, Math.min(rect.height, image.clientHeight - y)),
+    width: Math.max(1, Math.min(rect.width, bounds.width - x)),
+    height: Math.max(1, Math.min(rect.height, bounds.height - y)),
   }
 }
 
@@ -1549,10 +1718,44 @@ function setCropSelection(rect: CropRect) {
   cropSelection.height = Math.round(next.height)
 }
 
+function shouldIgnoreCropPointer(event: PointerEvent): boolean {
+  if (cropApplying.value || cropRotating.value || !cropImageReady.value) {
+    return true
+  }
+  if (event.pointerType === 'mouse' && event.button !== 0) {
+    return true
+  }
+  if (cropPointerStart && cropPointerStart.pointerId !== event.pointerId) {
+    return true
+  }
+  return false
+}
+
+function captureCropPointer(pointerId: number) {
+  try {
+    cropStageRef.value?.setPointerCapture(pointerId)
+  } catch {
+    // Older WebViews or synthetic events may reject pointer capture.
+  }
+}
+
+function releaseCropPointer(pointerId: number) {
+  try {
+    if (cropStageRef.value?.hasPointerCapture?.(pointerId)) {
+      cropStageRef.value.releasePointerCapture(pointerId)
+    } else {
+      cropStageRef.value?.releasePointerCapture(pointerId)
+    }
+  } catch {
+    // Ignore release errors when pointer capture was not active.
+  }
+}
+
 function startCropDraw(event: PointerEvent) {
-  if (cropApplying.value) {
+  if (shouldIgnoreCropPointer(event)) {
     return
   }
+  event.preventDefault()
   const point = cropPointerPosition(event)
   cropPointerStart = {
     pointerId: event.pointerId,
@@ -1563,10 +1766,14 @@ function startCropDraw(event: PointerEvent) {
   }
   cropDragging.value = true
   setCropSelection({ x: point.x, y: point.y, width: 1, height: 1 })
-  cropStageRef.value?.setPointerCapture(event.pointerId)
+  captureCropPointer(event.pointerId)
 }
 
 function startCropMove(event: PointerEvent) {
+  if (shouldIgnoreCropPointer(event)) {
+    return
+  }
+  event.preventDefault()
   event.stopPropagation()
   const point = cropPointerPosition(event)
   cropPointerStart = {
@@ -1577,29 +1784,35 @@ function startCropMove(event: PointerEvent) {
     initial: { ...cropSelection },
   }
   cropDragging.value = true
-  cropStageRef.value?.setPointerCapture(event.pointerId)
+  captureCropPointer(event.pointerId)
 }
 
-function startCropResize(event: PointerEvent) {
+function startCropResize(event: PointerEvent, handle: CropHandle) {
+  if (shouldIgnoreCropPointer(event)) {
+    return
+  }
+  event.preventDefault()
   event.stopPropagation()
   const point = cropPointerPosition(event)
   cropPointerStart = {
     pointerId: event.pointerId,
     mode: 'resize',
+    handle,
     x: point.x,
     y: point.y,
     initial: { ...cropSelection },
   }
   cropDragging.value = true
-  cropStageRef.value?.setPointerCapture(event.pointerId)
+  captureCropPointer(event.pointerId)
 }
 
 function updateCropSelection(event: PointerEvent) {
-  if (!cropPointerStart) {
+  if (!cropPointerStart || cropPointerStart.pointerId !== event.pointerId) {
     return
   }
   const point = cropPointerPosition(event)
   const start = cropPointerStart
+  const bounds = cropBounds()
   if (start.mode === 'draw') {
     const x = Math.min(start.x, point.x)
     const y = Math.min(start.y, point.y)
@@ -1612,50 +1825,72 @@ function updateCropSelection(event: PointerEvent) {
     return
   }
   if (start.mode === 'move') {
-    const image = cropImageRef.value
-    const maxX = image ? Math.max(0, image.clientWidth - start.initial.width) : start.initial.x
-    const maxY = image ? Math.max(0, image.clientHeight - start.initial.height) : start.initial.y
-    setCropSelection({
-      x: Math.max(0, Math.min(start.initial.x + point.x - start.x, maxX)),
-      y: Math.max(0, Math.min(start.initial.y + point.y - start.y, maxY)),
-      width: start.initial.width,
-      height: start.initial.height,
-    })
+    setCropSelection(moveCropRect(start.initial, point.x - start.x, point.y - start.y, bounds))
     return
   }
-  setCropSelection({
-    x: start.initial.x,
-    y: start.initial.y,
-    width: start.initial.width + point.x - start.x,
-    height: start.initial.height + point.y - start.y,
-  })
+  setCropSelection(
+    resizeCropRect(start.initial, start.handle || 'se', point.x - start.x, point.y - start.y, bounds),
+  )
 }
 
 function endCropInteraction(event: PointerEvent) {
-  if (!cropPointerStart) {
+  if (!cropPointerStart || cropPointerStart.pointerId !== event.pointerId) {
     return
   }
-  cropStageRef.value?.releasePointerCapture(cropPointerStart.pointerId)
+  const finished = cropPointerStart
+  releaseCropPointer(finished.pointerId)
   cropPointerStart = null
   cropDragging.value = false
-  if (cropSelection.width < 12 || cropSelection.height < 12) {
-    initializeCropSelection()
+  if (finished.mode === 'draw' && (cropSelection.width < 20 || cropSelection.height < 20)) {
+    setCropSelection(finished.initial)
   }
   event.stopPropagation()
 }
 
-function useOriginalCropSource() {
-  if (!cropSourceFile.value) {
+async function useOriginalCropSource() {
+  if (!cropDialogVisible.value || !cropSourceFile.value || cropApplying.value || cropRotating.value) {
     return
   }
-  updatePendingImage(cropSourceFile.value)
-  resetCropDialog()
+  if (cropRotation.value === 0) {
+    updatePendingImage(cropSourceFile.value)
+    cropDialogVisible.value = false
+    return
+  }
+  const image = cropImageRef.value
+  if (!image || !cropImageReady.value) {
+    updatePendingImage(cropSourceFile.value)
+    cropDialogVisible.value = false
+    return
+  }
+  cropApplying.value = true
+  try {
+    const rotatedFile = await createCroppedImageFile(
+      cropSourceFile.value,
+      image,
+      { x: 0, y: 0, width: image.naturalWidth, height: image.naturalHeight },
+      {
+        maxLongEdge: MAX_CHAT_IMAGE_LONG_EDGE,
+        maxBytes: MAX_CHAT_IMAGE_BYTES,
+        suffix: 'rotated',
+      },
+    )
+    updatePendingImage(rotatedFile)
+    cropDialogVisible.value = false
+    ElMessage.success('已按旋转后的原图准备上传')
+  } catch (error) {
+    console.error(error)
+    ElMessage.error(safeImageFailureMessage(error, '图片裁剪失败，请重试'))
+    cropApplying.value = false
+  }
 }
 
 async function applyImageCrop() {
+  if (!cropDialogVisible.value || cropApplying.value || cropRotating.value) {
+    return
+  }
   const file = cropSourceFile.value
   const image = cropImageRef.value
-  if (!file || !image) {
+  if (!file || !image || !cropImageReady.value) {
     return
   }
   cropApplying.value = true
@@ -1665,9 +1900,12 @@ async function applyImageCrop() {
       { width: image.clientWidth, height: image.clientHeight },
       { width: image.naturalWidth, height: image.naturalHeight },
     )
-    const croppedFile = await createCroppedImageFile(file, image, naturalRect)
+    const croppedFile = await createCroppedImageFile(file, image, naturalRect, {
+      maxLongEdge: MAX_CHAT_IMAGE_LONG_EDGE,
+      maxBytes: MAX_CHAT_IMAGE_BYTES,
+    })
     updatePendingImage(croppedFile)
-    resetCropDialog()
+    cropDialogVisible.value = false
     ElMessage.success('已裁剪图片，将上传选中区域')
   } catch (error) {
     console.error(error)
@@ -2807,6 +3045,13 @@ onMounted(async () => {
               >
                 <img :src="pendingImagePreviewUrl" alt="" />
               </button>
+              <button
+                type="button"
+                class="ghost-button"
+                aria-label="裁剪待发送题图"
+                :disabled="sending || composerLocked || !pendingImageFile"
+                @click="pendingImageFile && openCropDialog(pendingImageFile)"
+              >裁剪</button>
               <button type="button" class="ghost-button" aria-label="移除待发送题图" :disabled="sending || composerLocked" @click="removePendingImage">移除</button>
             </div>
             <el-dropdown :disabled="sending || composerLocked" trigger="click" placement="top-start">
@@ -3197,48 +3442,95 @@ onMounted(async () => {
     <el-dialog
       v-model="cropDialogVisible"
       class="image-crop-dialog"
-      title="裁剪上传区域"
-      width="min(92vw, 760px)"
+      title="框选有效题目范围"
+      width="min(94vw, 860px)"
+      align-center
+      append-to-body
       :close-on-click-modal="false"
-      @closed="resetCropDialog"
+      :close-on-press-escape="!cropApplying"
+      :show-close="!cropApplying"
+      @closed="handleCropDialogClosed"
     >
       <div class="image-cropper">
-        <div
-          ref="cropStageRef"
-          class="image-cropper__stage"
-          :class="{ 'image-cropper__stage--dragging': cropDragging }"
-          @pointerdown="startCropDraw"
-          @pointermove="updateCropSelection"
-          @pointerup="endCropInteraction"
-          @pointercancel="endCropInteraction"
-        >
-          <img
-            v-if="cropSourceUrl"
-            ref="cropImageRef"
-            :src="cropSourceUrl"
-            alt="待裁剪图片"
-            draggable="false"
-            @load="initializeCropSelection"
-          />
-          <div
-            v-if="cropSourceUrl"
-            class="image-cropper__selection"
-            :style="cropSelectionStyle()"
-            @pointerdown="startCropMove"
-          >
-            <span class="image-cropper__handle" @pointerdown="startCropResize"></span>
+        <div class="image-cropper__toolbar">
+          <div class="image-cropper__meta">
+            <span v-if="cropNaturalDimensions">
+              已选范围：<strong>{{ cropNaturalDimensions.width }} × {{ cropNaturalDimensions.height }} px</strong>
+            </span>
+            <span v-else>正在加载图片…</span>
+            <span v-if="cropRotation !== 0" class="image-cropper__badge">已旋转 {{ cropRotation }}°</span>
+          </div>
+          <div class="image-cropper__tools">
+            <button
+              type="button"
+              class="ghost-button image-cropper__tool-btn"
+              :disabled="cropApplying || cropRotating || !cropSourceUrl"
+              @click="rotateCropImage"
+            >
+              {{ cropRotating ? '旋转中...' : '旋转 90°' }}
+            </button>
+            <button
+              type="button"
+              class="ghost-button image-cropper__tool-btn"
+              :disabled="cropApplying || cropRotating || !cropImageReady"
+              @click="resetCropSelection"
+            >
+              重置选区
+            </button>
           </div>
         </div>
-        <p class="panel-subcopy">
-          拖动图片重新框选题目区域；拖动选框可移动，拖动右下角可调整大小。
+        <div class="image-cropper__viewport">
+          <div
+            ref="cropStageRef"
+            class="image-cropper__stage"
+            :class="{ 'image-cropper__stage--dragging': cropDragging }"
+            @pointerdown="startCropDraw"
+            @pointermove="updateCropSelection"
+            @pointerup="endCropInteraction"
+            @pointercancel="endCropInteraction"
+          >
+            <img
+              v-if="cropDisplayUrl"
+              :key="`${cropSourceUrl}-${cropRotation}`"
+              ref="cropImageRef"
+              :src="cropDisplayUrl"
+              alt="待裁剪题目图片"
+              draggable="false"
+              @load="initializeCropSelection"
+            />
+            <div v-if="cropDisplayUrl && cropImageReady" class="image-cropper__mask" aria-hidden="true">
+              <div class="image-cropper__mask-window" :style="cropSelectionStyle()"></div>
+            </div>
+            <div
+              v-if="cropDisplayUrl && cropImageReady"
+              class="image-cropper__selection"
+              :style="cropSelectionStyle()"
+              @pointerdown="startCropMove"
+            >
+              <span class="image-cropper__grid" aria-hidden="true"></span>
+              <button
+                v-for="handle in CROP_HANDLES"
+                :key="handle.id"
+                type="button"
+                class="image-cropper__handle"
+                :class="`image-cropper__handle--${handle.id}`"
+                :data-crop-handle="handle.id"
+                :aria-label="handle.label"
+                @pointerdown="startCropResize($event, handle.id)"
+              ></button>
+            </div>
+          </div>
+        </div>
+        <p class="image-cropper__hint">
+          拖动四角或四边调整题目范围，拖动框内可平移，或在空白处重新框选；也可直接点击「使用原图」。
         </p>
       </div>
       <template #footer>
-        <div class="row-actions">
-          <button class="ghost-button" :disabled="cropApplying" @click="resetCropDialog">取消</button>
-          <button class="ghost-button" :disabled="cropApplying" @click="useOriginalCropSource">上传原图</button>
-          <button class="primary-button" :disabled="cropApplying" @click="applyImageCrop">
-            {{ cropApplying ? '裁剪中...' : '使用裁剪区域' }}
+        <div class="image-crop-dialog__footer">
+          <button type="button" class="ghost-button" :disabled="cropApplying || cropRotating" @click="cancelCropDialog">取消</button>
+          <button type="button" class="ghost-button" :disabled="cropApplying || cropRotating || !cropSourceFile" @click="useOriginalCropSource">使用原图</button>
+          <button type="button" class="primary-button" :disabled="cropApplying || cropRotating || !cropImageReady" @click="applyImageCrop">
+            {{ cropApplying ? '裁剪中...' : '确认裁剪' }}
           </button>
         </div>
       </template>

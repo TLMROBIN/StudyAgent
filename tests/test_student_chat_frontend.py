@@ -19,27 +19,33 @@ def test_student_chat_renders_and_sends_suggested_replies():
     assert "@click=\"sendSuggestedReply(reply)\"" in source
 
 
-def test_student_chat_uses_selected_image_without_opening_crop_dialog_by_default():
+def test_student_chat_opens_crop_dialog_automatically_after_selecting_image():
     source = Path("frontend/src/views/StudentChat.vue").read_text()
-    start = source.index("function handleImageSelection")
+    start = source.index("async function handleImageSelection")
     end = source.index("function removePendingImage", start)
     selection_handler = source[start:end]
 
-    assert "updatePendingImage(prepared.file)" in selection_handler
-    assert "openCropDialog(file)" not in selection_handler
+    assert "if (input) input.value = ''" in selection_handler
+    assert "prepareChatImageUpload(file)" in selection_handler
+    assert "openCropDialog(prepared.file)" in selection_handler
+    assert "updatePendingImage(prepared.file)" not in selection_handler
 
 
-def test_student_chat_initial_crop_selection_covers_full_image():
+def test_student_chat_initial_crop_selection_uses_default_crop_rect_and_eight_handles():
     source = Path("frontend/src/views/StudentChat.vue").read_text()
     start = source.index("function initializeCropSelection")
-    end = source.index("function cropSelectionStyle", start)
+    end = source.index("function observeCropImageResize", start)
     crop_initializer = source[start:end]
 
-    assert "* 0.82" not in crop_initializer
-    assert "cropSelection.x = 0" in crop_initializer
-    assert "cropSelection.y = 0" in crop_initializer
-    assert "cropSelection.width = Math.max(1, Math.round(width))" in crop_initializer
-    assert "cropSelection.height = Math.max(1, Math.round(height))" in crop_initializer
+    assert "defaultCropRect({ width, height })" in crop_initializer
+    assert "cropImageReady.value = true" in crop_initializer
+    for handle in ("'nw'", "'n'", "'ne'", "'e'", "'se'", "'s'", "'sw'", "'w'"):
+        assert handle in source
+    assert "框选有效题目范围" in source
+    assert "确认裁剪" in source
+    assert "使用原图" in source
+    assert "重置选区" in source
+    assert "旋转 90°" in source
 
 
 def test_student_chat_prepares_selected_images_before_upload():
@@ -49,7 +55,7 @@ def test_student_chat_prepares_selected_images_before_upload():
     selection_handler = source[start:end]
 
     assert "prepareChatImageUpload(file)" in selection_handler
-    assert "updatePendingImage(prepared.file)" in selection_handler
+    assert "openCropDialog(prepared.file)" in selection_handler
     assert "qualityWarnings" in selection_handler
     assert "ElMessage.error" in selection_handler
 
