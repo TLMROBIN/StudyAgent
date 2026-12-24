@@ -25,6 +25,11 @@ def test_output_validator_practice_exemption_skips_direct_answer_only():
     assert direct.allowed
     assert not mixed.allowed
     assert mixed.issues == ["mixed_refusal"]
+    assert filter_service.validate_answer(filter_service.refusal_text).allowed
+    mixed_current = filter_service.validate_answer(
+        f"{filter_service.refusal_text}最终答案是 B。", skip_direct_answer=True,
+    )
+    assert mixed_current.issues == ["mixed_refusal"]
 
 
 def test_output_validator_default_behavior_still_blocks_direct_answer():

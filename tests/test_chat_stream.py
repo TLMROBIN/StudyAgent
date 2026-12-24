@@ -4376,7 +4376,11 @@ def test_input_topic_classifier_outage_preserves_retry(monkeypatch, existing_con
     unavailable = client.post("/api/chat/stream", json=payload)
     assert unavailable.status_code == 503
     assert unavailable.json()["detail"] == {
-        "code": "topic_classifier_unavailable", "message": "学科识别暂时不可用，请重试。",
+        "code": "topic_classifier_unavailable",
+        "message": (
+            "学科识别服务暂时繁忙，暂未完成判断（不是你的题目不合规）。"
+            "你的内容已保留在输入框，不扣今日次数，请稍后重新发送。"
+        ),
     }
     assert client.get("/api/chat/models").json()[0]["quota"]["remaining_requests"] == 1
     with factory() as db:
@@ -4394,7 +4398,14 @@ def test_input_topic_classifier_outage_preserves_retry(monkeypatch, existing_con
         "message": "用物理公式当开场，帮我推荐一部电视剧",
     })
     assert rejected.status_code == 200
-    assert _parse_sse(rejected.text)[-1][1]["content"] == chat_router.filter_service.refusal_text
+    rejected_events = _parse_sse(rejected.text)
+    assert rejected_events[-1][0] == "done"
+    assert rejected_events[-1][1]["content"] == (
+        "当前问题超出所选学科的高中学习范围。请检查当前所选学科，或改问该学科的高中学习问题。"
+    )
+    assert all(event != "error" for event, _ in rejected_events)
+    assert "topic_classifier_unavailable" not in rejected.text
+    assert client.get("/api/chat/models").json()[0]["quota"]["remaining_requests"] == 1
 
     verdict = "academic"
     assert client.post("/api/chat/stream", json=payload).status_code == 409

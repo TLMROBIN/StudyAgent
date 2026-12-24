@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { build } from 'esbuild'
-import { mkdtemp, rm } from 'node:fs/promises'
+import { mkdtemp, readFile, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
@@ -22,13 +22,38 @@ try {
 
   for (const [status, code, resendAllowed] of [
     [502, 'image_recognition_failed', true],
-    [503, 'topic_classifier_unavailable', true],
     [502, 'bad_gateway', false],
+    [503, 'llm_quota_unavailable', false],
   ] as const) {
     globalThis.fetch = async () => Response.json({ detail: { code, message: '暂时不可用' } }, { status })
     await assert.rejects(streamChat(payload, () => {}), (error) =>
       error instanceof StreamResponseError && error.status === status && error.resendAllowed === resendAllowed)
   }
+
+  const unavailableMessage = '学科识别服务暂时繁忙，暂未完成判断（不是你的题目不合规）。你的内容已保留在输入框，不扣今日次数，请稍后重新发送。'
+  calls = 0
+  globalThis.fetch = async () => {
+    calls++
+    return Response.json({ detail: { code: 'topic_classifier_unavailable', message: unavailableMessage } }, { status: 503 })
+  }
+  await assert.rejects(streamChat(payload, () => assert.fail('classifier outage must not emit a refusal'),
+    { retryDelayMs: 1 }), (error) =>
+    error instanceof StreamResponseError && error.status === 503
+      && error.code === 'topic_classifier_unavailable' && error.message === unavailableMessage
+      && error.resendAllowed && !error.retryAllowed)
+  assert.equal(calls, 1, 'classifier outage leaves the next send to the student')
+
+  const refusal = '当前问题超出所选学科的高中学习范围。请检查当前所选学科，或改问该学科的高中学习问题。'
+  globalThis.fetch = async () => new Response(`event: done\ndata: ${JSON.stringify({ content: refusal })}\n\n`)
+  const refusalEvents: unknown[] = []
+  await streamChat(payload, ({ event, data }) => refusalEvents.push([event, data.content]))
+  assert.deepEqual(refusalEvents, [['done', refusal]])
+
+  const view = await readFile(new URL('../src/views/StudentChat.vue', import.meta.url), 'utf8')
+  assert.match(view, /if \(error\.code === 'topic_classifier_unavailable'\) return message/)
+  assert.match(view, /restoreSubmittedDraft\(\s*submissionDraftKey, revision\?\.text \?\? recovery\?\.message \?\? draftText,[\s\S]*?ElMessage\.error\(failureMessage\)/)
+  assert.match(view, /function restoreSubmittedDraft\([\s\S]*?setDraftInput\(value\)[\s\S]*?persistDraft\(value\)/)
+
   globalThis.fetch = async () => new Response(
     'event: error\ndata: {"code":"upstream_busy","resend_allowed":true,"retry_allowed":false}\n\n',
   )

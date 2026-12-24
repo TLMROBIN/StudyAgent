@@ -224,6 +224,7 @@ class SuggestedReplyService:
             return False
         blocked_prefixes = (
             filter_service.refusal_text,
+            filter_service.legacy_refusal_text,
             "已记录到",
             "已加入英语词汇 DNA",
             "已存入语文素材库",

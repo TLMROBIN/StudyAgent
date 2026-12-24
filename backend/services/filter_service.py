@@ -40,7 +40,8 @@ class OutputValidation:
 
 
 class FilterService:
-    refusal_text = "抱歉，我只能解答高中学科相关问题，请重新提问。"
+    refusal_text = "当前问题超出所选学科的高中学习范围。请检查当前所选学科，或改问该学科的高中学习问题。"
+    legacy_refusal_text = "抱歉，我只能解答高中学科相关问题，请重新提问。"
     image_uncertainty_text = "这张图片我看得不太清，理解可能有误。请你帮我核对一下。"
 
     def __init__(self, engine: FilterRuleEngine | None = None) -> None:
@@ -182,7 +183,9 @@ class FilterService:
                     issues.append("direct_answer_detected")
                     break
         # 结构性校验（拒答文案与正文混排），依赖长度组合判断，保留在代码内
-        if "抱歉，我只能解答高中学科相关问题" in answer and len(answer) > 30:
+        if ("抱歉，我只能解答高中学科相关问题" in answer and len(answer) > 30) or (
+            self.refusal_text in answer and answer.strip() != self.refusal_text
+        ):
             issues.append("mixed_refusal")
         return OutputValidation(allowed=not issues, issues=issues, rule_id=rule_id)
 

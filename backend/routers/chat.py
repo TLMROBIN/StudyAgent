@@ -732,7 +732,9 @@ async def _check_contextual_topic(
 
     after_block = latest_user is not None and latest_user.delivery_status == BLOCKED_DELIVERY_STATUS
     previous_prompt = ""
-    if assistant is not None and filter_service.refusal_text not in assistant.content:
+    if assistant is not None and not any(
+        text in assistant.content for text in (filter_service.refusal_text, filter_service.legacy_refusal_text)
+    ):
         previous_prompt = assistant.content
     # Reuse the existing short-turn detector to choose contextual review only.
     # A fixed reply can skip review only directly after a verified topic and a tutor question.
@@ -3068,7 +3070,13 @@ async def _stream_chat(
             request_replay_service.forget(user_id=current_user.id, request_id=payload.request_id)
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail={"code": "topic_classifier_unavailable", "message": "学科识别暂时不可用，请重试。"},
+            detail={
+                "code": "topic_classifier_unavailable",
+                "message": (
+                    "学科识别服务暂时繁忙，暂未完成判断（不是你的题目不合规）。"
+                    "你的内容已保留在输入框，不扣今日次数，请稍后重新发送。"
+                ),
+            },
         )
     if not decision.allowed:
         bypassed_role = role_snapshot.bypassed()
