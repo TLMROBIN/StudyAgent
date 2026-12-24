@@ -139,15 +139,3 @@ def test_short_viewport_rules_use_js_flags_and_avoid_dvh_or_inset():
     assert "flex: 0 0 auto;" in css[css.index(".chat-model-caret") : css.index("}", css.index(".chat-model-caret"))]
     assert "100dvh" not in css
     assert "63dvh" not in css
-
-
-def test_github_cocreate_text_is_hidden_in_short_and_tight_viewports():
-    css = Path("frontend/src/styles.css").read_text()
-
-    for selector in (
-        'html[data-short-viewport="true"] .study-bottom-meta',
-        'html[data-tight-viewport="true"] .study-bottom-meta',
-        'html[data-short-viewport="true"] .github-repo-text',
-        'html[data-tight-viewport="true"] .github-repo-text',
-    ):
-        assert selector in css

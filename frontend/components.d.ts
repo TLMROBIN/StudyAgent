@@ -39,7 +39,6 @@ declare module 'vue' {
     ElUpload: typeof import('element-plus/es')['ElUpload']
     FeedbackImages: typeof import('./src/components/FeedbackImages.vue')['default']
     FormulaEditor: typeof import('./src/components/FormulaEditor.vue')['default']
-    GitHubRepoText: typeof import('./src/components/GitHubRepoText.vue')['default']
     MetricTile: typeof import('./src/components/MetricTile.vue')['default']
     QuickGuideModal: typeof import('./src/components/QuickGuideModal.vue')['default']
     RouterLink: typeof import('vue-router')['RouterLink']

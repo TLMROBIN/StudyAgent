@@ -1,7 +1,6 @@
 <script setup lang="ts">
 import { onMounted, ref } from 'vue'
 
-import GitHubRepoText from '../components/GitHubRepoText.vue'
 import { fetchOidcLoginEnabled } from '../utils/oidc'
 
 const oidcLoginEnabled = ref(false)
@@ -28,10 +27,7 @@ function loginWithSso() {
         <li>支持多轮追问与类似练习，可按知识点、年级和难度匹配题目。</li>
         <li>面向平板设备设计，支持校内局域网部署。</li>
       </ul>
-      <div class="login-hero-meta">
-        <p class="login-note login-note--hero">目前仅具备物理知识库与题库，其他学科等待完善中</p>
-        <GitHubRepoText tone="dark" />
-      </div>
+      <p class="login-note login-note--hero">目前仅具备物理知识库与题库，其他学科等待完善中</p>
     </div>
     <div class="login-card">
       <div class="login-card-head">
