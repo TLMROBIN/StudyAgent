@@ -6,6 +6,7 @@ import { useRouter } from 'vue-router'
 import { rememberConversation, recalledConversation } from '../utils/chatSession'
 
 import FormulaEditor from '../components/FormulaEditor.vue'
+import GitHubRepoText from '../components/GitHubRepoText.vue'
 import { readFormulaSelection, type FormulaSelection } from '../utils/formulaEditor'
 
 import { useAuthorizedAssets } from '../composables/useAuthorizedAssets'
@@ -3117,6 +3118,12 @@ onMounted(async () => {
         </p>
         <p class="sr-only" aria-live="polite" aria-atomic="true">{{ screenReaderAnnouncement }}</p>
       </div>
+      <footer class="study-bottom-meta" aria-label="系统信息与仓库共创入口">
+        <span class="study-bottom-meta__info">
+          {{ selectedSubject ? `${selectedSubject.name} · ${subjectCapabilityLabel(selectedSubject)}` : 'StudyAgent' }} · 仅作思路引导
+        </span>
+        <GitHubRepoText tone="light" />
+      </footer>
 
       <el-dialog
         v-model="modelPickerOpen"
