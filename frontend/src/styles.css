@@ -2953,8 +2953,8 @@ html[data-android-viewport="true"][data-compact-viewport="true"] {
   min-height: 0;
   gap: 6px;
   /* Keep a plain calc fallback for WebViews without CSS max()/env(). */
-  padding: 8px 20px calc(16px + var(--student-system-bar-clearance, 0px));
-  padding-bottom: max(calc(16px + var(--student-system-bar-clearance, 0px)), env(safe-area-inset-bottom, 0px));
+  padding: 8px 20px calc(10px + var(--student-system-bar-clearance, 0px));
+  padding-bottom: max(calc(10px + var(--student-system-bar-clearance, 0px)), env(safe-area-inset-bottom, 0px));
   border-radius: 0;
   box-shadow: none;
 }
@@ -4717,6 +4717,92 @@ html[data-compact-viewport="true"] .formula-editor-dialog .el-dialog__body {
 html[data-compact-viewport="true"] .formula-editor-dialog .formula-editor-toolbar {
   max-height: 52px;
   overflow-y: auto;
+}
+
+/* Keep repository information compact and hide it in short keyboard viewports. */
+.github-repo-text {
+  display: inline-flex;
+  align-items: center;
+  max-width: 100%;
+  min-width: 0;
+  font-size: 11.5px;
+  line-height: 1.35;
+  user-select: text;
+}
+
+.github-repo-text__icon {
+  flex: 0 0 auto;
+  margin-right: 5px;
+}
+
+.github-repo-text__address {
+  overflow-wrap: anywhere;
+}
+
+.github-repo-text--light {
+  color: var(--muted);
+}
+
+.github-repo-text--dark {
+  color: #b7c8c0;
+}
+
+.login-hero-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  margin-top: -6px;
+}
+
+.login-hero-meta > .login-note--hero {
+  flex: 1 1 148px;
+  min-width: 0;
+  margin: 6px 12px 0 0;
+  padding: 9px 12px;
+  font-size: 13px;
+}
+
+.login-hero-meta > .github-repo-text {
+  margin-top: 6px;
+}
+
+.study-bottom-meta {
+  flex: 0 0 auto;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  padding-top: 4px;
+  border-top: 1px solid rgba(24, 33, 47, 0.08);
+  color: var(--muted);
+  font-size: 11.5px;
+  line-height: 1.35;
+}
+
+.study-bottom-meta__info {
+  min-width: 0;
+  margin-right: 12px;
+}
+
+@media (max-width: 640px) {
+  .study-bottom-meta__info {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+}
+
+html[data-short-viewport="true"] .study-bottom-meta,
+html[data-tight-viewport="true"] .study-bottom-meta,
+html[data-short-viewport="true"] .github-repo-text,
+html[data-tight-viewport="true"] .github-repo-text {
+  display: none;
+}
+
+html[data-short-viewport="true"] .login-hero-meta > .login-note--hero,
+html[data-tight-viewport="true"] .login-hero-meta > .login-note--hero {
+  margin-right: 0;
 }
 html[data-compact-viewport="true"] .formula-editor-dialog .el-dialog__footer {
   padding-top: 8px;
