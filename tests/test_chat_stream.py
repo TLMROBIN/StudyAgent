@@ -4666,16 +4666,111 @@ def test_math_followup_repairs_blocked_reply_in_context(monkeypatch, question, p
         assert db.scalar(select(Message.content).where(Message.conversation_id == cid).order_by(Message.id.desc())) == expected
 
 
-def test_math_followup_rejects_second_leak(monkeypatch):
-    async def unsafe(*args, **kwargs):
+@pytest.mark.parametrize(("response", "stage", "reason"), [
+    (TimeoutError(), "completion", "timeout"),
+    (chat_router.LLMCallError("模拟私密正文", code="upstream_busy"), "completion", "upstream_busy"),
+    ("<mode>guide</mode>", "response", "no_visible_content"),
+    ("<learning_summary>模拟私密正文", "response", "invalid_structure"),
+    ("最终答案是 42。", "validation", "safety_rejected"),
+])
+def test_math_followup_reports_repair_failure(monkeypatch, response, stage, reason):
+    warnings = []
+    monkeypatch.setattr(chat_router.logger, "warning", lambda message, *args: warnings.append(message % args))
+
+    async def completion(*args, **kwargs):
+        assert kwargs["raise_on_provider_failure"]
+        if isinstance(response, Exception):
+            raise response
+        return response
+
+    monkeypatch.setattr(chat_router.llm_service, "complete_response", completion)
+    with pytest.raises(chat_router.LLMCallError) as error:
+        asyncio.run(chat_router._repair_math_followup(
+            [{"role": "system", "content": "数学导师"}],
+            visible="", question="模拟私密正文", model_key="test", token_limit=400,
+        ))
+    assert error.value.code == "math_followup_repair_unavailable"
+    assert f"math_followup_repair stage={stage} reason={reason}" in warnings
+    assert all("模拟私密正文" not in warning for warning in warnings)
+
+
+@pytest.mark.parametrize("billing_mode", [QuotaBillingMode.REQUEST_COUNT, QuotaBillingMode.TOKEN_USAGE])
+def test_failed_math_followup_keeps_real_usage_without_charging_student(monkeypatch, billing_mode):
+    factory = _build_session_factory()
+    student = _create_student(factory)
+    model_key = "deepseek-v4-flash"
+    _create_request_count_model(factory, model_key=model_key)
+    with factory() as db:
+        policy = db.scalar(select(LLMQuotaPolicy))
+        policy.billing_mode = billing_mode
+        policy.user_daily_token_limit = 16000
+        conversation = Conversation(student_id=student.id, subject="数学")
+        db.add(conversation)
+        db.flush()
+        conversation_id = conversation.id
+        db.add_all([
+            Message(conversation_id=conversation_id, role=MessageRole.USER, content="怎样求多项式的余式？", turn_index=1),
+            Message(conversation_id=conversation_id, role=MessageRole.ASSISTANT, content="你能先写出除式吗？", turn_index=1),
+        ])
+        db.commit()
+
+    calls = []
+
+    async def stream(*args, **kwargs):
+        calls.append("stream")
+        yield chat_router.LLMStreamEvent(type="chunk", content="因此余式 r=4。", model_key=model_key)
+        yield chat_router.LLMStreamEvent(
+            type="usage", usage=chat_router.LLMUsage(prompt_tokens=100, completion_tokens=20, total_tokens=120),
+        )
+
+    async def completion(*args, **kwargs):
+        calls.append("repair")
         return "最终答案是 42。"
 
-    monkeypatch.setattr(chat_router.llm_service, "complete_response", unsafe)
-    with pytest.raises(chat_router.LLMCallError):
-        asyncio.run(chat_router._repair_math_followup(
-            [{"role": "system", "content": "数学导师"}, {"role": "user", "content": "这一步是什么意思？"}],
-            visible="", question="这一步是什么意思？", model_key="test", token_limit=400,
-        ))
+    async def no_evidence(*args, **kwargs):
+        return None
+
+    async def classify(**kwargs):
+        return "academic"
+
+    monkeypatch.setattr(chat_router.get_settings(), "topic_contextual_followup_enabled", False)
+    monkeypatch.setattr(chat_router.llm_service, "_session_factory", factory)
+    monkeypatch.setattr(chat_router.llm_quota_service, "store", MemoryStore())
+    monkeypatch.setattr(chat_router.request_replay_service, "store_backend", MemoryStore())
+    monkeypatch.setattr(chat_router, "_stream_llm_events", stream)
+    monkeypatch.setattr(chat_router, "math_step_evidence", no_evidence)
+    monkeypatch.setattr(chat_router, "confirms_intermediate_step", no_evidence)
+    monkeypatch.setattr(chat_router.llm_service, "complete_response", completion)
+    monkeypatch.setattr(chat_router.intent_classify_service, "classify_topic", classify)
+    monkeypatch.setattr(chat_router.rag_service, "retrieve", lambda *args, **kwargs: RetrievalResult(context="", chunks=[]))
+    monkeypatch.setattr(chat_router.question_cache_service, "is_cacheable", lambda **kwargs: False)
+
+    client = _build_chat_test_client(factory, student)
+    quota_before = client.get("/api/chat/models").json()[0]["quota"]
+    payload = {
+        "subject": "数学", "message": "这个余式怎么求？", "conversation_id": conversation_id,
+        "request_id": "repair-failure", "llm_model": model_key,
+    }
+    response = client.post("/api/chat/stream", json=payload)
+    assert response.status_code == 200
+    events = _parse_sse(response.text)
+    assert [event for event, _ in events] == ["meta", "error"]
+    assert events[-1][1] == {
+        "code": "math_followup_repair_unavailable",
+        "message": (
+            "这一步暂时没能生成合适的引导。可以稍后重试，或说明你卡在上一问的哪一步。"
+            "草稿已保留，本次不扣今日额度。"
+        ),
+        "resend_allowed": True, "retry_allowed": False, "request_id": "repair-failure",
+    }
+    assert client.post("/api/chat/stream", json=payload).status_code == 409
+    assert calls == ["stream", "repair"]
+    assert client.get("/api/chat/models").json()[0]["quota"] == quota_before
+    with factory() as db:
+        usage = db.scalars(select(LLMUsageEvent)).one()
+        assert (usage.source, usage.total_tokens, usage.request_count, usage.message_id) == ("provider_usage", 120, 0, None)
+        failed = db.scalars(select(Message).where(Message.turn_index == 2)).one()
+        assert (failed.role, failed.delivery_status) == (MessageRole.USER, "failed")
 
 @pytest.mark.parametrize(("candidate", "verdict", "allowed", "review_calls"), [
     ("因此把 x=3 代入第二个余式，你会用加法还是减法？", True, True, 1),

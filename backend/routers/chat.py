@@ -75,7 +75,7 @@ from backend.services.first_refusal_audit import _redacted_question, log_first_r
 from backend.services.filter_service import AMBIGUOUS_NUMERIC_RULES, FilterDecision, OutputValidation, filter_service
 from backend.services.llm_quota_service import QuotaDenied, QuotaReservation, QuotaSettlementError, llm_quota_service
 from backend.services.chat_routing_service import read_chat_assignments
-from backend.services.llm_service import LLMCallError, MODEL_CALL_FAILED_MESSAGE, LeadingModeTagParser, LLMService, LLMStreamEvent, LLMUsage, chat_model_menu_query, closing_llm_stream, llm_service
+from backend.services.llm_service import LLMCallError, MATH_FOLLOWUP_REPAIR_CODE, MODEL_CALL_FAILED_MESSAGE, LeadingModeTagParser, LLMService, LLMStreamEvent, LLMUsage, chat_model_menu_query, closing_llm_stream, llm_service
 from backend.services.metrics_service import (
     chat_background_ready_wait_seconds,
     chat_body_completed_seconds,
@@ -590,25 +590,34 @@ async def _repair_math_followup(
     try:
         answer = await asyncio.wait_for(llm_service.complete_response(
             repair_messages, model_key=model_key, max_completion_tokens=min(token_limit, 400),
+            raise_on_provider_failure=True,
             **({"strict_model": True} if strict_model else {}),
         ), timeout=15)
-    except (TimeoutError, LLMCallError):
-        answer = ""
-    quality = QualitySignalFilter()
-    answer = quality.feed(answer) + quality.flush()
-    answer = LeadingModeTagParser.TAG_RE.sub("", answer, count=1).strip()
-    if answer and not re.search(r"</?(?:think|mode|learning_summary)\b|\[\[sig:", answer, re.I):
-        combined = f"{visible}\n\n{answer}" if visible else answer
-        checked = await _validate_stream_answer(
-            combined, subject="数学", question=question, model_key=model_key,
-            skip_direct_answer=False, check_topic=True, math_context=messages, strict_model=strict_model,
-        )
-        if checked.allowed:
-            logger.info("math_followup_repair outcome=accepted")
-            return combined
-        _record_stream_safety_rewrite(checked, subject="数学")
-    logger.warning("math_followup_repair outcome=failed")
-    raise LLMCallError(MODEL_CALL_FAILED_MESSAGE)
+    except TimeoutError:
+        stage, reason = "completion", "timeout"
+    except LLMCallError as exc:
+        stage, reason = "completion", exc.code
+    else:
+        quality = QualitySignalFilter()
+        answer = quality.feed(answer) + quality.flush()
+        answer = LeadingModeTagParser.TAG_RE.sub("", answer, count=1).strip()
+        if not answer:
+            stage, reason = "response", "no_visible_content"
+        elif re.search(r"</?(?:think|mode|learning_summary)\b|\[\[sig:", answer, re.I):
+            stage, reason = "response", "invalid_structure"
+        else:
+            combined = f"{visible}\n\n{answer}" if visible else answer
+            checked = await _validate_stream_answer(
+                combined, subject="数学", question=question, model_key=model_key,
+                skip_direct_answer=False, check_topic=True, math_context=messages, strict_model=strict_model,
+            )
+            if checked.allowed:
+                logger.info("math_followup_repair outcome=accepted")
+                return combined
+            _record_stream_safety_rewrite(checked, subject="数学")
+            stage, reason = "validation", "safety_rejected"
+    logger.warning("math_followup_repair stage=%s reason=%s", stage, reason)
+    raise LLMCallError(code=MATH_FOLLOWUP_REPAIR_CODE)
 
 
 def _record_stream_safety_rewrite(validation: OutputValidation, *, subject: str) -> None:
@@ -3983,7 +3992,7 @@ async def _stream_chat(
             ticket_released = True
             llm_queue_depth.set(queue_service.waiting)
 
-        def settle_usage() -> None:
+        def settle_usage(*, charge_quota: bool = True) -> None:
             nonlocal usage_recorded
             if quota_reservation is not None and provider_stream_started and not usage_recorded:
                 usage_recorded = True
@@ -4015,6 +4024,7 @@ async def _stream_chat(
                         request_id=payload.request_id,
                         actual_model_key=actual_model_key,
                         actual_provider_model=actual_provider_model,
+                        charge_quota=charge_quota,
                         **usages,
                     )
                 except QuotaSettlementError as exc:
@@ -4388,8 +4398,19 @@ async def _stream_chat(
             })
         except LLMCallError as exc:
             should_send_done = False
-            if not provider_stream_started:
+            resend_allowed = not provider_stream_started
+            message = exc.public_message
+            if exc.code == MATH_FOLLOWUP_REPAIR_CODE:
+                request.state.topic_audit["_exit_kind"] = exc.code
+                try:
+                    settle_usage(charge_quota=False)
+                except QuotaSettlementError:
+                    message = "这一步暂时没能生成合适的引导。草稿已保留，额度状态暂未确认。"
+                else:
+                    resend_allowed = True
+            elif resend_allowed:
                 settle_usage()
+            if resend_allowed:
                 request.state.chat_resend_allowed = True
             request.state.chat_retryable_rejection = (
                 exc.code in {"upstream_busy", "selected_model_unavailable"}
@@ -4399,8 +4420,8 @@ async def _stream_chat(
             emitted_text = ""
             yield _sse_event("error", {
                 "code": exc.code,
-                "message": exc.public_message,
-                "resend_allowed": not provider_stream_started,
+                "message": message,
+                "resend_allowed": resend_allowed,
                 "request_id": payload.request_id,
             })
         except (asyncio.CancelledError, GeneratorExit):

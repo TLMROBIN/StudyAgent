@@ -176,6 +176,7 @@ class LLMQuotaService:
         conversation_id: int | None = None,
         message_id: int | None = None,
         request_id: str | None = None,
+        charge_quota: bool = True,
     ) -> LLMUsageEvent:
         existing_event = db.scalar(
             select(LLMUsageEvent).where(LLMUsageEvent.reservation_key == reservation.reservation_key)
@@ -187,6 +188,8 @@ class LLMQuotaService:
             actual_amount = reservation.reserved_amount
             if reservation.billing_mode == QuotaBillingMode.TOKEN_USAGE:
                 actual_amount = max(0, total_tokens or prompt_tokens + completion_tokens or actual_amount)
+            if not charge_quota:
+                actual_amount = 0
             try:
                 result = self.store.reconcile_quota(reservation.reservation_key, actual_amount)
             except Exception as exc:
@@ -206,7 +209,9 @@ class LLMQuotaService:
             billing_mode=reservation.billing_mode.value,
             actual_model_key=actual_model_key if actual_provider_model else reservation.model_config.model_key,
             actual_provider_model=actual_provider_model or reservation.model_config.provider_model,
-            request_count=request_count if request_count is not None else (1 if reservation.billing_mode == QuotaBillingMode.REQUEST_COUNT else 0),
+            request_count=0 if not charge_quota else (
+                request_count if request_count is not None else int(reservation.billing_mode == QuotaBillingMode.REQUEST_COUNT)
+            ),
             prompt_tokens=max(0, prompt_tokens),
             completion_tokens=max(0, completion_tokens),
             total_tokens=max(0, total_tokens),

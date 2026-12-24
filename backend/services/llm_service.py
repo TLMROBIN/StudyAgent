@@ -241,6 +241,7 @@ class LLMStreamEvent:
 
 
 MODEL_CALL_FAILED_MESSAGE = "模型调用失败，请联系管理员老师或稍后再试。"
+MATH_FOLLOWUP_REPAIR_CODE = "math_followup_repair_unavailable"
 
 
 class LLMCallError(RuntimeError):
@@ -263,6 +264,10 @@ class LLMCallError(RuntimeError):
 
 
 _CHAT_FAILURE_MESSAGES = {
+    MATH_FOLLOWUP_REPAIR_CODE: (
+        "这一步暂时没能生成合适的引导。可以稍后重试，或说明你卡在上一问的哪一步。"
+        "草稿已保留，本次不扣今日额度。"
+    ),
     "selected_model_unavailable": "所选模型暂不可用，可以重试或切换模型。",
     "upstream_busy": "答疑服务暂时繁忙，请稍后重试。",
     "upstream_quota": "所选模型暂时不可用，请切换模型或联系老师。",
@@ -653,6 +658,7 @@ class LLMService:
         use_fallback_providers: bool = True,
         strict_model: bool = False,
         input_topic: bool = False,
+        raise_on_provider_failure: bool = False,
     ) -> str:
         selected_model_key = (model_key or "") if strict_model or input_topic else self.normalize_chat_model_key(model_key)
         if input_topic:
@@ -663,6 +669,7 @@ class LLMService:
             providers = self._providers_for_chat_model(selected_model_key)
         if not use_fallback_providers:
             providers = providers[:1]
+        last_failure: Exception | None = None
         for provider in providers:
             if not provider.available or not provider.base_url or not provider.api_key:
                 continue
@@ -690,6 +697,7 @@ class LLMService:
                     self._reset_provider(provider)
                     record_model(classifier_model=provider.model)
                     return text.strip()
+                last_failure = None
                 self._mark_provider_failure(provider)
             except asyncio.CancelledError:
                 if input_topic:
@@ -702,6 +710,15 @@ class LLMService:
                                    provider.name, selected_model_key, type(exc).__name__)
                     self._mark_provider_failure(provider)
                     continue
+                if raise_on_provider_failure:
+                    if isinstance(exc, (TimeoutError, httpx.TimeoutException)):
+                        last_failure = TimeoutError()
+                    else:
+                        last_failure = exc if isinstance(exc, LLMCallError) else _chat_provider_failure(
+                            provider.name, http_status=self._http_status_code(exc),
+                        )
+                    self._mark_provider_failure(provider)
+                    continue
                 logger.warning(
                     "llm_completion_provider_failure provider=%s model=%s model_key=%s error_type=%s error=%s",
                     provider.name,
@@ -711,6 +728,8 @@ class LLMService:
                     str(exc)[:300],
                 )
                 self._mark_provider_failure(provider)
+        if last_failure is not None:
+            raise last_failure from None
         return fallback_text.strip()
 
     def _allow_topic_provider_request(self, provider: ProviderState) -> bool:

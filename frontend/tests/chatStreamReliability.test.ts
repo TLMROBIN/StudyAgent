@@ -54,6 +54,20 @@ try {
   assert.match(view, /restoreSubmittedDraft\(\s*submissionDraftKey, revision\?\.text \?\? recovery\?\.message \?\? draftText,[\s\S]*?ElMessage\.error\(failureMessage\)/)
   assert.match(view, /function restoreSubmittedDraft\([\s\S]*?setDraftInput\(value\)[\s\S]*?persistDraft\(value\)/)
 
+  const repairMessage = '这一步暂时没能生成合适的引导。可以稍后重试，或说明你卡在上一问的哪一步。草稿已保留，本次不扣今日额度。'
+  calls = 0
+  globalThis.fetch = async () => {
+    calls++
+    return new Response(`event: error\ndata: ${JSON.stringify({
+      code: 'math_followup_repair_unavailable', message: repairMessage, resend_allowed: true, retry_allowed: false,
+    })}\n\n`)
+  }
+  await assert.rejects(streamChat(payload, () => assert.fail('failure must not emit a reply')), (error) =>
+    error instanceof StreamResponseError && error.code === 'math_followup_repair_unavailable'
+      && error.message === repairMessage && error.resendAllowed && !error.retryAllowed)
+  assert.equal(calls, 1, 'repair failure must wait for an explicit resend')
+  assert.match(view, /if \(error\.code === 'math_followup_repair_unavailable'\) return message/)
+
   globalThis.fetch = async () => new Response(
     'event: error\ndata: {"code":"upstream_busy","resend_allowed":true,"retry_allowed":false}\n\n',
   )

@@ -696,6 +696,34 @@ def test_image_completion_provider_chain_is_empty_without_enabled_vision_models(
     assert service._image_completion_providers(None) == []
 
 
+@pytest.mark.parametrize(("failure", "error_type", "code"), [
+    (httpx.ReadTimeout("模拟私密正文"), TimeoutError, None),
+    (LLMCallError("模拟私密正文", code="upstream_busy"), LLMCallError, "upstream_busy"),
+])
+def test_completion_can_report_terminal_provider_failure_without_logging_body(monkeypatch, failure, error_type, code):
+    service = LLMService()
+    providers = [
+        ProviderState(name=name, base_url="https://synthetic.example", api_key="fixture", model=name)
+        for name in ("first", "second")
+    ]
+    monkeypatch.setattr(service, "normalize_chat_model_key", lambda key: "test")
+    monkeypatch.setattr(service, "_providers_for_chat_model", lambda key: providers)
+    calls = []
+    warnings = []
+    monkeypatch.setattr(llm_service_module.logger, "warning", lambda message, *args: warnings.append(message % args))
+
+    async def complete(provider, messages, **kwargs):
+        calls.append(provider.name)
+        raise failure
+
+    monkeypatch.setattr(service, "_complete_openai_compatible", complete)
+    with pytest.raises(error_type) as error:
+        asyncio.run(service.complete_response([], raise_on_provider_failure=True))
+    assert getattr(error.value, "code", None) == code
+    assert calls == ["first", "second"]
+    assert not warnings
+
+
 def test_image_completion_logs_and_counts_http_failure(monkeypatch):
     service = LLMService()
     provider = ProviderState(
