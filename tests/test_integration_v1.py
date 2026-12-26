@@ -897,7 +897,180 @@ def test_legacy_password_flag_requires_federated_session(lab, monkeypatch, chann
             student(db, 1)
 
 
-def test_ordinary_oidc_login_does_not_replace_missing_handoff_binding(lab):
+@pytest.fixture
+def oidc_login(lab, monkeypatch):
+    from urllib.parse import parse_qs, urlsplit
+
+    import httpx
+    from cryptography.hazmat.primitives.asymmetric import rsa
+    from jose import jwk, jwt
+
+    client, Session, _ = lab
+    monkeypatch.setenv("INTEGRATION_CAMPUS_BRIDGE_ENABLED", "0")
+    monkeypatch.delenv("INTEGRATION_IDENTITY_FILE")
+    with Session.begin() as db:
+        execute(db, "DELETE FROM integration_oidc_binding")
+        db.get(User, 1).must_change_password = True
+
+    # Mock only the provider's HTTP endpoints. The callback verifies the signed ID token.
+    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    public = jwk.construct(key.public_key(), "RS256").to_dict()
+    settings = get_settings()
+    provider = auth.oidc_service
+    http_client = httpx.Client
+
+    def login(resume=None, **overrides):
+        query = {"resume": resume} if resume else {}
+        response = client.get("/api/auth/oidc/login", params=query, follow_redirects=False)
+        params = parse_qs(urlsplit(response.headers["location"]).query)
+        claims = dict(
+            iss=settings.oidc_issuer,
+            sub="s1",
+            preferred_username="user1",
+            aud=settings.oidc_client_id,
+            exp=w.now() // 1000 + 300,
+            nonce=params["nonce"][0],
+        )
+        claims.update(overrides)
+
+        def respond(request):
+            if str(request.url) == provider.token_endpoint:
+                return httpx.Response(200, json={"id_token": jwt.encode(claims, key, algorithm="RS256")})
+            assert str(request.url) == provider.jwks_uri
+            return httpx.Response(200, json={"keys": [public]})
+
+        monkeypatch.setattr(httpx, "Client", lambda **kw: http_client(transport=httpx.MockTransport(respond), **kw))
+        return client.get("/api/auth/oidc/callback", params={"state": params["state"][0], "code": "synthetic"})
+
+    return login
+
+
+def oidc_access(response):
+    assert response.status_code == 200
+    return response.text.split('localStorage.setItem("studyagent-access-token", ', 1)[1].split("'")[1]
+
+
+def test_ordinary_oidc_login_registers_once_and_consumes_handoff(lab, oidc_login):
+    client, Session, _ = lab
+    for _ in range(2):
+        token = oidc_access(oidc_login())
+        with Session() as db:
+            assert execute(db, "SELECT * FROM integration_oidc_binding").all() == [
+                ("demo", get_settings().oidc_issuer, "s1", 1)
+            ]
+        headers = dict(BROWSER, Authorization="Bearer " + token)
+        assert client.get("/api/auth/me", headers=headers).json()["must_change_password"] is True
+        assert client.get(V1 + "/config", headers=headers).json()["enabled"] is True
+        ticket = create(campus=False)
+        ticket["identity"] = identity("oidc", "s1")
+        created = send(client, ticket)
+        assert created.status_code == 200
+        assert consume(client, ticket, created.json(), proof=False, token=token).status_code == 200
+
+
+@pytest.mark.parametrize("conflict", ["subject", "user", "issuer", "issuer_with_file", "school"])
+def test_ordinary_oidc_login_never_replaces_conflicting_binding(lab, oidc_login, conflict, tmp_path, monkeypatch):
+    client, Session, _ = lab
+    school = "other" if conflict == "school" else "demo"
+    issuer = "https://old.example.test" if conflict.startswith("issuer") else get_settings().oidc_issuer
+    sub = "other" if conflict == "user" else "s1"
+    uid = 2 if conflict == "subject" else 1
+    with Session.begin() as db:
+        execute(db, "INSERT INTO integration_oidc_binding VALUES(:school,:i,:s,:u)", school=school, i=issuer, s=sub, u=uid)
+    if conflict == "issuer_with_file":
+        path = tmp_path / "identities.json"
+        path.write_text(w.jcs(dict(CASES)["IdentityFile"]))
+        path.chmod(0o600)
+        monkeypatch.setenv("INTEGRATION_IDENTITY_FILE", str(path))
+    headers = dict(BROWSER, Authorization="Bearer " + oidc_access(oidc_login()))
+    assert client.get("/api/auth/me", headers=headers).json()["id"] == 1
+    assert client.get(V1 + "/config", headers=headers).json()["enabled"] is False
+    denied = client.put(V1 + "/preference", headers=headers, json={"auto_expand": True})
+    assert denied.status_code == 403 and denied.json()["error"] == "identity_unbound"
+    with Session() as db:
+        assert execute(db, "SELECT * FROM integration_oidc_binding").all() == [(school, issuer, sub, uid)]
+
+
+def test_ordinary_oidc_login_before_migration(lab, oidc_login):
+    client, Session, _ = lab
+    with Session.begin() as db:
+        execute(db, "DROP TABLE integration_oidc_binding")
+    headers = dict(BROWSER, Authorization="Bearer " + oidc_access(oidc_login()))
+    assert client.get("/api/auth/me", headers=headers).json()["id"] == 1
+
+
+def test_oidc_resume_rejects_subject_bound_to_another_local_account(lab, oidc_login):
+    client, Session, _ = lab
+    with Session.begin() as db:
+        execute(db, "INSERT INTO integration_oidc_binding VALUES('demo',:i,'s1',2)", i=get_settings().oidc_issuer)
+    ticket = create(campus=False)
+    ticket["identity"] = identity("oidc", "s1")
+    needed = consume(client, ticket, send(client, ticket).json(), proof=False)
+    client.cookies.set(service.FLOW, client.cookies.get(service.FLOW), path="/")
+    response = oidc_login(resume=needed.json()["resume"])
+    assert response.status_code == 403 and response.json()["error"] == "identity_unbound"
+
+
+def test_ordinary_oidc_login_survives_busy_database(lab, oidc_login):
+    client, Session, _ = lab
+    with Session() as locked:
+        execute(locked, "BEGIN IMMEDIATE")
+        token = oidc_access(oidc_login())
+        assert not execute(locked, "SELECT * FROM integration_oidc_binding").all()
+    headers = dict(BROWSER, Authorization="Bearer " + token)
+    assert client.get("/api/auth/me", headers=headers).status_code == 200
+    assert client.get(V1 + "/config", headers=headers).json()["enabled"] is False
+
+
+def test_competing_oidc_logins_keep_one_owner(lab):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    client, Session, _ = lab
+    with Session.begin() as db:
+        execute(db, "DELETE FROM integration_oidc_binding")
+    ready = Barrier(2)
+
+    def login(uid):
+        claims = dict(iss=get_settings().oidc_issuer, sub="shared", preferred_username=f"user{uid}")
+        with Session() as db:
+            ready.wait(timeout=5)
+            return auth.oidc_service.issue_local_tokens_for_claims(db, claims)["access_token"]
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        tokens = list(pool.map(login, (1, 2)))
+    with Session() as db:
+        owner = execute(db, "SELECT local_user_id FROM integration_oidc_binding").scalar_one()
+    for uid, token in enumerate(tokens, 1):
+        headers = dict(BROWSER, Authorization="Bearer " + token)
+        assert client.get(V1 + "/config", headers=headers).json()["enabled"] is (uid == owner)
+
+
+@pytest.mark.parametrize("account", ["teacher", "inactive", "graduated"])
+def test_oidc_login_only_binds_active_students(lab, oidc_login, account):
+    _, Session, _ = lab
+    with Session.begin() as db:
+        user = db.get(User, 1)
+        if account == "teacher":
+            user.role = UserRole.TEACHER
+        elif account == "inactive":
+            user.is_active = False
+        else:
+            user.graduated_at = datetime.now(UTC)
+    assert oidc_login().status_code == (200 if account == "teacher" else 401)
+    with Session() as db:
+        assert not execute(db, "SELECT * FROM integration_oidc_binding").all()
+
+
+@pytest.mark.parametrize("claims", [{"iss": "https://wrong.test"}, {"sub": ""}, {"nonce": "wrong"}])
+def test_rejected_oidc_callback_does_not_register(lab, oidc_login, claims):
+    _, Session, _ = lab
+    assert oidc_login(**claims).status_code == 401
+    with Session() as db:
+        assert not execute(db, "SELECT * FROM integration_oidc_binding").all()
+
+
+def test_oidc_claims_without_issuer_do_not_bind(lab):
     client, Session, _ = lab
     with Session.begin() as db:
         db.get(User, 1).must_change_password = True

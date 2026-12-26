@@ -11,9 +11,9 @@ from sqlalchemy import or_, select
 from sqlalchemy.orm import Session
 
 from backend.config import get_settings
-from backend.services.integration_identity import login_claims
 from backend.models.user import User
 from backend.services.auth_service import auth_service
+from backend.services.integration_identity import login_claims, register_oidc_login
 
 
 class OidcAuthError(ValueError):
@@ -136,6 +136,7 @@ class OidcService:
         user = users[0]
         tokens = auth_service.issue_token_pair(user, **login_claims("oidc", subject))
         tokens["role"] = user.role.value
+        register_oidc_login(db, user, claims)
         return tokens
 
 

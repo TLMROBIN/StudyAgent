@@ -7,6 +7,7 @@ from pathlib import Path
 from threading import RLock
 
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError, OperationalError
 
 from backend.config import get_settings
 from backend.models.integration import execute
@@ -104,6 +105,48 @@ def student(db, uid, *, chat=True, integration_auth=None):
     return user
 
 
+def register_oidc_login(db, user, claims):
+    """Only the ordinary, verified OIDC callback may establish a binding."""
+    school = env("SCHOOL_ID")
+    issuer = get_settings().oidc_issuer
+    subject = claims.get("sub")
+    if user.role != UserRole.STUDENT or not school.strip() or db.get_bind().dialect.name != "sqlite":
+        return
+    verified_issuer = claims.get("iss")
+    if not isinstance(verified_issuer, str) or not verified_issuer.strip() or verified_issuer != issuer.rstrip("/"):
+        return
+    if not isinstance(subject, str) or not subject.strip():
+        return
+    try:
+        if not execute(
+            db, "SELECT 1 FROM sqlite_master WHERE type='table' AND name='integration_oidc_binding'"
+        ).first():
+            return
+        # Check both directions in the write itself. SQLite's unique keys alone
+        # would allow a second binding for the same account under a new issuer.
+        execute(
+            db,
+            """INSERT INTO integration_oidc_binding(school_id, issuer, subject, local_user_id)
+               SELECT :school, :issuer, :sub, id FROM users
+               WHERE id=:uid AND username=:username AND role=:student AND is_active=1 AND graduated_at IS NULL
+                 AND NOT EXISTS (
+                     SELECT 1 FROM integration_oidc_binding
+                     WHERE local_user_id=:uid OR (issuer=:issuer AND subject=:sub)
+                 )
+               ON CONFLICT DO NOTHING""",
+            school=school,
+            issuer=issuer,
+            sub=subject,
+            uid=user.id,
+            username=user.username,
+            student=UserRole.STUDENT.name,
+        )
+        db.commit()
+    except (IntegrityError, OperationalError):
+        db.rollback()
+        logging.getLogger(__name__).warning("OIDC binding unavailable, retaining ordinary login")
+
+
 def lookup_binding(db, channel, identifier=None, uid=None):
     settings = get_settings()
     if channel == "campus":
@@ -119,15 +162,19 @@ def lookup_binding(db, channel, identifier=None, uid=None):
         rows = db.execute(stmt).all()
     else:
         require(settings.oidc_issuer, "identity_unbound")
-        clause = "local_user_id=:value" if uid else "subject=:value"
+        # A conflicting scope must not look like a missing row eligible for file fallback.
+        clause = "local_user_id=:value" if uid else "issuer=:issuer AND subject=:value"
         rows = execute(
             db,
-            "SELECT local_user_id,subject FROM integration_oidc_binding WHERE school_id=:s AND issuer=:issuer AND "
-            + clause,
-            s=env("SCHOOL_ID"),
+            "SELECT local_user_id,subject,school_id,issuer FROM integration_oidc_binding WHERE " + clause,
             issuer=settings.oidc_issuer,
             value=uid or identifier,
         ).all()
+        require(
+            all(r.school_id == env("SCHOOL_ID") and r.issuer == settings.oidc_issuer for r in rows),
+            "identity_unbound",
+        )
+        rows = [r[:2] for r in rows]
     require(len(rows) <= 1 and (not rows or bool(rows[0][1])), "identity_unbound")
     return rows[0] if rows else None
 
@@ -172,6 +219,12 @@ def resolve(db, i, *, uid=None, allowlist=True, username=None):
                 require(i[field] == row[field], "identity_unbound")
     require(len(matches) == 1, "identity_unbound")
     uid = matches.pop()
+    if i["integration_auth"] == "oidc":
+        # A resumed login must not switch accounts when ordinary OIDC lookup disagrees.
+        local_match = User.student_no == i["expected_subject"]
+        if username:
+            local_match |= User.username == username
+        require(db.scalar(select(User.id).where(local_match, User.id != uid)) is None, "identity_unbound")
     for channel, field in (("oidc", "expected_subject"), ("campus", "campus_external_id")):
         expected = row[field] if row else i[field]
         if expected:
