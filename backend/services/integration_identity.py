@@ -92,13 +92,15 @@ def _directory():
             raise Fault("identity_unbound") from None
 
 
-def student(db, uid, *, chat=True):
+def student(db, uid, *, chat=True, integration_auth=None):
     user = db.get(User, uid, populate_existing=True)
     require(
         user and user.role == UserRole.STUDENT and user.is_active and user.graduated_at is None, "identity_unbound"
     )
     if chat:
-        require(not user.chat_banned and not user.must_change_password, "forbidden")
+        require(not user.chat_banned, "forbidden")
+        # A verified federated identity uses its provider's password policy.
+        require(not user.must_change_password or integration_auth in ("oidc", "campus"), "forbidden")
     return user
 
 
@@ -184,7 +186,7 @@ def resolve(db, i, *, uid=None, allowlist=True, username=None):
         require(
             env("USER_KEYS") == "*" or row and row["expected_user_key"] in env("USER_KEYS").split(","), "disabled"
         )
-    return student(db, uid, chat=allowlist), row
+    return student(db, uid, chat=allowlist, integration_auth=i["integration_auth"]), row
 
 
 def identity(channel, sub):

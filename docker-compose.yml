@@ -37,6 +37,7 @@ services:
       - postgres
     ports:
       - "127.0.0.1:8002:8000"
+      - "${INTEGRATION_INTERNAL_BIND:-127.0.0.1:9443}:9443"
     healthcheck:
       test:
         - CMD-SHELL
@@ -116,6 +117,17 @@ services:
       - "8080:80"
     volumes:
       - ./nginx/nginx.conf:/etc/nginx/nginx.conf:ro
+
+  internal-tls:
+    profiles: ["integration-tls"]
+    image: studyagent-nginx:release-a1b3a29
+    pull_policy: never
+    network_mode: "service:backend"
+    # The cached release embeds the public site. Load only the private listener.
+    entrypoint: ["nginx", "-c", "/etc/nginx/conf.d/default.conf", "-g", "daemon off;"]
+    volumes:
+      - ./nginx/internal-tls.conf:/etc/nginx/conf.d/default.conf:ro
+      - ${INTEGRATION_TLS_DIR:-./data/integration-tls}:/etc/nginx/integration-tls:ro
 
   prometheus:
     image: prom/prometheus:v3.5.0

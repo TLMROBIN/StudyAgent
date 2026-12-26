@@ -7,7 +7,7 @@ import json
 import math
 import os
 from copy import deepcopy
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from uuid import uuid4
 
@@ -41,6 +41,7 @@ from backend.services.integration_identity import (
     identity,
     login_claims,
     resolve,
+    student,
 )
 from backend.services.socratic_service import socratic_service
 from backend.services.store_service import MemoryStore, RedisStore
@@ -868,6 +869,69 @@ def test_proof_boundaries(lab, monkeypatch, age, status):
     created = send(c, a).json()
     monkeypatch.setattr(service, "now", lambda: a["issued_ms"] + age)
     assert consume(c, a, created).status_code == status
+
+
+@pytest.mark.parametrize("channel,sub", [("oidc", "s1"), ("campus", "ext1"), ("password", None)])
+def test_legacy_password_flag_requires_federated_session(lab, monkeypatch, channel, sub):
+    client, Session, checks = lab
+    monkeypatch.setenv("INTEGRATION_CAMPUS_BRIDGE_ENABLED", "0")
+    with Session.begin() as db:
+        user = db.get(User, 1)
+        user.must_change_password = True
+        claims = login_claims(channel, sub) if sub else {}
+        token = auth_service.issue_token_pair(user, **claims)["access_token"]
+
+    headers = dict(BROWSER, Authorization="Bearer " + token)
+    assert client.get(V1 + "/config", headers=headers).json()["enabled"] is bool(sub)
+    ticket = create(campus=False)
+    ticket["identity"] = identity(channel, sub) if sub else identity("oidc", "s1")
+    created = send(client, ticket)
+    assert created.status_code == 200, created.text
+    result = consume(client, ticket, created.json(), proof=False, token=token)
+    if sub:
+        assert result.status_code == 200, result.text
+        assert result.json()["session"] is None
+    else:
+        assert result.status_code == 403 and result.json()["error"] == "identity_unbound" and not checks
+        with Session() as db, pytest.raises(w.Fault, match="forbidden"):
+            student(db, 1)
+
+
+def test_ordinary_oidc_login_does_not_replace_missing_handoff_binding(lab):
+    client, Session, _ = lab
+    with Session.begin() as db:
+        db.get(User, 1).must_change_password = True
+        execute(db, "DELETE FROM integration_oidc_binding")
+        tokens = auth.oidc_service.issue_local_tokens_for_claims(db, {"preferred_username": "user1", "sub": "s1"})
+    headers = dict(BROWSER, Authorization="Bearer " + tokens["access_token"])
+    assert client.get("/api/auth/me", headers=headers).json()["must_change_password"] is True
+    assert client.get(V1 + "/config", headers=headers).json()["enabled"] is False
+    ticket = create(campus=False)
+    ticket["identity"] = identity("oidc", "s1")
+    assert send(client, ticket).json()["error"] == "identity_unbound"
+
+
+@pytest.mark.parametrize("channel,sub", [("oidc", "s1"), ("campus", "ext1")])
+@pytest.mark.parametrize("inactive", [True, False])
+def test_federated_handoff_rechecks_account_and_chat_permission(lab, channel, sub, inactive):
+    client, Session, checks = lab
+    with Session.begin() as db:
+        user = db.get(User, 1)
+        user.must_change_password = True
+        token = auth_service.issue_token_pair(user, **login_claims(channel, sub))["access_token"]
+    ticket = create(campus=False)
+    ticket["identity"] = identity(channel, sub)
+    created = send(client, ticket)
+    assert created.status_code == 200, created.text
+    with Session.begin() as db:
+        user = db.get(User, 1)
+        if inactive:
+            user.is_active = False
+        else:
+            user.chat_banned_until = datetime.now(UTC) + timedelta(hours=1)
+    denied = consume(client, ticket, created.json(), proof=False, token=token)
+    assert denied.status_code == 403 and not checks
+    assert denied.json()["error"] == ("identity_unbound" if inactive else "forbidden")
 
 
 def test_binding_and_filename(lab, tmp_path, monkeypatch):
