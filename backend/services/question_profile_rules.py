@@ -5,8 +5,8 @@ from enum import StrEnum
 import re
 
 SCHEMA_VERSION = 1
-RULEBOOK_VERSION = "sa-gph-2"
-EXTRACTOR_VERSION = "explicit-rules-2"
+RULEBOOK_VERSION = "sa-gph-3"
+EXTRACTOR_VERSION = "explicit-rules-3"
 SUBJECTS = ("物理", "语文")
 
 
@@ -28,7 +28,8 @@ ACTIONS = dict(zip(Label, (
 ), strict=True))
 LABEL_PATTERNS = {
     Label.FACT: r"什么(?:意思|叫|定义)|什么是|定义是什么|哪(?:个|一处|一点|种|个人|条|句|项|里|边|方)"
-                r"|谁|哪[？?]|哪$|听见(?:啥|什么)|(?:指|代表|表示)(?:的)?(?:是)?什么",
+                r"|谁|哪[？?]|哪$|听见(?:啥|什么)|(?:指|代表|表示)(?:的)?(?:是)?什么"
+                r"|什么(?:地方|东西|位置|量|数值|方向|现象|对象|事物)|从哪(?:儿|里)?[^，,。！？?]{0,6}(?:量|读|数|测|取)",
     Label.VERIFY: r"是不是|对不对|要不要|是否|会不会|能不能|可不可以|(?:对|成立|等于|正确|守恒|够|一样)吗"
                   r"|(?:行|可以)吗|[^呢]吗[。！？?]|[^呢]吗$|还能[^，,。！？?]+不[？?]",
     Label.COMPARE: r"比较|对照|相(?:比|较)|有(?:何|什么)区?别|有(?:何|什么)不同|(?:还|会|都)一样"
@@ -79,6 +80,16 @@ GROUND = re.compile(r"(?:你(?:刚才)?(?:说|问|叫我|提到).{1,24}(?:指|�
 BASIS = re.compile(r"(?:因为|依据是|根据)(?P<basis>[^，,。；;！？?\n]{4,80})")
 REFERENCE = re.compile(r"^(?:按|用|照)你(?:刚才|上次)?(?:说|提到|建议|给)的[「“『](?P<quote>[^」”』\r\n]{3,48})[」”』][，,：:]\s*(?P<step>.+)")
 SOURCE_SWITCH = re.compile(r"[，,。；;]\s*(?=我(?:只|另外|想加|还想)(?:问|加问|想问)|我(?:的)?(?:问题|理由)[：:])")
+BALANCED_QUOTE = re.compile(r'「[^」\r\n]+」|『[^』\r\n]+』|“[^”\r\n]+”|"[^"\r\n]+"')
+NEGATED_REQUEST = re.compile(r"(?:别|不要|不用|不必|不是要|并非要|不想要|不需要|没让|没要|不想)(?:[^，,。；;！？?]{0,9})$")
+FOLLOWUP_SWITCH = re.compile(r"[？?。；;]\s*(?=(?:另外|另一个问题|换个问题|还有一道|再问一个问题)[，,：: ]*)")
+BARE_REFERENCE = re.compile(
+    r"(?:(?:这|那)(?:个|边|里|段|条|句|点|里边)|它|这里|刚才|前面|后面|上面|下一步)"
+    r"(?:呢|呀|吗|怎么[做弄写看想]?|怎么办|可以吗|对吗|行不行|要不要|同样吗|一样吗)?[？！?！。]*$"
+)
+MODAL_CHECK = re.compile(r"(?:^|[，,])\s*([A-Za-z]|[\u3400-\u9fff]{1,6}?)(?:能|会|可以)[^，,。！？?]{1,11}[？?]$")
+ANALOGY_REFERENT = re.compile(r"(?:拿|把|将)?什么(?:人|东西|事物|对象)[^。！？?]{0,22}(?:相比|相较|作比较|作对照)")
+MEASURED_COMPARISON = re.compile(r"读数|测量结果|观测值|数值|峰值|幅度|趋势|证据强弱")
 DEPENDENCIES = ("no_visible_help", "after_hint", "unknown")
 PROVENANCES = (
     "self_explicit", "student_typed_source_unknown", "assistant_option",
@@ -139,6 +150,8 @@ def visible_support(text: str) -> str:
 
 
 def _explicit(segment: str) -> bool:
+    if BARE_REFERENCE.fullmatch(segment.strip()) or re.fullmatch(r"(?:能|会|可以)[^，,。！？?]{1,8}[？?]", segment):
+        return False
     if re.fullmatch(r"谁[\u3400-\u9fff]{1,8}的[？?。]?", segment):
         return False
     if re.search(r"^换[^，,。！？?]{1,3}会.{1,5}吗[？?。]*$", segment):
@@ -178,20 +191,53 @@ def _context_anchor(segment: str, context: Context) -> str:
     return UNKNOWN
 
 
-def _request_role(segment: str, matches, explicit):
-    if HINT_REQUEST.search(segment) or re.search(r"(?:给我|给一句).{0,7}开头.{0,12}(?:后半|我自己)", segment):
-        return "hint_to_continue", "partial_scaffold" if re.search(r"(?:给我一句|留后半|先给.{0,8}一段)", segment) else "cue"
-    if re.search(r"(?:我|要|请).{0,10}(?:分步|一步步).{0,10}(?:引导|带着)", segment):
-        return "hint_to_continue", "guided_steps"
-    if ANSWER_REQUEST.search(segment) and not re.search(r"(?:别|不(?:要|用|许)).{0,4}(?:给|说|直接|公布)", segment):
-        return "answer_requested", "full_answer"
-    if ATTEMPT.search(segment) and CHECK.search(segment):
-        return "check_attempt", UNKNOWN
-    if explicit and re.search(r"什么(?:意思|叫)|什么是|定义是什么|(?:代表|表示)什么|(?:概念|术语).{0,8}(?:解释|什么意思)", segment):
-        return "explain_concept", UNKNOWN
-    if explicit and matches.get(Label.EXPLAIN) and CONFLICT.search(segment) and not matches.get(Label.VERIFY):
-        return "explain_concept", UNKNOWN
-    return UNKNOWN, UNKNOWN
+def _without_quotes(text: str) -> str:
+    return BALANCED_QUOTE.sub(lambda match: " " * len(match.group()), text)
+
+
+def _positive_request(pattern, expression: str):
+    for match in re.finditer(pattern, expression):
+        prefix = expression[max(0, match.start() - 24):match.start()]
+        clause = re.split(r"[，,。；;！？?]|而是|但是|不过", prefix)[-1]
+        if not NEGATED_REQUEST.search(clause):
+            return match
+    return None
+
+
+def _request_role(expression: str, matches, explicit):
+    cue = _positive_request(HINT_REQUEST, expression) or _positive_request(
+        r"(?:给我|给一句)[^，,。！？?]{0,7}开头[^。！？?]{0,12}(?:后半|我自己)", expression,
+    )
+    whole = _positive_request(ANSWER_REQUEST, expression)
+    guided = _positive_request(r"(?:要|请)[^，,。！？?]{0,10}(?:分步|一步步)[^，,。！？?]{0,10}(?:引导|带着)", expression)
+    if whole and (cue or guided):
+        # The same expression asks for incompatible amounts of help.
+        return UNKNOWN, UNKNOWN, None
+    if cue:
+        support = "partial_scaffold" if re.search(r"(?:给我一句|留后半|先给.{0,8}一段)", expression) else "cue"
+        return "hint_to_continue", support, cue
+    if guided:
+        return "hint_to_continue", "guided_steps", guided
+    if whole:
+        return "answer_requested", "full_answer", whole
+    check = _positive_request(CHECK, expression)
+    if ATTEMPT.search(expression) and check:
+        return "check_attempt", UNKNOWN, check
+    concept = re.search(r"什么(?:意思|叫)|什么是|定义是什么|(?:代表|表示)什么|(?:概念|术语).{0,8}(?:解释|什么意思)", expression)
+    if explicit and concept:
+        return "explain_concept", UNKNOWN, concept
+    if explicit and matches.get(Label.EXPLAIN) and CONFLICT.search(expression) and not matches.get(Label.VERIFY):
+        return "explain_concept", UNKNOWN, matches[Label.EXPLAIN]
+    return UNKNOWN, UNKNOWN, None
+
+
+def _visible_prior(context):
+    return (
+        context.same_task and context.elapsed is not None
+        and timedelta(0) < context.elapsed <= timedelta(hours=48)
+        and context.prior_qualified_turns in {1, 2}
+        and visible_support(context.prior_hint) != UNKNOWN
+    )
 
 
 def _classify(segment: str, offset: int, context: Context, support: str, forced_source=None) -> dict:
@@ -242,19 +288,32 @@ def _classify(segment: str, offset: int, context: Context, support: str, forced_
     if ack:
         assign("labels", [Label.COORDINATION], ack)
         assign("request_goal", "none", ack)
-        assign("uptake", "acknowledge_only", ack)
+        if _visible_prior(context):
+            assign("uptake", "acknowledge_only", ack)
         result["abstain_reason"] = "acknowledgment_only"
         return result
 
-    matches = {label: match for label, pattern in LABEL_PATTERNS.items() if (match := re.search(pattern, segment))}
+    represented = provenance in {"task_text", "teacher_template", "assistant_option", "mixed"}
+    expression = segment if represented else _without_quotes(segment)
+    matches = {label: match for label, pattern in LABEL_PATTERNS.items() if (match := re.search(pattern, expression))}
     specific = _explicit(segment)
     anchor = "user_text" if specific else _context_anchor(segment, context)
-    represented = provenance in {"task_text", "teacher_template", "assistant_option", "mixed"}
-    gap = CONFLICT.search(segment)
-    ground = GROUND.search(segment)
+    gap = CONFLICT.search(expression)
+    ground = GROUND.search(expression)
     collaboration = matches.get(Label.COORDINATION)
     if collaboration and re.search(r"删掉|补图|补完整|截图贴错|卡了|答到一半|只看见|圈完了|先别|写我身上", segment):
         matches = {Label.COORDINATION: collaboration}
+    modal = MODAL_CHECK.search(expression)
+    if modal and Label.FACT not in matches and Label.PROCEDURE not in matches and not re.fullmatch(
+        r"我|你|他|她|它|这|那|能|还|也|都|就|又|有|谁|哪", modal[1],
+    ):
+        matches.setdefault(Label.VERIFY, modal)
+    referent = ANALOGY_REFERENT.search(expression)
+    if referent and Label.COMPARE in matches:
+        matches.pop(Label.COMPARE)
+        matches.setdefault(Label.FACT, referent)
+    if Label.COMPARE in matches and (metric := MEASURED_COMPARISON.search(expression)):
+        matches.setdefault(Label.INTERPRET, metric)
     if Label.COMPARE in matches and not re.search(r"(?:还是|或者|更|有何|有什么|会不会|会一样|哪.{0,6}(?:稳妥|硬|软|可信|合适)|(?:咋|怎么|怎样|(?:想|要)\w{0,8})比|对照|分别|比较|一个是)", segment):
         matches.pop(Label.COMPARE)
     if Label.FACT in matches and (Label.COMPARE in matches or Label.CHANGE in matches or Label.PROCEDURE in matches):
@@ -275,15 +334,14 @@ def _classify(segment: str, offset: int, context: Context, support: str, forced_
         matches.pop(Label.VERIFY)
     if Label.INTERPRET in matches and Label.EXPLAIN in matches and not re.search(r"[？?。].{4,}(?:效果|作用|画面|显得)|少了什么", segment):
         matches.pop(Label.INTERPRET)
-    goal, requested = _request_role(segment, matches, specific) if not represented else (UNKNOWN, UNKNOWN)
-    if goal == "hint_to_continue" and anchor != UNKNOWN and Label.PROCEDURE not in matches:
-        clue = HINT_REQUEST.search(segment)
-        if clue and re.search(r"列式|下一步|开头|起点|入手|先(?:找|圈|摆)|开始", segment):
-            matches[Label.PROCEDURE] = clue
+    goal, requested, goal_clue = _request_role(expression, matches, specific) if not represented else (UNKNOWN, UNKNOWN, None)
+    if goal == "hint_to_continue" and anchor != UNKNOWN and Label.PROCEDURE not in matches and goal_clue:
+        if re.search(r"列式|下一步|开头|起点|入手|先(?:找|圈|摆)|开始", expression):
+            matches[Label.PROCEDURE] = goal_clue
     if goal != UNKNOWN:
-        assign("request_goal", goal, confidence_level="high")
+        assign("request_goal", goal, goal_clue)
     if requested != UNKNOWN:
-        assign("requested_support", requested, confidence_level="high")
+        assign("requested_support", requested, goal_clue)
 
     if matches and (anchor != UNKNOWN or Label.COORDINATION in matches):
         labels = sorted(matches, key=lambda label: matches[label].start())[:3]
@@ -300,6 +358,7 @@ def _classify(segment: str, offset: int, context: Context, support: str, forced_
         )
         if set(labels) == {Label.COMPARE, Label.INTERPRET}:
             direct = bool(re.search(r"哪[^，,。！？?]{0,10}(?:稳妥|明显|生硬|可信|合适|委婉|硬|软)|哪.{0,8}更", segment))
+            direct = direct or bool(MEASURED_COMPARISON.search(expression) and re.search(r"(?:怎样|怎么|咋)比|如何比较", expression))
         if set(labels) == {Label.CHANGE, Label.VERIFY}:
             direct = bool(re.search(r"是否|一样吗|成立吗|还(?:会|能)[^？?]{1,12}吗", segment))
         assign("labels", labels, confidence_level="high" if direct and specific else "limited")
@@ -322,7 +381,7 @@ def _classify(segment: str, offset: int, context: Context, support: str, forced_
 
     if not represented and not context.has_image:
         attempt = ATTEMPT.search(segment)
-        basis = BASIS.search(segment)
+        basis = BASIS.search(expression)
         if attempt and basis and not re.search(r"老师|同学|助教|借用|抄|转述|原题", segment):
             result["reasoning_observed"] = [
                 {"kind": "claim", "span": [offset + attempt.start(), offset + max(attempt.end(), basis.start())]},
@@ -331,10 +390,7 @@ def _classify(segment: str, offset: int, context: Context, support: str, forced_
             confidence["reasoning_observed"] = "limited"
         ref = REFERENCE.match(segment)
         if (
-            ref and context.same_task and context.elapsed is not None
-            and timedelta(0) < context.elapsed <= timedelta(hours=48)
-            and context.prior_qualified_turns in {1, 2}
-            and ref["quote"] in context.prior_hint
+            ref and _visible_prior(context) and ref["quote"] in context.prior_hint
             and visible_support(context.prior_hint) in {"cue", "partial_scaffold", "guided_steps"}
         ):
             step = ref["step"].strip()
@@ -355,6 +411,9 @@ def _segments(text, start):
     switches = list(SOURCE_SWITCH.finditer(rest)) if TEMPLATE.search(rest) or QUOTED.search(rest) or REPORTED.search(rest) else []
     cuts = [(match.start(), match.end(), True) for match in switches]
     cuts.extend((match.start(), match.end(), False) for match in re.finditer(r"\n+", rest))
+    # Keep the first question mark in its segment and split only on an explicit
+    # new-task cue outside a quoted passage.
+    cuts.extend((match.start() + 1, match.end(), False) for match in FOLLOWUP_SWITCH.finditer(_without_quotes(rest)))
     begin = 0
     for end, following, source_switch in sorted(cuts):
         if end < begin:

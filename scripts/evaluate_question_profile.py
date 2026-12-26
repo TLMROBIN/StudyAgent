@@ -109,6 +109,9 @@ def evaluate(rows, *, align_spans=False):
         for stratum in strata:
             counts[stratum]["cases"] += 1
         expected_segments = row["expected"]
+        expected_fields = set().union(*(expected.keys() for expected in expected_segments)) - {"segment", "span"}
+        for field in expected_fields:
+            counts[f"field:{field}"]["cases"] += 1
         if align_spans:
             matched, orphan = _align(expected_segments, segments)
         else:
@@ -153,9 +156,8 @@ def evaluate(rows, *, align_spans=False):
                 if (high and actual != gold) or over:
                     errors.append({"id": case_id, "segment": index, "field": field})
         if orphan:
-            fields = set().union(*(expected.keys() for expected in expected_segments)) - {"segment", "span"}
             for predicted in orphan:
-                for field in fields:
+                for field in expected_fields:
                     actual = predicted.get(field, UNKNOWN)
                     if actual in (UNKNOWN, "ambiguous", "not_assessed", [], [Label.UNCLEAR]):
                         continue
@@ -172,7 +174,9 @@ def evaluate(rows, *, align_spans=False):
                         counts[stratum]["orphan_predictions"] += 1
                         counts[stratum]["orphan_high"] += high
         if row.get("pair_id"):
-            pairs[row["pair_id"]].append([s["labels"] for s in segments])
+            labels_predicted = [set(seg["labels"]) - {Label.UNCLEAR} for seg in segments]
+            labels_expected = [set(seg["labels"]) - {Label.UNCLEAR} for seg in expected_segments if "labels" in seg]
+            pairs[row["pair_id"]].append((labels_predicted, bool(labels_expected) and labels_predicted == labels_expected))
         for field, pair in row.get("reviewers", {}).items():
             reviewers[field].append(tuple(pair))
         if row.get("expected_action"):
@@ -202,7 +206,8 @@ def evaluate(rows, *, align_spans=False):
         "micro_f1": f1(totals["tp"], totals["fp"], totals["fn"]),
         "macro_f1": sum(defined) / len(defined) if defined else None,
         "label_agreement": rate(counts["all"]["label_agreements"], counts["all"]["label_decisions"]),
-        "short_long_pair_agreement": rate(sum(a == b for a, b in comparable), len(comparable)),
+        "short_long_pair_agreement": rate(sum(a[0] == b[0] for a, b in comparable), len(comparable)),
+        "short_long_pair_both_match_gold": rate(sum(a[1] and b[1] for a, b in comparable), len(comparable)),
         "reviewer_kappa": {
             field: {"n": len(values), "kappa": kappa(values, ordinal=("ambiguous", "context_resolved", "explicit")
                     if field == "specificity" else None)}

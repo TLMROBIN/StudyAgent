@@ -76,3 +76,53 @@ def test_source_switch_keeps_quoted_question_out_of_student_reasoning():
     assert second["provenance"] == "student_typed_source_unknown"
     assert first["reasoning_observed"] == second["reasoning_observed"] == []
     assert first["span"][1] < second["span"][0]
+
+
+@pytest.mark.parametrize(("expression", "goal"), [
+    ("请直接给最终答案。", "answer_requested"),
+    ("不要直接给最终答案。", "unknown"),
+    ("我不是要你直接给最终答案；只给一点提示。", "hint_to_continue"),
+    ("别只给一点提示，请直接给最终答案。", "answer_requested"),
+    ("你给的『直接给最终答案』是什么意思？", "explain_concept"),
+    ("请直接给最终答案；我只要一点提示。", "unknown"),
+])
+def test_request_negation_is_local_and_quotation_is_not_an_instruction(expression, goal):
+    result = classify(expression, context=Context("物理"))
+    assert result["segments"][0]["request_goal"] == goal
+
+
+def test_acknowledgment_only_links_to_confirmed_visible_help():
+    from datetime import timedelta
+
+    text = "嗯。"
+    assert classify(text, context=Context("语文"))["segments"][0]["uptake"] == "unknown"
+    details = {"prior_hint": "提示：先圈出表示转折的词。", "same_task": True, "prior_qualified_turns": 2}
+    assert classify(text, context=Context("语文", elapsed=timedelta(hours=1), **details))["segments"][0]["uptake"] == "acknowledge_only"
+    assert classify(text, context=Context("语文", elapsed=timedelta(hours=49), **details))["segments"][0]["uptake"] == "unknown"
+
+
+def test_short_and_long_verification_share_the_same_content_label():
+    for expression in ("功变吗", "前面那一段的路程增加了，我想核对功是不是也会变化？"):
+        evidence = classify(expression, context=Context("物理"))["segments"][0]
+        assert evidence["labels"] == ["verify"]
+        assert evidence["specificity"] == "explicit"
+
+
+@pytest.mark.parametrize(("short", "long", "labels"), [
+    ("铁会浮？", "这段说两种材料会表现得不一样，我想确认铁会不会浮起来。", {"verify"}),
+    ("r 从哪读？", "我想找出记录中的 r 是从什么位置读了数。", {"locate_fact"}),
+    ("幅度咋比", "同一张图分别画了三次变化的幅度，应该怎样比较这些幅度？", {"compare", "interpret_evaluate"}),
+])
+def test_literal_question_forms_keep_short_long_semantics(short, long, labels):
+    for text in (short, long):
+        assert set(classify(text, context=Context("物理"))["segments"][0]["labels"]) == labels
+
+
+def test_a_referent_requires_unique_observed_task_context():
+    text = "谁写的"
+    assert classify(text, context=Context("语文"))["segments"][0]["labels"] == ["unclear"]
+    task = "明信片上还留着一行没有署名的文字，是进门前写下的一句话。"
+    segment = classify(text, context=Context("语文", task_text=task))["segments"][0]
+    assert segment["labels"] == ["locate_fact"]
+    assert segment["specificity"] == "context_resolved"
+    assert segment["anchor_source"] == "original_problem"
