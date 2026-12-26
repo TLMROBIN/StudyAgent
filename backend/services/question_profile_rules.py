@@ -6,8 +6,8 @@ import re
 from unicodedata import normalize
 
 SCHEMA_VERSION = 1
-RULEBOOK_VERSION = "sa-gph-5"
-EXTRACTOR_VERSION = "explicit-rules-5"
+RULEBOOK_VERSION = "sa-gph-6"
+EXTRACTOR_VERSION = "explicit-rules-6"
 SUBJECTS = ("物理", "语文")
 MAX_OBSERVED_REPLY = 16000
 
@@ -68,9 +68,9 @@ TASK = re.compile(r"^(?:题干|原题|材料)[：:]\s*(?P<stem>[^\r\n]+)\s*\n(?:
 HINT_REQUEST = re.compile(r"(?:只|先)(?:想要|需要|用|给(?:我)?|要)(?:一(?:点|个)|些|个)?(?:开头|起点|线索|提示)"
                           r"|只提示|给(?:我)?一点提示|只(?:带我|讲)到下一步"
                           r"|(?:只|先).{0,12}(?:找|圈|对).{0,6}(?:哪|哪个).{0,5}就行|后(?:边|面)我自己")
-ANSWER_REQUEST = re.compile(r"(?:直接|只要|请给(?:我)?).{0,12}(?:答案|结果|完整解法|标准赏析|替我|给我一句)"
-                            r"|(?:给|写).{0,3}(?:标准|完整|高分)(?:解答|答案|赏析)"
-                            r"|(?:帮|替|代)(?:我)?(?:做完|列完|代入|代写)|列完.{0,8}(?:代|算)")
+ANSWER_REQUEST = re.compile(r"(?:直接|只要|请给(?:我)?)[^，,。；;！？?\n]{0,12}(?:答案|结果|完整解法|标准赏析|替我|给我一句)"
+                            r"|(?:给|写)[^，,。；;！？?\n]{0,3}(?:标准|完整|高分)(?:解答|答案|赏析)"
+                            r"|(?:帮|替|代)(?:我)?(?:做完|列完|代入|代写)|列完[^，,。；;！？?\n]{0,8}(?:代|算)")
 ATTEMPT = re.compile(r"(?:我(?:先|把|算|列|选|认为|觉得|用|读|看|写|得到|猜|理解)|我的(?:判断|依据|做法))")
 CHECK = re.compile(r"帮我查|只(?:查|看|核对)|哪里(?:算|写)?错|检查.{0,12}(?:对不对|是否|哪)"
                    r"|(?:这样|这么|这个|这一步).{0,14}(?:可以吗|行吗|对不对|对吗|站得住吗)")
@@ -83,7 +83,14 @@ BASIS = re.compile(r"(?:因为|依据是|根据)(?P<basis>[^，,。；;！？?\n
 REFERENCE = re.compile(r"^(?:按|用|照)你(?:刚才|上次)?(?:说|提到|建议|给)的[「“『](?P<quote>[^」”』\r\n]{3,48})[」”』][，,：:]\s*(?P<step>.+)")
 SOURCE_SWITCH = re.compile(r"[，,。；;]\s*(?=我(?:只|另外|想加|还想)(?:问|加问|想问)|我(?:的)?(?:问题|理由)[：:])")
 BALANCED_QUOTE = re.compile(r'「[^」\r\n]+」|『[^』\r\n]+』|“[^”\r\n]+”|"[^"\r\n]+"')
-NEGATED_REQUEST = re.compile(r"(?:别|不要|不用|不必|不是要|并非要|不想要|不需要|没让|没要|不想)(?:[^，,。；;！？?]{0,9})$")
+NEGATED_REQUEST = re.compile(
+    r"(?:别|并非|(?<!是)不是|没(?:有)?|不(?:用|必|要|想|需要|愿意)?|(?<!能)不能|(?<!可)不可(?:以)?|(?<!会)不会)"
+    r"(?:\s*(?:再|先|只|就|在|真的?|马上|说|让|要|问|希望|想|需要|请|用|我|你))*\s*$"
+)
+ABOUT_REQUEST = re.compile(
+    r"难道|何必|(?:我|你)(?:到底|刚才|先前)?(?:为什么|为何|什么时候说)"
+    r"|(?:你|同学|助教)(?:刚才|之前)?(?:是)?(?:问我|说过|提到)"
+)
 NEW_TASK = r"另一个问题|换个问题|还有一道|再问一个问题"
 TASK_SWITCH_PREFIX = re.compile(rf"^(?:{NEW_TASK})[，,：: ]*")
 FOLLOWUP_SWITCH = re.compile(rf"[？?。；;]\s*(?:(?P<new_task>{NEW_TASK})[，,：: ]*|(?=另外))")
@@ -271,9 +278,9 @@ def _without_quotes(text: str) -> str:
 
 def _positive_request(pattern, expression: str):
     for match in re.finditer(pattern, expression):
-        prefix = expression[max(0, match.start() - 24):match.start()]
-        clause = re.split(r"[，,。；;！？?]|而是|但是|不过", prefix)[-1]
-        if not NEGATED_REQUEST.search(clause):
+        prefix = expression[max(0, match.start() - 64):match.start()]
+        clause = re.split(r"[，,。；;！？?\n]|而是|但是|不过", prefix)[-1]
+        if not NEGATED_REQUEST.search(clause) and not ABOUT_REQUEST.search(clause):
             return match
     return None
 

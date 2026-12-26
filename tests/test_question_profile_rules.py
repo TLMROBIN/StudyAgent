@@ -272,3 +272,26 @@ def test_delivered_clarification_is_separate_from_unfinished_or_quoted_words(rep
 def test_generic_socratic_question_is_not_a_clarification_observation():
     segment = classify("速度为什么变了？", "你能说说什么条件让小车开始运动吗？", context=Context("物理"))["segments"][0]
     assert segment["given_support"] == "unknown"
+
+
+@pytest.mark.parametrize(("expression", "goal"), [
+    ("能不能直接给最终答案？", "answer_requested"),
+    ("能不直接给最终答案吗？", "unknown"),
+    ("可不可以不直接给结果？", "unknown"),
+    ("不用旧公式，直接给最终答案。", "answer_requested"),
+    ("你能不能给我一点提示？", "hint_to_continue"),
+    ("今天不希望你给我一点提示。", "unknown"),
+    ("没有让你直接给最终答案。", "unknown"),
+    ("我不是想只要一点提示，而是请直接给最终答案。", "answer_requested"),
+    ("我没想直接要答案，不过只给一点提示。", "hint_to_continue"),
+    ("难道我让你直接给最终答案了吗？", "unknown"),
+    ("你为什么要只给一点提示？", "unknown"),
+    ("你刚才问我能不能直接给最终答案。", "unknown"),
+    ("你给的『直接给最终答案』是什么意思？", "explain_concept"),
+])
+def test_request_goal_respects_negation_speech_roles_and_positive_contrast(expression, goal):
+    result = classify(expression, "你卡在哪一步？", context=Context("物理"))["segments"][0]
+    assert result["request_goal"] == goal
+    if goal == "unknown":
+        assert result["requested_support"] == "unknown"
+    assert result["given_support"] == "clarifying_question"
