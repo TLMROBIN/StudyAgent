@@ -430,7 +430,9 @@ def test_unconfirmed_persisted_attempt_is_not_restarted(monkeypatch):
 
     async def scenario():
         with factory() as db:
-            legacy_json = payload.model_dump_json(exclude={"retry_of", "retry_image_message_id", "explicit_model"})
+            legacy_json = payload.model_dump_json(exclude={
+                "retry_of", "retry_image_message_id", "explicit_model", "question_input_origin",
+            })
             db.add(ChatRequestAttempt(
                 user_id=student.id, request_id_hash=sha256(payload.request_id.encode()).hexdigest(),
                 fingerprint=sha256(legacy_json.encode()).hexdigest(), status="running",

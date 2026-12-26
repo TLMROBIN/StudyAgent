@@ -1,0 +1,50 @@
+# 提问记录 P1 本地契约与回滚
+
+此版本增加学生本人提问记录。全校开关和学生保存默认关闭。试点配置明确物理、语文和参与范围后，学生自行开启，后台仅观察符合收集条件的新回合。当前轮答疑、苏格拉底阶段、模型选择、计费与 MinerU 队列沿原路径运行。教师共享和历史提示尚未开放。
+
+## 学生接口
+
+所有请求使用现有登录。响应带 `Cache-Control: no-store`。`ETag` 形如 `"1"`。`If-Match` 接受该值或数字字符串，冲突返回 409，缺少修订返回 428。其他学生的记录 ID 返回 404。
+
+| 方法与路径（省略 `/api/question-profile`） | 契约 |
+| --- | --- |
+| `GET /me/preferences` | `record_enabled`、`pilot_available`、`available_subjects`、`revision`、`generation`、`notice_version`、`updated_at`。`teacher_share_enabled` 和 `history_enabled` 固定为 false，`share_scope` 为空。 |
+| `PUT /me/preferences` | `If-Match: "0"`，请求 `{"record_enabled":true}`，可附 `notice_version:"question-profile-p1"`。返回更新后的偏好和 ETag。关闭请求可在试点停用时提交。 |
+| `GET /me?subject=物理` | `status` 为 `disabled`、`no_evidence`、`collecting` 或 `ready`，并返回 `window_days:28`、`distinct_tasks`、`known_tasks`、`observations`、`updated_at`、`coverage_truncated`、`records_may_be_incomplete`。观察有 `action`、`description`、`source_count`、`supporting_tasks`、`after_hint`（适用时 true，否则 null）及最多两个 `evidence_ids`；满足条件才有 `comparison.previous/recent`，分别含 `known_tasks` 和 `supporting_tasks`。 |
+| `GET /me/evidence?subject=物理&limit=10` | 返回 `{"items":[...],"next_cursor":null}`。最多每页 30 条。下一页传 `cursor`。分页游标绑定本人与学科，换号或换学科重新加载。 |
+| `PATCH /me/evidence/17` | 证据 `If-Match`，请求 `{"action":"correct","reason_code":"wrong_source"}`，或 `{"action":"undo_correction"}`。原因另支持 `wrong_action`、`wrong_context`。响应返回更新后的证据项及其 ETag。 |
+| `DELETE /me/evidence/17` | 传证据修订。成功返回 204。 |
+| `DELETE /me/evidence?subject=物理` 或 `?scope=all` | 前端先明确展示删除范围，传当前偏好 ETag。成功返回 204 和新偏好 ETag。 |
+
+证据示例
+
+```json
+{
+  "id": 17,
+  "occurred_at": "2026-12-26T09:30:00+00:00",
+  "task_label": "题目关系待确认",
+  "actions": ["追问原因或依据"],
+  "source_status": "student_typed_source_unknown",
+  "uptake_status": "unknown",
+  "revision": 1,
+  "correction_code": null,
+  "conversation_id": 41,
+  "user_message_id": 85
+}
+```
+
+列表只返回短句、事实状态及站内定位。原对话仍走现有接口鉴权。题目身份仅取明确提供的完整文本题干，做精确归并；没有可靠题键的记录仍可单独查阅。比较只在两个互不重叠的 14 日窗口均有足量样本、来源形式可比且两窗口题目不重复时返回。对同一题行为使用首次纳入的观察，以免重复问法刷新时间。28 天内的有效证据现场重算，纠正或删除立即改变当前读取。时间为 UTC。教师、管理员、旧统计及导出均无个人提问记录读取路径。
+
+## 聊天来源
+
+JSON 增加可选 `"question_input_origin":{"assistant_message_id":84,"option_index":0}`。multipart 使用同名字段，值为 JSON 字符串。索引从 0 开始。客户端明确由建议按钮填入时提交，普通输入省略。服务端检查同一所有者和会话、上一条可见助手消息、位置及文本一致性。失败仅使来源保留未知，正常答疑继续。旧请求省略字段时保留指纹。经采集授权的重试引用依赖原请求的短时重放元数据，元数据过期或失效后按未知处理。SSE 事件沿用原形状。
+
+## 管理及回滚
+
+`GET /api/question-profile/admin/status` 返回运行配置和当前 ETag。管理员在获准窗口可用 `PUT /api/question-profile/admin/config`，传 `If-Match` 和 `{"enabled":false,"subjects":["物理","语文"],"classroom_ids":[],"student_ids":[],"reason_code":"rollback"}`。开启须提供明确班级或学生白名单，另接受 `start_pilot`、`adjust_scope`、`pause_pilot`。该改动使用现有系统配置和审计。状态中的进程指标在本进程已授权试点少于十人时隐藏。
+
+关闭后，读取和提交立即按库内开关拒绝，入队快照在 5 秒内失效，队列仅保留有界消息指针。删除和暂停保存仍可用。启用/退订/全删更新个人世代，学科删除更新该学科时间边界。SQLite 清理只针对本功能表中已登记数据，正常证据保留 28 天，失败元数据最多 7 天，单条删除的最小抑制记录随原留存到期。软删由读写入口核对，后台分批清理。默认无数据回扫。
+
+先停用后回滚代码，应用级关闭足以停止采集和显示。新增迁移 `20261226_0033` 前驱 `20261221_0032`。物理回退会删除新增证据、偏好和试点配置，需另获授权。恢复旧备份时应隔离服务，在重新启用前清理新增派生表中的旧数据，以免旧备份恢复已删除记录。新旧后端混跑时保持关闭，并在撤回代码前等待原请求重放 TTL 完成。
+
+记录生成使用进程内 128 条队列、有界规则作业及 SQLite 租约。进程丢失、锁冲突、队列满或尚未刷新授权时可能漏记。首版只在 SQLite 试点，关闭状态适用于其他部署。规则能力与独立教师盲测结果分别报告。

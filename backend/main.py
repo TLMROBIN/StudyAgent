@@ -16,13 +16,14 @@ from backend.observability import setup_logging
 from backend.routers import admin, agent_config as agent_config_router, agent_role as agent_role_router, auth, campus_sso, chat, feedback as feedback_router, incentive as incentive_router, knowledge as knowledge_router, llm_provider as llm_provider_router, llm_usage as llm_usage_router, notifications as notifications_router, release_notes as release_notes_router, stats
 from backend.services.auth_service import auth_service
 from backend.models.integration import migrate
-from backend.routers import integration
+from backend.routers import integration, question_profile
 from backend.services import integration_receipts
 from backend.services.chat_image_understanding_service import stop_paddleocr_worker, warmup_paddleocr_worker
 from backend.services.gpu_runtime import log_gpu_runtime_status
 from backend.services.intent_classify_service import intent_classify_service
 from backend.services.llm_service import llm_service
 from backend.services.metrics_service import render_metrics
+from backend.services.question_profile_collector import question_profile_collector
 from backend.services.rag_service import rag_service
 from backend.services.socratic_service import socratic_service
 from backend.services.student_grade_service import student_grade_service
@@ -95,6 +96,7 @@ async def lifespan(_: FastAPI):
     if integration.wire.flag() and not integration.wire.enabled():
         logging.getLogger(__name__).warning("StudyAgent integration is disabled by configuration")
     integration_jobs = integration_receipts.start() if engine.dialect.name == "sqlite" else []
+    profile_job = asyncio.create_task(question_profile_collector.run()) if engine.dialect.name == "sqlite" else None
     try:
         yield
     finally:
@@ -104,7 +106,12 @@ async def lifespan(_: FastAPI):
         warmup_task.cancel()
         ocr_warmup_task.cancel()
         from backend.services.background_chat_service import background_chat_service
-        await background_chat_service.shutdown(drain=True)
+        try:
+            await background_chat_service.shutdown(drain=True)
+        finally:
+            if profile_job:
+                profile_job.cancel()
+                await asyncio.gather(profile_job, return_exceptions=True)
         try:
             stop_paddleocr_worker()
         finally:
@@ -144,6 +151,7 @@ app.include_router(llm_usage_router.router)
 app.include_router(notifications_router.router)
 app.include_router(feedback_router.router)
 app.include_router(incentive_router.router)
+app.include_router(question_profile.router)
 app.include_router(release_notes_router.router)
 app.include_router(admin.router)
 

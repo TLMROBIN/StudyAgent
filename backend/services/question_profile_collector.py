@@ -1,0 +1,393 @@
+"""Best-effort pointer queue for formally completed ordinary chat turns."""
+import asyncio
+from collections import Counter, deque
+from contextlib import contextmanager, suppress
+from dataclasses import dataclass
+from datetime import datetime, timedelta
+from hashlib import sha256
+from time import monotonic
+from uuid import uuid4
+
+from sqlalchemy import and_, or_, select
+from sqlalchemy.exc import SQLAlchemyError
+
+from backend.database import SQLITE_BUSY_TIMEOUT_MS, SessionLocal
+from backend.models.conversation import Conversation, Message, MessageRole
+from backend.models.question_profile import QuestionProfileEvidence as Evidence, QuestionProfilePreference as Preference
+from backend.models.user import User, UserRole
+from backend.services import question_profile_rules as rules
+from backend.services import question_profile_service as profiles
+
+QUEUE_CAPACITY = 128
+SNAPSHOT_TTL = 5
+SNAPSHOT_PERIOD = 2
+PILOT_LIMIT = 5000
+LEASE = timedelta(seconds=60)
+MAX_ATTEMPTS = 3
+
+
+@dataclass(frozen=True)
+class CompletedTurn:
+    student_id: int
+    conversation_id: int
+    user_message_id: int
+    assistant_message_id: int
+    subject: str
+    classroom_id: int | None
+    started_at: datetime
+    source_at: datetime
+    generation: int
+    config_revision: int
+    image_anchor: bool = False
+    origin: tuple[int, int] | None = None
+
+
+@dataclass(frozen=True)
+class RuleJob:
+    evidence_id: int
+    lease_token: str
+    revision: int
+    text: str
+    reply: str
+    context: rules.Context
+    problem_key: str | None
+    prior_hint_id: int | None
+    prior_revision: int | None
+    source_at: datetime
+
+
+@contextmanager
+def _write_session(factory):
+    with factory() as db:
+        connection = db.connection()
+        connection.exec_driver_sql("PRAGMA busy_timeout=100")
+        try:
+            connection.exec_driver_sql("BEGIN IMMEDIATE")
+            yield db
+            db.flush()
+            connection.exec_driver_sql(f"PRAGMA busy_timeout={SQLITE_BUSY_TIMEOUT_MS}")
+            db.commit()
+        except BaseException:
+            connection.exec_driver_sql(f"PRAGMA busy_timeout={SQLITE_BUSY_TIMEOUT_MS}")
+            db.rollback()
+            raise
+
+
+def _sources(db, row):
+    conversation = db.get(Conversation, row.conversation_id)
+    question = db.get(Message, row.user_message_id)
+    reply = db.get(Message, row.assistant_message_id)
+    if (conversation is None or conversation.student_id != row.student_id or conversation.deleted_by_student_at is not None
+            or question is None or question.conversation_id != conversation.id or question.role != MessageRole.USER
+            or reply is None or reply.conversation_id != conversation.id or reply.role != MessageRole.ASSISTANT
+            or question.delivery_status != "completed" or reply.delivery_status != "completed"
+            or reply.turn_index != question.turn_index or reply.id <= question.id):
+        return None
+    return question, reply
+
+
+def _authorized(db, row, classroom_id, at):
+    config = profiles.read_config(db)
+    user = db.get(User, row.student_id)
+    pref = db.get(Preference, row.student_id)
+    return (
+        config.revision == row.config_revision and config.changed_at is not None
+        and user is not None and user.classroom_id == classroom_id and profiles.eligible_user(user, config, row.subject)
+        and pref is not None and pref.record_enabled and pref.notice_version == profiles.NOTICE_VERSION
+        and pref.generation == row.generation and pref.record_since is not None
+        and profiles.naive_utc(at) >= max(profiles.cutoff(pref, row.subject), profiles.naive_utc(config.changed_at))
+    )
+
+
+def _verified_origin(db, question, origin):
+    if not origin:
+        return None
+    origin_id, option_index = origin
+    source = db.get(Message, origin_id)
+    if (source is None or source.role != MessageRole.ASSISTANT or source.delivery_status != "completed"
+            or source.conversation_id != question.conversation_id or source.turn_index >= question.turn_index
+            or source.id >= question.id):
+        return None
+    newest = db.scalar(select(Message.id).where(
+        Message.conversation_id == question.conversation_id,
+        Message.role == MessageRole.ASSISTANT, Message.delivery_status == "completed", Message.id < question.id,
+    ).order_by(Message.id.desc()).limit(1))
+    options = source.suggested_replies or []
+    if (newest != source.id or not 0 <= option_index < len(options) or not isinstance(options[option_index], str)
+            or options[option_index].strip() != question.content.strip()):
+        return None
+    return {"assistant_message_id": source.id, "option_index": option_index}
+
+
+def register(factory, pointer: CompletedTurn) -> bool:
+    if pointer.source_at <= profiles.now_utc() - profiles.WINDOW:
+        return False
+    with _write_session(factory) as db:
+        if not _authorized(db, pointer, pointer.classroom_id, pointer.started_at):
+            return False
+        sources = _sources(db, pointer)
+        if not sources or db.scalar(select(Evidence.id).where(Evidence.user_message_id == pointer.user_message_id)) is not None:
+            return False
+        question, _ = sources
+        if not _authorized(db, pointer, pointer.classroom_id, question.created_at):
+            return False
+        verified = _verified_origin(db, question, pointer.origin)
+        db.add(Evidence(
+            student_id=pointer.student_id, conversation_id=pointer.conversation_id,
+            user_message_id=pointer.user_message_id, assistant_message_id=pointer.assistant_message_id,
+            classroom_id_at_capture=pointer.classroom_id, subject=pointer.subject,
+            generation=pointer.generation, config_revision=pointer.config_revision,
+            source_at=pointer.source_at, expires_at=pointer.source_at + profiles.WINDOW,
+            origin_ref=verified, origin_assistant_message_id=verified["assistant_message_id"] if verified else None,
+            image_anchor=pointer.image_anchor, next_attempt_at=pointer.source_at,
+            schema_version=rules.SCHEMA_VERSION, rulebook_version=rules.RULEBOOK_VERSION,
+            extractor_version=rules.EXTRACTOR_VERSION,
+        ))
+    return True
+
+
+def _problem_key(row, question):
+    stem, _ = rules.problem_parts(question.content)
+    if not stem or question.attachment is not None:
+        return None
+    return sha256(f"{row.student_id}\0{row.subject}\0{rules.normalize_problem(stem)}".encode()).hexdigest()
+
+
+def _previous_hint(db, row, question, problem_key):
+    if not problem_key:
+        return None, None, None
+    prior_rows = db.scalars(select(Evidence).where(
+        Evidence.student_id == row.student_id, Evidence.subject == row.subject,
+        Evidence.conversation_id == row.conversation_id, Evidence.generation == row.generation,
+        Evidence.user_message_id < question.id,
+        Evidence.source_at >= profiles.naive_utc(row.source_at) - timedelta(hours=48),
+        Evidence.expires_at > profiles.now_utc(),
+        Evidence.state.in_(profiles.RESULT_STATES),
+    ).order_by(Evidence.user_message_id.desc()).limit(2)).all()
+    for distance, prior in enumerate(prior_rows, start=1):
+        if prior.problem_key != problem_key or prior.correction_code:
+            break
+        sources = _sources(db, prior)
+        if sources and rules.visible_support(sources[1].content) in {"cue", "partial_scaffold", "guided_steps"}:
+            return prior, sources[1], distance
+    return None, None, None
+
+
+def claim(factory) -> RuleJob | None:
+    now = profiles.now_utc()
+    due = or_(
+        and_(Evidence.state == "pending", Evidence.next_attempt_at <= now),
+        and_(Evidence.state == "running", Evidence.lease_until <= now),
+    )
+    with factory() as reader:
+        candidate = reader.scalar(select(Evidence.id).where(due).order_by(Evidence.id).limit(1))
+    if candidate is None:
+        return None
+    with _write_session(factory) as db:
+        row = db.scalar(select(Evidence).where(Evidence.id == candidate, due))
+        if row is None:
+            return None
+        sources = _sources(db, row)
+        if (row.attempts >= MAX_ATTEMPTS or profiles.naive_utc(row.expires_at) <= now
+                or not sources or not _authorized(db, row, row.classroom_id_at_capture, sources[0].created_at)):
+            row.state = "failed"
+            row.lease_until = row.lease_token = None
+            return None
+        question, reply = sources
+        has_image = question.attachment is not None
+        origin_ref = row.origin_ref
+        verified = origin_ref and _verified_origin(db, question, (origin_ref["assistant_message_id"], origin_ref["option_index"]))
+        if origin_ref and not verified:
+            row.origin_ref = row.origin_assistant_message_id = None
+        key = _problem_key(row, question)
+        prior, hint, distance = _previous_hint(db, row, question, key)
+        row.state = "running"
+        row.attempts += 1
+        row.lease_token = uuid4().hex
+        row.lease_until = now + LEASE
+        context = rules.Context(
+            subject=row.subject,
+            provenance="assistant_option" if verified else "student_typed_source_unknown",
+            has_image=has_image,
+            anchor="verified_image" if has_image and row.image_anchor else "original_problem" if key else "unknown",
+            support_dependency="no_visible_help" if question.turn_index == 0 else "unknown",
+            prior_hint=hint.content[:16000] if hint else "",
+            same_task=prior is not None,
+            elapsed=profiles.naive_utc(row.source_at) - profiles.naive_utc(prior.source_at) if prior else None,
+            prior_qualified_turns=distance,
+        )
+        return RuleJob(row.id, row.lease_token, row.revision, question.content, reply.content, context,
+                       key, hint.id if hint else None, prior.revision if prior else None, row.source_at)
+
+
+def finish(factory, job: RuleJob, extracted: dict | None) -> str:
+    with _write_session(factory) as db:
+        row = db.get(Evidence, job.evidence_id)
+        now = profiles.now_utc()
+        if (row is None or row.state != "running" or row.lease_token != job.lease_token
+                or row.revision != job.revision or not row.lease_until or profiles.naive_utc(row.lease_until) <= now):
+            return "lost"
+        row.lease_until = row.lease_token = None
+        sources = _sources(db, row)
+        if (not sources or profiles.naive_utc(row.expires_at) <= now
+                or not _authorized(db, row, row.classroom_id_at_capture, sources[0].created_at)
+                or sources[0].content != job.text or sources[1].content != job.reply):
+            row.state = "failed"
+            row.origin_ref = row.origin_assistant_message_id = None
+            return "lost"
+        if row.origin_ref and not _verified_origin(
+            db, sources[0], (row.origin_ref["assistant_message_id"], row.origin_ref["option_index"]),
+        ):
+            extracted = None
+        if extracted is None:
+            row.state = "pending" if row.attempts < MAX_ATTEMPTS else "failed"
+            row.next_attempt_at = now + timedelta(seconds=2**row.attempts, milliseconds=row.id % 1000)
+            return "retry" if row.state == "pending" else "failed"
+        dependent = any(seg["support_dependency"] == "after_hint" or seg["uptake"] != "unknown"
+                        for seg in extracted["segments"])
+        if dependent and job.prior_hint_id:
+            prior, hint, _ = _previous_hint(db, row, sources[0], job.problem_key)
+            if not prior or hint.id != job.prior_hint_id or prior.revision != job.prior_revision:
+                row.state = "pending"
+                row.next_attempt_at = now
+                return "retry"
+            row.prior_hint_message_id = hint.id
+        row.problem_key = job.problem_key
+        row.problem_identity_kind = "explicit_stem" if job.problem_key else "unconfirmed"
+        row.evidence_json = extracted
+        public = profiles.summarize_row(row)
+        row.state = "ready" if public["actions"] or public["uptake_status"] != "unknown" else "abstained"
+        row.next_attempt_at = None
+        return row.state
+
+
+class QuestionProfileCollector:
+    def __init__(self, factory=SessionLocal):
+        self.factory = factory
+        self.queue = asyncio.Queue(maxsize=QUEUE_CAPACITY)
+        self.snapshot = None
+        self.counters = Counter()
+        self.delays = deque(maxlen=256)
+        self.pilot_size = 0
+
+    def refresh(self):
+        with self.factory() as db:
+            config = profiles.read_config(db)
+            if not config.enabled:
+                return None, 0
+            pairs = db.execute(select(User, Preference).join(Preference, User.id == Preference.student_id).where(
+                Preference.record_enabled.is_(True),
+                Preference.notice_version == profiles.NOTICE_VERSION,
+                User.role == UserRole.STUDENT, User.is_active.is_(True), User.graduated_at.is_(None),
+                or_(User.id.in_(config.student_ids), User.classroom_id.in_(config.classroom_ids)),
+            ).limit(PILOT_LIMIT + 1)).all()
+            if len(pairs) > PILOT_LIMIT:
+                return None, 0
+            enabled = {
+                user.id: (pref.generation, user.classroom_id, profiles.naive_utc(pref.record_since))
+                for user, pref in pairs if profiles.eligible_user(user, config) and pref.record_since
+            }
+            return (config, enabled, monotonic()), len(enabled)
+
+    def admits(self, student_id, classroom_id):
+        snapshot = self.snapshot
+        if not snapshot or monotonic() - snapshot[2] >= SNAPSHOT_TTL:
+            return False
+        consent = snapshot[1].get(student_id)
+        return bool(consent and consent[1] == classroom_id)
+
+    def offer(self, *, student_id, conversation_id, user_message_id, assistant_message_id,
+              subject, classroom_id, started_at, image_anchor=False, origin=None):
+        snapshot = self.snapshot
+        if not snapshot or monotonic() - snapshot[2] >= SNAPSHOT_TTL or not user_message_id:
+            return
+        config, enabled, _ = snapshot
+        consent = enabled.get(student_id)
+        if (not consent or consent[1] != classroom_id or subject not in config.subjects
+                or started_at < max(consent[2], profiles.naive_utc(config.changed_at))):
+            return
+        self.counters["eligible"] += 1
+        try:
+            self.queue.put_nowait(CompletedTurn(
+                student_id, conversation_id, user_message_id, assistant_message_id, subject, classroom_id,
+                started_at, profiles.now_utc(), consent[0], config.revision, image_anchor, origin,
+            ))
+        except asyncio.QueueFull:
+            self.counters["queue_full"] += 1
+        except Exception:
+            self.counters["offer_failed"] += 1
+        else:
+            self.counters["queued"] += 1
+
+    def _process_job(self):
+        job = claim(self.factory)
+        if job is None:
+            return None, None
+        try:
+            extracted = rules.classify(job.text, job.reply, context=job.context)
+        except Exception:
+            extracted = None
+        return finish(self.factory, job, extracted), job.source_at
+
+    async def run(self):
+        # Create the Queue per event loop, including subsequent app lifespans.
+        self.queue = asyncio.Queue(maxsize=QUEUE_CAPACITY)
+        refresh_at = 0.0
+        purge_at = 0.0
+        try:
+            while True:
+                timestamp = monotonic()
+                if timestamp >= refresh_at:
+                    try:
+                        self.snapshot, self.pilot_size = await asyncio.to_thread(self.refresh)
+                    except SQLAlchemyError:
+                        self.snapshot, self.pilot_size = None, 0
+                        self.counters["snapshot_failed"] += 1
+                    refresh_at = timestamp + SNAPSHOT_PERIOD
+                if timestamp >= purge_at:
+                    try:
+                        await asyncio.to_thread(self._purge)
+                    except SQLAlchemyError:
+                        self.counters["purge_failed"] += 1
+                    purge_at = timestamp + 60
+                pointer = None
+                with suppress(TimeoutError):
+                    pointer = await asyncio.wait_for(self.queue.get(), timeout=0.25 if self.snapshot else 2)
+                if pointer:
+                    try:
+                        if not await asyncio.to_thread(register, self.factory, pointer):
+                            self.counters["registration_discarded"] += 1
+                    except SQLAlchemyError:
+                        self.counters["registration_failed"] += 1
+                if self.snapshot:
+                    try:
+                        outcome, source_at = await asyncio.to_thread(self._process_job)
+                        if outcome:
+                            self.counters[outcome] += 1
+                        if source_at and outcome in {"ready", "abstained"}:
+                            self.delays.append((profiles.now_utc() - profiles.naive_utc(source_at)).total_seconds())
+                    except SQLAlchemyError:
+                        self.counters["worker_failed"] += 1
+        finally:
+            self.snapshot = None
+            self.pilot_size = 0
+
+    def _purge(self):
+        with self.factory() as reader:
+            if not reader.scalar(select(Evidence.id).limit(1)) and not reader.scalar(select(Preference.student_id).limit(1)):
+                return
+        with _write_session(self.factory) as db:
+            profiles.purge_expired(db, profiles.now_utc())
+
+    def status(self):
+        if self.pilot_size < profiles.MIN_PILOT_AGGREGATE:
+            return None
+        delays = sorted(self.delays)
+        return {
+            "queue_depth": self.queue.qsize(), "queue_capacity": QUEUE_CAPACITY,
+            "counters": dict(self.counters),
+            "completion_to_record_p95_seconds": delays[max(0, (len(delays) * 95 + 99) // 100 - 1)] if delays else None,
+        }
+
+
+question_profile_collector = QuestionProfileCollector()
