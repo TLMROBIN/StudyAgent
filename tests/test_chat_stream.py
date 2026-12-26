@@ -5255,3 +5255,124 @@ def test_question_profile_origin_multipart_validation_and_legacy_request_shape(m
     for data in ("{", '{"assistant_message_id":4,"option_index":-1}', '{"assistant_message_id":"4","option_index":0}'):
         assert client.post("/api/chat/stream", data={"subject": "物理", "question_input_origin": data}).status_code == 422
     assert client.post("/api/chat/stream", json={"subject": "物理", "message": "旧请求"}).json() == {"origin": None}
+
+
+@pytest.mark.parametrize("failure_point", ("admits", "offer"))
+def test_profile_hook_failure_keeps_successful_paid_sse_done_and_replay(monkeypatch, failure_point):
+    session_factory = _build_session_factory()
+    current_user = _create_student(session_factory)
+    _create_request_count_model(session_factory, limit=2)
+    monkeypatch.setattr(chat_router.llm_service, "_session_factory", session_factory)
+    provider_calls = []
+
+    async def stream(*args, **kwargs):
+        provider_calls.append(1)
+        yield chat_router.LLMStreamEvent(type="chunk", content="先标出已知量，再核对方向。",
+                                         model_key="minimax-m27", provider_name="minimax")
+
+    async def topic(question, subject, **kwargs):
+        return chat_router.FilterDecision(True, "topic_verified", subject)
+
+    async def suggestions(**kwargs):
+        return []
+
+    def fail(*args, **kwargs):
+        raise RuntimeError("synthetic profile failure")
+
+    monkeypatch.setattr(chat_router, "_stream_llm_events", stream)
+    monkeypatch.setattr(chat_router, "_check_chat_question", topic)
+    monkeypatch.setattr(chat_router, "_generate_suggested_replies", suggestions)
+    monkeypatch.setattr(chat_router.rag_service, "retrieve", lambda *args, **kwargs: RetrievalResult(context="", chunks=[]))
+    monkeypatch.setattr(chat_router.question_cache_service, "is_cacheable", lambda **kwargs: False)
+    monkeypatch.setattr(chat_router.question_profile_collector, "admits", lambda *args: True)
+    monkeypatch.setattr(chat_router.question_profile_collector, failure_point, fail)
+    client = _build_chat_test_client(session_factory, current_user)
+    payload = {"subject": "物理", "message": "这个速度方向怎么判断？", "request_id": f"profile-{failure_point}",
+               "llm_model": "minimax-m27", "explicit_model": True}
+    response = client.post("/api/chat/stream", json=payload)
+    assert response.status_code == 200 and "event: done" in response.text and "event: error" not in response.text, response.text
+    assert "event: done" in client.post("/api/chat/stream", json=payload).text
+    assert "event: done" in client.get(f"/api/chat/stream/profile-{failure_point}").text
+    with session_factory() as db:
+        assert len(db.scalars(select(LLMUsageEvent)).all()) == 1
+        assert [row.delivery_status for row in db.scalars(select(Message).order_by(Message.id))] == ["completed", "completed"]
+    assert provider_calls == [1]
+
+
+def test_verified_suggestion_origin_survives_only_qualified_failed_turn_and_retry(monkeypatch):
+    from backend.models.question_profile import QuestionProfilePreference
+    from backend.services import question_profile_collector as profile_worker, question_profile_service as profiles
+
+    factory = _build_session_factory()
+    student = _create_student(factory)
+    source_text = "速度方向为什么发生变化？"
+    with factory.begin() as db:
+        timestamp = profiles.now_utc()
+        profiles.record_config(db, profiles.PilotConfig(
+            enabled=True, subjects=["物理"], student_ids=[student.id], revision=1, changed_at=timestamp,
+        ), student.id)
+        db.add(QuestionProfilePreference(student_id=student.id, generation=1, revision=1, record_enabled=True,
+                                         record_since=timestamp, notice_version=profiles.NOTICE_VERSION))
+        identifiers = {}
+        for subject in ("物理", "语文"):
+            conv = Conversation(student_id=student.id, subject=subject)
+            db.add(conv)
+            db.flush()
+            db.add(Message(conversation_id=conv.id, role=MessageRole.USER, content="请看我刚才的问题。", turn_index=0))
+            tip = Message(conversation_id=conv.id, role=MessageRole.ASSISTANT, content="请观察方向。",
+                          turn_index=0, suggested_replies=[source_text])
+            db.add(tip)
+            db.flush()
+            identifiers[subject] = conv.id, tip.id
+    collector = profile_worker.QuestionProfileCollector(factory)
+    collector.snapshot, collector.pilot_size = collector.refresh()
+    blocked = True
+
+    async def stream(*args, **kwargs):
+        if blocked:
+            raise chat_router.LLMCallError(code="upstream_busy", rejected_before_output=True)
+        yield chat_router.LLMStreamEvent(type="chunk", content="先观察方向，再比较相邻状态。")
+
+    async def topic(question, subject, **kwargs):
+        return chat_router.FilterDecision(True, "topic_verified", subject)
+
+    async def suggestions(**kwargs):
+        return []
+
+    monkeypatch.setattr(chat_router, "question_profile_collector", collector)
+    monkeypatch.setattr(chat_router, "_stream_llm_events", stream)
+    monkeypatch.setattr(chat_router, "_check_chat_question", topic)
+    monkeypatch.setattr(chat_router, "_generate_suggested_replies", suggestions)
+    monkeypatch.setattr(chat_router.rag_service, "retrieve", lambda *args, **kwargs: RetrievalResult(context="", chunks=[]))
+    monkeypatch.setattr(chat_router.question_cache_service, "is_cacheable", lambda **kwargs: False)
+    monkeypatch.setattr(chat_router.request_replay_service, "store_backend", MemoryStore())
+    client = _build_chat_test_client(factory, student)
+
+    def send(subject, request_id):
+        convo, source = identifiers[subject]
+        return client.post("/api/chat/stream", json={
+            "subject": subject, "message": source_text, "conversation_id": convo, "request_id": request_id,
+            "question_input_origin": {"assistant_message_id": source, "option_index": 0},
+        })
+
+    assert "event: error" in send("语文", "outside-pilot-origin").text
+    assert chat_router.request_replay_service.store_backend.get(
+        f"chat_request:{student.id}:outside-pilot-origin:question_origin"
+    ) is None
+    assert (student.id, "outside-pilot-origin") not in collector._retry_origins
+    assert "event: error" in send("物理", "qualified-origin").text
+    assert (student.id, "qualified-origin") in collector._retry_origins
+    assert collector.queue.empty()
+
+    blocked = False
+    retry = client.post("/api/chat/stream/retry", json={
+        "subject": "物理", "message": source_text, "conversation_id": identifiers["物理"][0],
+        "request_id": "qualified-origin-retry", "retry_of": "qualified-origin",
+    })
+    assert "event: done" in retry.text, retry.text
+    assert not collector._retry_origins
+    pointer = collector.queue.get_nowait()
+    assert pointer.origin == (identifiers["物理"][1], 0)
+    assert profile_worker.register(factory, pointer)
+    job = profile_worker.claim(factory)
+    assert job.context.provenance == "assistant_option"

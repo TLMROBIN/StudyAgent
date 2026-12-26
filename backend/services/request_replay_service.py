@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-from contextlib import suppress
 from dataclasses import asdict, dataclass
 from hashlib import sha256
 import json
@@ -83,7 +82,6 @@ class RequestReplayService:
         turn_index: int,
         subject: str,
         role_snapshot: dict | None = None,
-        question_input_origin: dict[str, int] | None = None,
     ) -> None:
         self._save(
             user_id,
@@ -97,19 +95,6 @@ class RequestReplayService:
                 role_snapshot=dict(role_snapshot) if role_snapshot else None,
             ),
         )
-
-        if question_input_origin:
-            # Keep the optional pointer apart from the legacy replay state.
-            with suppress(Exception):
-                self.store_backend.set(
-                    f"{self._key(user_id, request_id)}:question_origin",
-                    json.dumps(question_input_origin),
-                    ttl_seconds=self.settings.chat_request_replay_ttl_seconds,
-                )
-
-    def load_question_origin(self, *, user_id: int, request_id: str) -> dict[str, int] | None:
-        raw = self.store_backend.get(f"{self._key(user_id, request_id)}:question_origin")
-        return json.loads(raw) if raw else None
 
     def mark_completed(
         self,

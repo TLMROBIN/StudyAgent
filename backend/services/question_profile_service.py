@@ -310,7 +310,10 @@ def purge_expired(db: Session, now: datetime) -> None:
     ).correlate(Evidence).exists()
     stale_rows = select(Evidence.id).where(or_(
         Evidence.expires_at <= now,
-        and_(Evidence.state == "failed", Evidence.updated_at <= now - timedelta(days=7)),
+        and_(
+            or_(Evidence.state == "failed", and_(Evidence.state.in_(JOB_STATES), Evidence.attempts > 0)),
+            Evidence.created_at <= now - timedelta(days=7),
+        ),
         missing_owner,
         ~source_exists(),
         and_(Evidence.prior_hint_message_id.is_not(None), ~dependency_exists(uncorrected=False)),

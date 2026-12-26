@@ -152,6 +152,7 @@ def put_preferences(payload: PreferenceUpdate, response: Response, db: DbSession
         pref.record_since = profiles.now_utc() if payload.record_enabled else None
         pref.last_mutation = mutation
         db.commit()
+        question_profile_collector.clear_retry_origins(student.id)
     data = profiles.preference_payload(pref, student, config)
     _etag(response, data["revision"])
     return data
@@ -295,6 +296,7 @@ def delete_scope(db: DbSession, student: CurrentStudent, if_match: IfMatch = Non
     pref.last_mutation = mutation
     db.execute(delete_query)
     db.commit()
+    question_profile_collector.clear_retry_origins(student.id, subject)
     return Response(status_code=204, headers={"ETag": f'"{pref.revision}"'})
 
 
@@ -344,5 +346,6 @@ def update_config(payload: ConfigUpdate, request: Request, response: Response, d
                 "student_count": len(users), "reason_code": payload.reason_code, "revision": config.revision},
     ))
     db.commit()
+    question_profile_collector.clear_retry_origins()
     _etag(response, config.revision)
     return _config_payload(config)

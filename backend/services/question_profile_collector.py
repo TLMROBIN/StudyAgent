@@ -1,16 +1,18 @@
 """Best-effort pointer queue for formally completed ordinary chat turns."""
 import asyncio
-from collections import Counter, deque
+from collections import Counter, OrderedDict, deque
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from hashlib import sha256
+from threading import Lock
 from time import monotonic
 from uuid import uuid4
 
 from sqlalchemy import and_, or_, select
 from sqlalchemy.exc import SQLAlchemyError
 
+from backend.config import get_settings
 from backend.database import SQLITE_BUSY_TIMEOUT_MS, SessionLocal
 from backend.models.conversation import Conversation, Message, MessageRole
 from backend.models.question_profile import QuestionProfileEvidence as Evidence, QuestionProfilePreference as Preference
@@ -40,6 +42,20 @@ class CompletedTurn:
     config_revision: int
     image_anchor: bool = False
     origin: tuple[int, int] | None = None
+
+
+@dataclass(frozen=True)
+class RetryOrigin:
+    student_id: int
+    subject: str
+    classroom_id: int | None
+    generation: int
+    config_revision: int
+    started_at: datetime
+    conversation_id: int
+    user_message_id: int
+    origin: tuple[int, int]
+    expires: float
 
 
 @dataclass(frozen=True)
@@ -269,6 +285,73 @@ class QuestionProfileCollector:
         self.counters = Counter()
         self.delays = deque(maxlen=256)
         self.pilot_size = 0
+        self._retry_origins: OrderedDict[tuple[int, str], RetryOrigin] = OrderedDict()
+        self._origin_lock = Lock()
+
+    @contextmanager
+    def isolated_chat_hook(self):
+        try:
+            yield
+        except Exception:
+            self.counters["chat_hook_failed"] += 1
+
+    def clear_retry_origins(self, student_id=None, subject=None):
+        with self._origin_lock:
+            for key, receipt in list(self._retry_origins.items()):
+                if (student_id is None or student_id == receipt.student_id) and (subject is None or subject == receipt.subject):
+                    del self._retry_origins[key]
+
+    def _trim_retry_origins(self, snapshot):
+        with self._origin_lock:
+            for key, receipt in list(self._retry_origins.items()):
+                consent = snapshot[1].get(receipt.student_id) if snapshot else None
+                if (receipt.expires <= monotonic() or not consent or snapshot[0].revision != receipt.config_revision
+                        or receipt.subject not in snapshot[0].subjects or consent[:2] != (receipt.generation, receipt.classroom_id)
+                        or receipt.started_at < consent[2][receipt.subject]):
+                    del self._retry_origins[key]
+
+    def remember_retry_origin(self, db, *, request_id, student_id, subject, classroom_id,
+                              started_at, conversation_id, user_message_id, origin):
+        if not self.admits(student_id, classroom_id) or not user_message_id:
+            return
+        with self._origin_lock:
+            config = profiles.read_config(db)
+            pref = profiles.current_preference(db, student_id)
+            if not pref or subject not in config.subjects:
+                return
+            receipt = RetryOrigin(
+                student_id, subject, classroom_id, pref.generation, config.revision, started_at,
+                conversation_id, user_message_id, origin, monotonic() + get_settings().chat_request_replay_ttl_seconds,
+            )
+            if self._retry_origin_valid(db, receipt, started_at):
+                key = (student_id, request_id)
+                self._retry_origins[key] = receipt
+                self._retry_origins.move_to_end(key)
+                if len(self._retry_origins) > QUEUE_CAPACITY:
+                    self._retry_origins.popitem(last=False)
+
+    def retry_origin(self, db, *, request_id, student_id, subject, classroom_id, started_at,
+                     conversation_id, user_message_id):
+        with self._origin_lock:
+            receipt = self._retry_origins.pop((student_id, request_id), None)
+        if (receipt and receipt.expires > monotonic() and receipt.subject == subject
+                and receipt.classroom_id == classroom_id and receipt.conversation_id == conversation_id
+                and receipt.user_message_id == user_message_id and self._retry_origin_valid(db, receipt, started_at)):
+            return receipt.origin
+        return None
+
+    @staticmethod
+    def _retry_origin_valid(db, receipt, started_at):
+        question = db.get(Message, receipt.user_message_id)
+        conversation = db.get(Conversation, receipt.conversation_id)
+        return bool(
+            question and question.role == MessageRole.USER and question.conversation_id == receipt.conversation_id
+            and conversation and conversation.student_id == receipt.student_id and conversation.deleted_by_student_at is None
+            and _authorized(db, receipt, receipt.classroom_id, min(
+                receipt.started_at, started_at, profiles.naive_utc(question.created_at),
+            ))
+            and _verified_origin(db, question, receipt.origin)
+        )
 
     def refresh(self):
         with self.factory() as db:
@@ -284,7 +367,8 @@ class QuestionProfileCollector:
             if len(pairs) > PILOT_LIMIT:
                 return None, 0
             enabled = {
-                user.id: (pref.generation, user.classroom_id, profiles.naive_utc(pref.record_since))
+                user.id: (pref.generation, user.classroom_id,
+                          {subject: profiles.cutoff(pref, subject) for subject in config.subjects})
                 for user, pref in pairs if profiles.eligible_user(user, config) and pref.record_since
             }
             return (config, enabled, monotonic()), len(enabled)
@@ -304,7 +388,7 @@ class QuestionProfileCollector:
         config, enabled, _ = snapshot
         consent = enabled.get(student_id)
         if (not consent or consent[1] != classroom_id or subject not in config.subjects
-                or started_at < max(consent[2], profiles.naive_utc(config.changed_at))):
+                or started_at < max(consent[2][subject], profiles.naive_utc(config.changed_at))):
             return
         self.counters["eligible"] += 1
         try:
@@ -343,6 +427,7 @@ class QuestionProfileCollector:
                     except SQLAlchemyError:
                         self.snapshot, self.pilot_size = None, 0
                         self.counters["snapshot_failed"] += 1
+                    self._trim_retry_origins(self.snapshot)
                     refresh_at = timestamp + SNAPSHOT_PERIOD
                 if timestamp >= purge_at:
                     try:
@@ -371,6 +456,7 @@ class QuestionProfileCollector:
         finally:
             self.snapshot = None
             self.pilot_size = 0
+            self.clear_retry_origins()
 
     def _purge(self):
         with self.factory() as reader:

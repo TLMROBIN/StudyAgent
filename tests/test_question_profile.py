@@ -391,3 +391,84 @@ def test_profile_reads_recheck_a_switch_that_changes_during_response(local, monk
                         json={"action": "correct", "reason_code": "wrong_source"}).status_code == 404
     assert client.delete(BASE_URL + "/evidence?scope=all&generation=1",
                          headers={"If-Match": "1"}).status_code == 204
+
+
+def test_paused_retry_metadata_expires_at_seven_days_without_changing_normal_evidence(local):
+    factory, client = local
+    _enable_history_fixture(local)
+    normal = _record(factory, _seed(factory, offset=8))
+    failing = _seed(factory)
+    assert worker.register(factory, failing)
+    job = worker.claim(factory)
+    assert job is not None
+    assert worker.finish(factory, job, None) == "retry"
+    timestamp = profiles.now_utc()
+    with factory.begin() as db:
+        pending = db.get(Evidence, job.evidence_id)
+        pending.created_at = timestamp - timedelta(days=7)
+        pending.updated_at = timestamp - timedelta(minutes=3)
+        db.get(Evidence, normal).created_at = timestamp - timedelta(days=8)
+        pending.attempts = 2
+    assert _configure(client, revision=1, enabled=False).status_code == 200
+    with factory.begin() as db:
+        profiles.purge_expired(db, timestamp - timedelta(microseconds=1))
+    with factory() as db:
+        assert db.get(Evidence, job.evidence_id) is not None
+    with factory.begin() as db:
+        profiles.purge_expired(db, timestamp)
+    with factory() as db:
+        assert db.get(Evidence, job.evidence_id) is None
+        assert db.get(Evidence, normal).state == "ready"
+        assert db.get(Message, failing.user_message_id).content is not None
+    with factory.begin() as db:
+        profiles.purge_expired(db, timestamp + timedelta(days=1))
+    with factory() as db:
+        assert db.get(Evidence, job.evidence_id) is None
+        assert db.get(Evidence, normal).state == "ready"
+
+
+def test_retry_source_receipt_requires_scope_and_preserves_no_old_generation(local, monkeypatch):
+    from backend.routers import question_profile as profile_routes
+
+    factory, client = local
+    _enable_history_fixture(local)
+    collector = worker.QuestionProfileCollector(factory)
+    monkeypatch.setattr(profile_routes, "question_profile_collector", collector)
+    option = "速度方向为什么发生变化？"
+    parent = _seed(factory, suggested=[option])
+    attempt = _seed(factory, conversation_id=parent.conversation_id, utterance=option, status="failed")
+    parameters = dict(student_id=1, classroom_id=1, started_at=attempt.started_at,
+                      conversation_id=attempt.conversation_id, user_message_id=attempt.user_message_id)
+    origin = (parent.assistant_message_id, 0)
+    with factory.begin() as db:
+        cfg = profiles.read_config(db)
+        cfg.subjects = ["物理"]
+        profiles.record_config(db, cfg, 3)
+    collector.snapshot, collector.pilot_size = collector.refresh()
+    assert collector.admits(1, 1)
+    with factory() as db:
+        collector.remember_retry_origin(db, request_id="other-subject", subject="语文", origin=origin, **parameters)
+        assert not collector._retry_origins
+        collector.remember_retry_origin(db, request_id="not-matched", subject="物理",
+                                        origin=(parent.assistant_message_id, 7), **parameters)
+        assert not collector._retry_origins
+        collector.remember_retry_origin(db, request_id="qualified", subject="物理", origin=origin, **parameters)
+        assert collector.retry_origin(db, request_id="qualified", subject="物理", **parameters) == origin
+        assert collector.retry_origin(db, request_id="qualified", subject="物理", **parameters) is None
+        collector.remember_retry_origin(db, request_id="before-withdraw", subject="物理", origin=origin, **parameters)
+        assert collector._retry_origins
+    assert _preference(client, revision=1, enabled=False).status_code == 200
+    assert not collector._retry_origins
+    assert _preference(client, revision=2, enabled=True).status_code == 200
+    collector.snapshot, collector.pilot_size = collector.refresh()
+    with factory() as db:
+        collector.remember_retry_origin(db, request_id="stale", subject="物理", origin=origin, **parameters)
+        assert not collector._retry_origins
+
+
+def test_profile_side_effect_guard_does_not_consume_cancellation():
+    collector = worker.QuestionProfileCollector()
+    with pytest.raises(asyncio.CancelledError):
+        with collector.isolated_chat_hook():
+            raise asyncio.CancelledError
+    assert collector.counters["chat_hook_failed"] == 0

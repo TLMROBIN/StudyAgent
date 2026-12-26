@@ -50,7 +50,6 @@ from backend.models.schemas import (
     ChatSubjectOptionRead,
     ChatRequest,
     ChatRetryCheck,
-    QuestionInputOrigin,
     ConversationRead,
     ConversationSummaryRead,
     PinConversationRequest,
@@ -2709,20 +2708,12 @@ async def _stream_chat(
     started = perf_counter()
     profile_started = None
     profile_origin = None
-    if (
-        current_user.role == UserRole.STUDENT and not imported
-        and question_profile_collector.admits(current_user.id, current_user.classroom_id)
-    ):
-        profile_started = datetime.now(UTC).replace(tzinfo=None)
-        if payload.retry_of:
-            with suppress(Exception):
-                prior_origin = request_replay_service.load_question_origin(
-                    user_id=current_user.id, request_id=payload.retry_of,
-                )
-                if prior_origin:
-                    profile_origin = QuestionInputOrigin.model_validate(prior_origin)
-        else:
-            profile_origin = payload.question_input_origin
+    if current_user.role == UserRole.STUDENT and not imported:
+        with question_profile_collector.isolated_chat_hook():
+            if question_profile_collector.admits(current_user.id, current_user.classroom_id):
+                profile_started = datetime.now(UTC).replace(tzinfo=None)
+                if payload.question_input_origin and not payload.retry_of:
+                    profile_origin = (payload.question_input_origin.assistant_message_id, payload.question_input_origin.option_index)
     chat_request_total.inc()
     has_image_turn = image_upload is not None
     chat_attempt = getattr(request.state, "chat_attempt", None)
@@ -2973,7 +2964,6 @@ async def _stream_chat(
                     turn_index=user_turn_index,
                     subject=payload.subject,
                     role_snapshot=role_snapshot.replay_snapshot(),
-                    question_input_origin=profile_origin.model_dump() if profile_origin else None,
                 )
 
     request.state.chat_user_turn_index = user_turn_index
@@ -3284,7 +3274,6 @@ async def _stream_chat(
                 turn_index=user_turn_index,
                 subject=payload.subject,
                 role_snapshot=role_snapshot.replay_snapshot(),
-                question_input_origin=profile_origin.model_dump() if profile_origin else None,
             )
 
     request.state.chat_conversation_created_at = conversation.created_at.isoformat()
@@ -4001,6 +3990,18 @@ async def _stream_chat(
                 media_type="text/event-stream",
             )
 
+    profile_scope = (
+        profile_started is not None and not role_snapshot.applied
+        and not practice_review_turn and decision.subject == subject
+    )
+    if profile_scope and payload.retry_of and not has_image_turn:
+        with question_profile_collector.isolated_chat_hook(), Session(bind=db.get_bind()) as profile_db:
+            profile_origin = question_profile_collector.retry_origin(
+                profile_db, request_id=payload.retry_of, student_id=current_user.id,
+                subject=subject, classroom_id=current_user.classroom_id, started_at=profile_started,
+                conversation_id=conversation.id, user_message_id=getattr(request.state, "chat_user_message_id", None),
+            )
+
     quota_reservation: QuotaReservation | None = None
     if payload.deep_reasoning:
         prompt.messages[0]["content"] += (
@@ -4487,20 +4488,19 @@ async def _stream_chat(
                     guidance_stage_total.labels(stage=prompt.stage.value).inc()
                 chat_body_completed_seconds.observe(perf_counter() - started)
                 if (
-                    profile_started is not None and new_assistant and provider_stream_started
-                    and not profile_safety_rewrite and not disconnected and not practice_review_turn
-                    and not role_snapshot.applied and decision.subject == subject
+                    profile_scope and new_assistant and provider_stream_started
+                    and not profile_safety_rewrite and not disconnected
                     and (not has_image_turn or (
                         image_understanding is not None and image_understanding.confidence_level == "high"
                         and bool(image_understanding.question_text) and not image_understanding.uncertainties
                     ))
                 ):
-                    question_profile_collector.offer(
-                        student_id=current_user.id, conversation_id=conversation.id, user_message_id=user_message_id,
-                        assistant_message_id=assistant_message_id, subject=subject, classroom_id=current_user.classroom_id,
-                        started_at=profile_started, image_anchor=has_image_turn,
-                        origin=(profile_origin.assistant_message_id, profile_origin.option_index) if profile_origin else None,
-                    )
+                    with question_profile_collector.isolated_chat_hook():
+                        question_profile_collector.offer(
+                            student_id=current_user.id, conversation_id=conversation.id, user_message_id=user_message_id,
+                            assistant_message_id=assistant_message_id, subject=subject, classroom_id=current_user.classroom_id,
+                            started_at=profile_started, image_anchor=has_image_turn, origin=profile_origin,
+                        )
                 yield _sse_event("done", {
                     "content": emitted_text, "assets": [], "suggested_replies": [],
                     "learning_summary": learning_summary,
@@ -4555,6 +4555,14 @@ async def _stream_chat(
                 exc.code in {"upstream_busy", "selected_model_unavailable"}
                 and exc.rejected_before_output and not provider_stream_started
             )
+            if (profile_scope and profile_origin and payload.request_id and not has_image_turn
+                    and request.state.chat_retryable_rejection):
+                with question_profile_collector.isolated_chat_hook(), Session(bind=db.get_bind()) as profile_db:
+                    question_profile_collector.remember_retry_origin(
+                        profile_db, request_id=payload.request_id, student_id=current_user.id, subject=subject,
+                        classroom_id=current_user.classroom_id, started_at=profile_started, conversation_id=conversation.id,
+                        user_message_id=getattr(request.state, "chat_user_message_id", None), origin=profile_origin,
+                    )
             # Do not persist, reward, cache or replay incomplete/fabricated answers.
             emitted_text = ""
             yield _sse_event("error", {
