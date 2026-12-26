@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, inject, nextTick, onBeforeUnmount, onMounted, reactive, ref, shallowRef, watch } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
-import { useRouter } from 'vue-router'
+import { useRoute, useRouter } from 'vue-router'
 
 import { rememberConversation, recalledConversation } from '../utils/chatSession'
 
@@ -36,8 +36,10 @@ import {
   type IncentiveGrant,
   type IncentiveSummary,
   type NotificationItem,
+  type QuestionInputOrigin,
   type QuestionRecommendation,
 } from '../utils/api'
+import { isValidQuestionInputOrigin, parsePositiveIntQuery } from '../utils/questionProfile'
 import { forceLoginRedirect } from '../utils/navigation'
 import {
   createCroppedImageFile,
@@ -223,6 +225,9 @@ const noticesOpen = ref(false)
 const chatBanDialogVisible = ref(false)
 const chatBanDialogMessage = ref('')
 const router = useRouter()
+const route = useRoute()
+const profileReturnSubject = ref<string | null>(null)
+const locatedMessageId = ref<number | null>(null)
 defineExpose({
   openHistory: () => { historyOpen.value = true },
   newQuestion: () => { if (!sending.value && !resolveSubmitting.value) startNewConversation() },
@@ -453,6 +458,7 @@ interface SubmittedDraft {
   imageMessageId: number | null
   userMessageId?: number
   resendAllowed?: boolean
+  questionInputOrigin?: QuestionInputOrigin | null
 }
 const submittedDraft = shallowRef<SubmittedDraft | null>(null)
 const retryMessageId = ref<number | null>(null)
@@ -654,7 +660,12 @@ function restoreDraftSubmission(storageKey: string) {
     if (typeof stored?.requestId === 'string' && stored.requestId.length > 0
       && stored.requestId.length <= 64 && typeof stored.text === 'string'
       && (stored.imageMessageId === null || (Number.isInteger(stored.imageMessageId) && stored.imageMessageId >= 0))) {
-      draft = stored
+      draft = {
+        ...stored,
+        questionInputOrigin: isValidQuestionInputOrigin(stored.questionInputOrigin)
+          ? stored.questionInputOrigin
+          : null,
+      }
     }
   } catch { /* Older or invalid storage. */ }
   submittedDraft.value = draft
@@ -682,6 +693,9 @@ function rememberDraftSubmission(storageKey: string, pending: PendingChat, resen
     imageMessageId: pending.hadImage ? pending.userMessageId ?? 0 : null,
     userMessageId: pending.userMessageId,
     resendAllowed,
+    questionInputOrigin: isValidQuestionInputOrigin(pending.questionInputOrigin)
+      ? pending.questionInputOrigin
+      : null,
   }
   retryMessageId.value = null
   submittedDraft.value = draft
@@ -1047,6 +1061,7 @@ async function refreshChatModelStatuses() {
 
 async function openConversation(id: number): Promise<boolean> {
   followLatest.value = true
+  locatedMessageId.value = null
   try {
     const { data } = await api.get<ChatConversationRead>(`/chat/history/${id}`)
     resetMaterial()
@@ -1184,6 +1199,8 @@ function startNewConversation(options: { subject?: string } = {}): boolean {
     return false
   }
   followLatest.value = true
+  locatedMessageId.value = null
+  profileReturnSubject.value = null
   resetMaterial()
   leaveEntry()
   currentConversationId.value = null
@@ -1356,6 +1373,7 @@ interface PendingChat {
   editMessageId?: number | null
   hadImage?: boolean
   userMessageId?: number
+  questionInputOrigin?: QuestionInputOrigin | null
 }
 let activePendingChat: PendingChat | null = null
 let activeChatImage: File | null = null
@@ -2325,21 +2343,25 @@ function applyRecommendationToInput(item: QuestionRecommendation) {
   ElMessage.success('题目已带入输入框，可继续追问')
 }
 
-function normalizeSuggestedReplies(value: unknown): string[] {
+function normalizeSuggestedReplyOptions(value: unknown): Array<{ text: string; optionIndex: number }> {
   if (!Array.isArray(value)) {
     return []
   }
-  const replies: string[] = []
+  const replies: Array<{ text: string; optionIndex: number }> = []
   const seen = new Set<string>()
-  value.forEach((item) => {
+  value.forEach((item, index) => {
     const reply = String(item || '').trim()
     if (!reply || seen.has(reply)) {
       return
     }
-    replies.push(reply)
+    replies.push({ text: reply, optionIndex: index })
     seen.add(reply)
   })
   return replies.slice(0, 3)
+}
+
+function normalizeSuggestedReplies(value: unknown): string[] {
+  return normalizeSuggestedReplyOptions(value).map((item) => item.text)
 }
 
 function clearActiveSuggestedReplies() {
@@ -2358,15 +2380,29 @@ function canShowSuggestedReplies(index: number, item: ChatMessageRead): boolean 
     && normalizeSuggestedReplies(item.suggested_replies).length > 0
 }
 
-async function sendSuggestedReply(reply: string) {
+async function sendSuggestedReply(reply: string, assistantMessageId?: number, optionIndex?: number) {
   const message = reply.trim()
   if (!message || sending.value || composerLocked.value || form.message.trim() || pendingImageFile.value) {
     return
   }
+  const origin: QuestionInputOrigin | null = authStore.user?.role === 'student'
+    && typeof assistantMessageId === 'number'
+    && Number.isInteger(assistantMessageId)
+    && assistantMessageId > 0
+    && typeof optionIndex === 'number'
+    && Number.isInteger(optionIndex)
+    && optionIndex >= 0
+    ? {
+        kind: 'assistant_option',
+        source_assistant_message_id: assistantMessageId,
+        option_index: optionIndex,
+      }
+    : null
   clearActiveSuggestedReplies()
   form.message = message
   await nextTick()
-  await sendMessage()
+  if (matchesSubmittedDraft.value) return
+  await runMessage(undefined, null, undefined, undefined, origin)
 }
 
 async function sendMessage() {
@@ -2449,6 +2485,7 @@ async function runMessage(
   recoveredAttachment: ChatMessageAttachment | null = null,
   revision?: StoppedQuestion & { text: string },
   retry?: SubmittedDraft,
+  origin?: QuestionInputOrigin | null,
 ) {
   if (!recovery && (revision ? !canResendEditedQuestion.value : !canSend.value)) {
     return
@@ -2468,6 +2505,13 @@ async function runMessage(
     url: pendingImagePreviewUrl.value,
   } satisfies ChatMessageAttachment : recoveredAttachment
   const content = message || (attachment || recovery ? IMAGE_ONLY_PLACEHOLDER : '')
+  const resolvedOrigin = revision
+    ? null
+    : (isValidQuestionInputOrigin(origin)
+        ? origin
+        : isValidQuestionInputOrigin(retry?.questionInputOrigin)
+          ? retry.questionInputOrigin
+          : null)
   const pending: PendingChat = recovery ?? {
     requestId: typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function' ? crypto.randomUUID() : `chat-${Date.now()}-${Math.random().toString(16).slice(2)}`,
     subject: form.subject,
@@ -2479,6 +2523,7 @@ async function runMessage(
     editMessageId: revision?.messageId,
     hadImage: Boolean(attachment),
     userMessageId: retry?.userMessageId,
+    questionInputOrigin: resolvedOrigin,
   }
   savePendingChat(pending)
   activeChatImage = image
@@ -2519,6 +2564,9 @@ async function runMessage(
         retry_of: retry?.requestId,
         retry_image_message_id: retry?.imageMessageId || undefined,
         image: retry ? null : image,
+        question_input_origin: isValidQuestionInputOrigin(pending.questionInputOrigin)
+          ? pending.questionInputOrigin
+          : undefined,
       },
       ({ event, data }) => {
         if (controller.signal.aborted || streamAbortController !== controller) return
@@ -2812,6 +2860,53 @@ onBeforeUnmount(() => {
   clearLocalAttachmentUrls()
 })
 
+async function openLocatedConversationFromQuery(): Promise<boolean> {
+  if (initialChat || authStore.user?.role !== 'student') return false
+  const conversationId = parsePositiveIntQuery(route.query.conversation_id)
+  if (!conversationId) return false
+  const messageId = parsePositiveIntQuery(route.query.message_id)
+  const fromProfile = route.query.source === 'question_profile'
+  const subjectHint = typeof route.query.subject === 'string' && route.query.subject.trim()
+    ? route.query.subject.trim()
+    : null
+  const opened = await openConversation(conversationId)
+  if (!opened) return false
+  if (fromProfile) {
+    profileReturnSubject.value = subjectHint || form.subject || '物理'
+  }
+  if (messageId) {
+    locatedMessageId.value = messageId
+    await nextTick()
+    requestAnimationFrame(() => {
+      const targetEl = document.getElementById(`msg-${messageId}`)
+      if (targetEl) {
+        followLatest.value = false
+        targetEl.setAttribute('tabindex', '-1')
+        targetEl.scrollIntoView({ block: 'center', behavior: 'auto' })
+        targetEl.focus({ preventScroll: true })
+        screenReaderAnnouncement.value = '已定位到对应的历史提问消息。'
+      }
+    })
+  }
+  return true
+}
+
+function returnToQuestionProfile() {
+  const subject = profileReturnSubject.value || form.subject || '物理'
+  profileReturnSubject.value = null
+  locatedMessageId.value = null
+  void router.push({ path: '/student/growth', query: { subject } })
+}
+
+watch(
+  () => [route.query.conversation_id, route.query.message_id, route.query.source] as const,
+  ([nextConv], [prevConv]) => {
+    if (nextConv && nextConv !== prevConv && !initialChat) {
+      void openLocatedConversationFromQuery()
+    }
+  },
+)
+
 onMounted(async () => {
   window.addEventListener('studyagent:freeze',freezeChat)
   window.addEventListener('studyagent:visible',recheckMaterial)
@@ -2826,7 +2921,9 @@ onMounted(async () => {
     console.error(error)
     ElMessage.warning('学习记录暂时无法加载，不影响开始新的提问。')
   }
-  const restoredPending = initialChat ? await openConversation(initialChat) : await restorePendingChat()
+  const restoredPending = initialChat
+    ? await openConversation(initialChat)
+    : (await openLocatedConversationFromQuery() || await restorePendingChat())
   if (initialChat && !restoredPending) { contextUnavailable.value = true; return }
   if (initialChat) requestAnimationFrame(() => restorePosition(chatStreamRef.value))
   const restoredDraft = restoredPending || await restoreLatestDraftContext() || await restoreLastConversation()
@@ -2847,6 +2944,7 @@ onMounted(async () => {
     <section class="chat-panel study-surface">
       <header class="study-session-header">
         <button v-if="returnLink" class="ghost-button campus-return" @click="returnToSource">返回{{ returnLink.startsWith('/physics/') ? '练习' : '动画' }}</button>
+        <button v-else-if="profileReturnSubject" type="button" class="ghost-button campus-return" @click="returnToQuestionProfile">返回提问记录</button>
         <div class="study-session-heading">
           <div class="study-session-title-row">
             <h1>{{ sessionTitle }}</h1>
@@ -3044,7 +3142,13 @@ onMounted(async () => {
               <button v-if="assetFailed(item.attachment)" type="button" class="ghost-button" @click="retryMessageAttachment(item.attachment)">重试加载题图</button>
             </div>
             <p v-if="item.error" class="chat-error" role="alert">{{ item.error }}</p>
-            <div class="message-body" :id="item.id ? 'msg-'+item.id : undefined" :data-hint-id="item.hint_id || undefined" v-html="renderMessageBody(item.content, item.assets || [])"></div>
+            <div
+              class="message-body"
+              :class="{ 'message-body--located': item.id && locatedMessageId === item.id }"
+              :id="item.id ? 'msg-'+item.id : undefined"
+              :data-hint-id="item.hint_id || undefined"
+              v-html="renderMessageBody(item.content, item.assets || [])"
+            ></div>
             <PhysicsLinks v-if="form.subject==='物理' && item.role==='assistant' && item.physics_resources && item.id && currentConversationId && !contextUnavailable && !currentConversationArchived" :key="item.id" :message="item.id" :conversation="currentConversationId" :scroll="scrollPosition" />
             <p
               v-if="messageDeliveryLabel(item)"
@@ -3066,14 +3170,14 @@ onMounted(async () => {
             aria-label="可选回复"
           >
             <button
-              v-for="reply in normalizeSuggestedReplies(item.suggested_replies)"
-              :key="reply"
+              v-for="option in normalizeSuggestedReplyOptions(item.suggested_replies)"
+              :key="option.text"
               type="button"
               class="suggested-reply-chip"
               :disabled="sending"
-              @click="sendSuggestedReply(reply)"
+              @click="sendSuggestedReply(option.text, item.id, option.optionIndex)"
             >
-              {{ reply }}
+              {{ option.text }}
             </button>
           </div>
         </div>
@@ -3707,4 +3811,6 @@ onMounted(async () => {
 .campus-material h2 {font-size:1.1rem;margin:0 0 8px}
 .campus-material img {max-width:100%;max-height:44vh;object-fit:contain}
 .campus-return {min-width:44px;min-height:44px}
+.message-body--located {border-radius:10px;outline:2px solid var(--brand);outline-offset:6px;background:rgba(15,118,110,0.08)}
+.bubble.user .message-body--located {outline:2px solid #f7c97e;background:rgba(255,255,255,0.16)}
 </style>

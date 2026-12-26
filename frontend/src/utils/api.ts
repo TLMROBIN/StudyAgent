@@ -8,6 +8,27 @@ import {
   generation,
   requireGeneration,
 } from './authSession'
+import {
+  isValidQuestionInputOrigin,
+  resolveRevisionTag,
+  type QuestionInputOrigin,
+  type QuestionProfileCorrectionPayload,
+  type QuestionProfileEvidenceItem,
+  type QuestionProfileEvidencePage,
+  type QuestionProfilePreferences,
+  type QuestionProfilePreferencesUpdatePayload,
+  type QuestionProfileSummary,
+} from './questionProfile'
+
+export type {
+  QuestionInputOrigin,
+  QuestionProfileCorrectionPayload,
+  QuestionProfileEvidenceItem,
+  QuestionProfileEvidencePage,
+  QuestionProfilePreferences,
+  QuestionProfilePreferencesUpdatePayload,
+  QuestionProfileSummary,
+} from './questionProfile'
 
 declare module 'axios' {
   interface AxiosRequestConfig<D = any> {
@@ -122,6 +143,7 @@ export interface StreamChatRequest {
   deep_reasoning?: boolean
   role_id?: number | null
   image?: File | null
+  question_input_origin?: QuestionInputOrigin | null
 }
 
 export interface ChatModelOption {
@@ -1017,6 +1039,10 @@ function buildStreamChatFormData(payload: StreamChatRequest): FormData {
     formData.append('image', payload.image)
   }
 
+  if (isValidQuestionInputOrigin(payload.question_input_origin)) {
+    formData.append('question_input_origin', JSON.stringify(payload.question_input_origin))
+  }
+
   return formData
 }
 
@@ -1126,4 +1152,156 @@ export async function praiseStudent(studentId: number, content: string): Promise
     content,
   })
   return data
+}
+
+function readHeaderEtag(headers: unknown): string | null {
+  if (!headers || typeof headers !== 'object') return null
+  const record = headers as Record<string, unknown>
+  const value = record.etag ?? record.ETag
+  return typeof value === 'string' && value.trim() ? value.trim() : null
+}
+
+export async function fetchQuestionProfilePreferences(signal?: AbortSignal): Promise<QuestionProfilePreferences> {
+  const response = await api.get<QuestionProfilePreferences>('/question-profile/me/preferences', {
+    signal,
+    headers: { 'Cache-Control': 'no-store' },
+  })
+  const headerEtag = readHeaderEtag(response.headers)
+  return {
+    ...response.data,
+    etag: headerEtag || resolveRevisionTag(response.data.etag, response.data.revision),
+  }
+}
+
+export async function updateQuestionProfilePreferences(
+  payload: QuestionProfilePreferencesUpdatePayload,
+  ifMatch: string,
+): Promise<QuestionProfilePreferences> {
+  const tag = ifMatch.trim()
+  if (!tag) {
+    throw new Error('缺少偏好修订版本，请刷新后重试')
+  }
+  const response = await api.put<QuestionProfilePreferences>('/question-profile/me/preferences', payload, {
+    headers: {
+      'If-Match': tag,
+      'Cache-Control': 'no-store',
+    },
+  })
+  const headerEtag = readHeaderEtag(response.headers)
+  return {
+    ...response.data,
+    etag: headerEtag || resolveRevisionTag(response.data.etag, response.data.revision),
+  }
+}
+
+export async function fetchQuestionProfileSummary(
+  subject: string,
+  signal?: AbortSignal,
+): Promise<QuestionProfileSummary> {
+  const trimmed = subject.trim()
+  if (!trimmed) {
+    throw new Error('查询提问记录摘要必须指定学科')
+  }
+  const { data } = await api.get<QuestionProfileSummary>('/question-profile/me', {
+    signal,
+    params: { subject: trimmed },
+    headers: { 'Cache-Control': 'no-store' },
+  })
+  return data
+}
+
+export async function fetchQuestionProfileEvidence(
+  subject: string,
+  options: { cursor?: string | null; limit?: number; signal?: AbortSignal } = {},
+): Promise<QuestionProfileEvidencePage> {
+  const trimmed = subject.trim()
+  if (!trimmed) {
+    throw new Error('查询提问证据必须指定学科')
+  }
+  const limit = Math.min(30, Math.max(1, options.limit ?? 10))
+  const params: Record<string, string | number> = { subject: trimmed, limit }
+  if (options.cursor) params.cursor = options.cursor
+  const { data } = await api.get<QuestionProfileEvidencePage>('/question-profile/me/evidence', {
+    signal: options.signal,
+    params,
+    headers: { 'Cache-Control': 'no-store' },
+  })
+  return {
+    ...data,
+    items: (data.items || []).map((item) => ({
+      ...item,
+      etag: resolveRevisionTag(item.etag, item.revision),
+    })),
+  }
+}
+
+export async function patchQuestionProfileEvidence(
+  evidenceId: number,
+  payload: QuestionProfileCorrectionPayload,
+  ifMatch: string,
+): Promise<QuestionProfileEvidenceItem> {
+  const tag = ifMatch.trim()
+  if (!tag) {
+    throw new Error('缺少证据修订版本，请刷新后重试')
+  }
+  const response = await api.patch<QuestionProfileEvidenceItem>(
+    `/question-profile/me/evidence/${evidenceId}`,
+    payload,
+    {
+      headers: {
+        'If-Match': tag,
+        'Cache-Control': 'no-store',
+      },
+    },
+  )
+  const headerEtag = readHeaderEtag(response.headers)
+  return {
+    ...response.data,
+    etag: headerEtag || resolveRevisionTag(response.data.etag, response.data.revision),
+  }
+}
+
+export async function deleteQuestionProfileEvidenceItem(
+  evidenceId: number,
+  ifMatch?: string,
+): Promise<void> {
+  const headers: Record<string, string> = { 'Cache-Control': 'no-store' }
+  if (ifMatch?.trim()) headers['If-Match'] = ifMatch.trim()
+  await api.delete(`/question-profile/me/evidence/${evidenceId}`, { headers })
+}
+
+export async function deleteQuestionProfileSubjectEvidence(
+  subject: string,
+  ifMatch?: string,
+): Promise<void> {
+  const trimmed = subject.trim()
+  if (!trimmed) {
+    throw new Error('按学科删除必须指定有效学科，不能省略学科参数')
+  }
+  const headers: Record<string, string> = { 'Cache-Control': 'no-store' }
+  if (ifMatch?.trim()) headers['If-Match'] = ifMatch.trim()
+  await api.delete('/question-profile/me/evidence', {
+    params: { subject: trimmed },
+    headers,
+  })
+}
+
+export async function deleteAllQuestionProfileEvidence(
+  ifMatch: string,
+  generationValue: number,
+): Promise<void> {
+  const tag = ifMatch.trim()
+  if (!tag) {
+    throw new Error('全部删除需要当前偏好修订版本，请刷新后重试')
+  }
+  if (!Number.isInteger(generationValue) || generationValue < 0) {
+    throw new Error('全部删除需要有效的授权世代')
+  }
+  await api.delete('/question-profile/me/evidence', {
+    params: { scope: 'all', generation: generationValue },
+    headers: {
+      'If-Match': tag,
+      'Cache-Control': 'no-store',
+    },
+  })
 }

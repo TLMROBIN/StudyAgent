@@ -79,12 +79,26 @@ try {
     assert.equal((options?.body as FormData).get('retry_of'), 'previous-request')
     assert.equal((options?.body as FormData).get('retry_image_message_id'), '42')
     assert.equal((options?.body as FormData).get('image'), null)
+    assert.equal((options?.body as FormData).get('question_input_origin'), null)
     return new Response(
       'event: error\ndata: {"code":"upstream_busy","message":"答疑服务暂时繁忙，请稍后重试。","retry_allowed":true}\n\n',
     )
   }
   await assert.rejects(streamChat({ ...payload, retry_of: 'previous-request', retry_image_message_id: 42 }, () => {}), (error) =>
     error instanceof StreamResponseError && error.code === 'upstream_busy' && error.retryAllowed)
+
+  globalThis.fetch = async (_url, options) => {
+    const body = options?.body as FormData
+    assert.equal(
+      body.get('question_input_origin'),
+      JSON.stringify({ kind: 'assistant_option', source_assistant_message_id: 88, option_index: 1 }),
+    )
+    return new Response('event: done\ndata: {"content":"请说说你选这一步的依据。"}\n\n')
+  }
+  await streamChat({
+    ...payload,
+    question_input_origin: { kind: 'assistant_option', source_assistant_message_id: 88, option_index: 1 },
+  }, () => {})
 
   for (const status of [405, 503]) {
     const attempts: string[] = []
