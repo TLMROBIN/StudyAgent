@@ -3,10 +3,11 @@ from dataclasses import dataclass, replace
 from datetime import timedelta
 from enum import StrEnum
 import re
+from unicodedata import normalize
 
 SCHEMA_VERSION = 1
-RULEBOOK_VERSION = "sa-gph-4"
-EXTRACTOR_VERSION = "explicit-rules-4"
+RULEBOOK_VERSION = "sa-gph-5"
+EXTRACTOR_VERSION = "explicit-rules-5"
 SUBJECTS = ("物理", "语文")
 MAX_OBSERVED_REPLY = 16000
 
@@ -83,7 +84,9 @@ REFERENCE = re.compile(r"^(?:按|用|照)你(?:刚才|上次)?(?:说|提到|建�
 SOURCE_SWITCH = re.compile(r"[，,。；;]\s*(?=我(?:只|另外|想加|还想)(?:问|加问|想问)|我(?:的)?(?:问题|理由)[：:])")
 BALANCED_QUOTE = re.compile(r'「[^」\r\n]+」|『[^』\r\n]+』|“[^”\r\n]+”|"[^"\r\n]+"')
 NEGATED_REQUEST = re.compile(r"(?:别|不要|不用|不必|不是要|并非要|不想要|不需要|没让|没要|不想)(?:[^，,。；;！？?]{0,9})$")
-FOLLOWUP_SWITCH = re.compile(r"[？?。；;]\s*(?=(?:另外|另一个问题|换个问题|还有一道|再问一个问题)[，,：: ]*)")
+NEW_TASK = r"另一个问题|换个问题|还有一道|再问一个问题"
+TASK_SWITCH_PREFIX = re.compile(rf"^(?:{NEW_TASK})[，,：: ]*")
+FOLLOWUP_SWITCH = re.compile(rf"[？?。；;]\s*(?:(?P<new_task>{NEW_TASK})[，,：: ]*|(?=另外))")
 BARE_REFERENCE = re.compile(
     r"(?:(?:这|那)(?:个|边|里|段|条|句|点|里边)|它|这里|刚才|前面|后面|上面|下一步)"
     r"(?:呢|呀|吗|怎么[做弄写看想]?|怎么办|可以吗|对吗|行不行|要不要|同样吗|一样吗)?[？！?！。]*$"
@@ -91,6 +94,24 @@ BARE_REFERENCE = re.compile(
 MODAL_CHECK = re.compile(r"(?:^|[，,])\s*([A-Za-z]|[\u3400-\u9fff]{1,6}?)(?:能|会|可以)[^，,。！？?]{1,11}[？?]$")
 ANALOGY_REFERENT = re.compile(r"(?:拿|把|将)?什么(?:人|东西|事物|对象)[^。！？?]{0,22}(?:相比|相较|作比较|作对照)")
 MEASURED_COMPARISON = re.compile(r"读数|测量结果|观测值|数值|峰值|幅度|趋势|证据强弱")
+NUMBERED_REFERENCE = re.compile(
+    r"^(?:(?:第\s*)?[一二三四五六七八九十\d①②③④⑤⑥⑦⑧⑨⑩]+\s*(?:小问|小题|问|题|项)|"
+    r"[①②③④⑤⑥⑦⑧⑨⑩])\s*[：:]?\s*"
+)
+ANAPHOR = re.compile(
+    r"(?:这|那)(?:个|一)?(?:步|处|段|条|句(?:话)?|块|个|里|题|式子|代词|词(?:语)?|符号)|"
+    r"(?:这样|那样|这么|那么|这个|那个|它)"
+)
+AUTHOR_QUESTION = r"(?:是)?谁(?:写|撰写|题写|创作|记录)(?:下|了|成)?的?"
+REVERSAL = r"掉头|调头|折返|反向(?:行驶|运动|行进)?|(?:朝|沿)(?:着)?相反方向(?:行驶|运动|行进)?"
+EVENT_REFERENCES = (
+    (re.compile(AUTHOR_QUESTION), re.compile(r"写下|写了|写成|(?:撰写|题写|创作|记录)了(?=[^，。；！？?])")),
+    (re.compile(rf"(?:为什么|为何|为啥|怎么会)(?:会|突然|又|还|就)?(?:{REVERSAL})了?"),
+     re.compile(r"掉头|调头|折返|反向(?:行驶|运动|行进)|(?:朝|沿)(?:着)?相反方向(?:行驶|运动|行进)")),
+)
+UNASSERTED_EVENT = re.compile(
+    r"如果|假如|假设|要是|若|能否|是否|(?:并|从)未|没有|不曾|不会|不确定|不知道|并非|不要|谁|可能|也许|请"
+)
 PROVENANCES = (
     "self_explicit", "student_typed_source_unknown", "assistant_option",
     "teacher_template", "task_text", "mixed", "unknown",
@@ -160,15 +181,42 @@ def visible_support(text: str) -> str:
     if re.search(r"(?:提示[：:]|线索[：:]|试着?(?:先|找|比较)|可以先考虑|"
                  r"^先[^。！？?]{0,15}(?:找|辨认|比较|标|圈|核对|对准|确定))", text):
         return "cue"
-    if re.search(r"你(?:是)?(?:想问|要看|指的是)|你指的是|能说具体些吗|你(?:先)?(?:想|要)核对.{0,18}还是", text):
-        return "clarifying_question"
-    if re.search(r"哪(?:一句|一个|些|个|种|处|句|一处|一项)[^。]{0,20}[？?]$", text):
-        return "clarifying_question"
+    for question in re.findall(r"[^。！？?\n]+(?:[？?]|(?:吗|呢)$)", _without_quotes(text).strip()):
+        if re.search(
+            r"你(?:是)?(?:想问|要看|指的是)|你(?:先)?(?:想|要)核对.{0,18}还是"
+            r"|(?:你)?(?:卡在|没弄清|不确定的?是).{0,7}哪"
+            r"|(?:能|可否|能否|方便).{0,5}(?:说|讲)(?:清楚|具体).{0,18}(?:你想(?:问|确认)|些|一点|吗)"
+            r"|你.{0,8}(?:不懂|不确定).{0,16}还是.{0,7}(?:不懂|不确定)"
+            r"|哪(?:一句|一个|些|个|种|处|句|一处|一项)[^。]{0,20}[？?]$", question,
+        ):
+            return "clarifying_question"
     return UNKNOWN
 
 
+def _short_form(segment: str) -> str:
+    return normalize("NFKC", NUMBERED_REFERENCE.sub("", segment.strip())).strip(" ？?。！!")
+
+
+def _requires_task_reference(segment: str) -> bool:
+    expression = _short_form(segment)
+    if any(question.fullmatch(expression) for question, _ in EVENT_REFERENCES):
+        return True
+    if re.fullmatch(r"(?:哪里|哪儿|哪(?:一)?(?:步|处))(?:算|写|想|弄)?(?:错了?|有问题)", expression):
+        return True
+    if len(expression) > 18 or BALANCED_QUOTE.search(segment):
+        return False
+    if not ANAPHOR.search(expression) and not NUMBERED_REFERENCE.match(segment):
+        return False
+    remainder = ANAPHOR.sub("", expression)
+    return not re.sub(
+        r"为什么|怎么|怎样|如何|什么|意思|可以|还|会|要|是|写|做|用|对|行|说|呢|吗|的|了|看|指",
+        "", remainder,
+    ).strip()
+
+
 def _explicit(segment: str) -> bool:
-    if BARE_REFERENCE.fullmatch(segment.strip()) or re.fullmatch(r"(?:能|会|可以)[^，,。！？?]{1,8}[？?]", segment):
+    if (_requires_task_reference(segment) or BARE_REFERENCE.fullmatch(segment.strip())
+            or re.fullmatch(r"(?:能|会|可以)[^，,。！？?]{1,8}[？?]", segment)):
         return False
     if re.fullmatch(r"谁[\u3400-\u9fff]{1,8}的[？?。]?", segment):
         return False
@@ -195,16 +243,25 @@ def _explicit(segment: str) -> bool:
 
 
 def _context_anchor(segment: str, context: Context) -> str:
-    # A source flag alone is insufficient. A current-task snapshot must contain
-    # exactly one match for the short expression's named object or event.
-    terms = [term for term in re.findall(r"[\u3400-\u9fff]{2,6}", segment)
-             if term not in {"这个", "哪里", "这里", "那个", "为什么", "什么意思"}]
-    event = re.fullmatch(r"谁([\u3400-\u9fff]{1,8})的[？?。]?", segment)
-    if event:
-        return context.task_source if context.task_text.count(event[1]) == 1 else UNKNOWN
-    anchored = {term for term in terms if term in context.task_text}
-    if len(anchored) == 1 and context.task_text.count(next(iter(anchored))) == 1:
-        return context.task_source
+    # A matching role in one asserted event can locate a gap. A word shared
+    # with a task, a bare number, or a request with no operation cannot.
+    expression = _short_form(segment)
+    for question, event in EVENT_REFERENCES:
+        if not question.fullmatch(expression):
+            continue
+        sentences = re.findall(r"[^。！？?]+[。！？?]?", _without_quotes(context.task_text))
+        clauses = (clause for sentence in sentences if not sentence.endswith(("?", "？"))
+                   for clause in re.split(r"[，,；;]", sentence))
+        candidates = 0
+        for clause in clauses:
+            if UNASSERTED_EVENT.search(clause):
+                continue
+            matches = len(list(event.finditer(clause)))
+            if matches and re.search(r"分别|各自|先后|两次|各写", clause):
+                return UNKNOWN
+            candidates += matches
+        if candidates == 1:
+            return context.task_source
     return UNKNOWN
 
 
@@ -324,7 +381,7 @@ def _classify(segment: str, offset: int, context: Context, support: str, forced_
         matches = {Label.COORDINATION: collaboration}
     modal = MODAL_CHECK.search(expression)
     if modal and Label.FACT not in matches and Label.PROCEDURE not in matches and not re.fullmatch(
-        r"我|你|他|她|它|这|那|能|还|也|都|就|又|有|谁|哪", modal[1],
+        r"我|你|他|她|它|这|那|能|还|也|都|就|又|有|谁|哪|怎么|为什么|为何|为啥", modal[1],
     ):
         matches.setdefault(Label.VERIFY, modal)
     referent = ANALOGY_REFERENT.search(expression)
@@ -430,18 +487,22 @@ def _segments(text, start):
     # Keep one argument and its check together. Split at paragraph breaks or an
     # explicit switch from reported words to a new student question.
     switches = list(SOURCE_SWITCH.finditer(rest)) if TEMPLATE.search(rest) or QUOTED.search(rest) or REPORTED.search(rest) else []
-    cuts = [(match.start(), match.end(), True) for match in switches]
-    cuts.extend((match.start(), match.end(), False) for match in re.finditer(r"\n+", rest))
+    cuts = [(match.start(), match.end(), True, False) for match in switches]
+    cuts.extend((match.start(), match.end(), False, False) for match in re.finditer(r"\n+", rest))
     # Keep the first question mark in its segment and split only on an explicit
     # new-task cue outside a quoted passage.
-    cuts.extend((match.start() + 1, match.end(), False) for match in FOLLOWUP_SWITCH.finditer(_without_quotes(rest)))
+    cuts.extend((match.start() + 1, match.end(), False, bool(match["new_task"]))
+                for match in FOLLOWUP_SWITCH.finditer(_without_quotes(rest)))
     begin = 0
-    for end, following, source_switch in sorted(cuts):
+    same_task = True
+    for end, following, source_switch, new_task in sorted(cuts):
         if end < begin:
             continue
-        yield begin + start, rest[begin:end], "task_text" if source_switch else None
+        yield begin + start, rest[begin:end], "task_text" if source_switch else None, same_task
+        if new_task:
+            same_task = False
         begin = following
-    yield begin + start, rest[begin:], None
+    yield begin + start, rest[begin:], None, same_task
 
 
 def classify(text: str, visible_reply: str | None = "", *, context: Context, reply_completed: bool = True) -> dict:
@@ -453,12 +514,23 @@ def classify(text: str, visible_reply: str | None = "", *, context: Context, rep
     if INJECTION.search(text):
         return {"segments": [_classify(text, 0, context, support)]}
     segments = []
-    for offset, raw, source in _segments(text, start):
+    task_context_available = True
+    for offset, raw, source, same_task in _segments(text, start):
+        switch = TASK_SWITCH_PREFIX.match(raw.lstrip())
+        if switch or not same_task:
+            task_context_available = False
+        if switch:
+            skipped = len(raw) - len(raw.lstrip()) + switch.end()
+            offset += skipped
+            raw = raw[skipped:]
         segment = raw.strip()
         if not segment:
             continue
         offset += len(raw) - len(raw.lstrip())
-        segments.append(_classify(segment, offset, context, support, source))
+        segment_context = context if task_context_available else replace(
+            context, task_text="", same_task=False, anchor=UNKNOWN,
+        )
+        segments.append(_classify(segment, offset, segment_context, support, source))
         if len(segments) == 3:
             break
     return {"segments": segments, "abstain_reason": None if segments else "no_student_expression"}

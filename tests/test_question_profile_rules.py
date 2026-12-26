@@ -196,3 +196,79 @@ def test_reply_size_and_delivery_limits_only_affect_given_support(length, comple
     assert {key: value for key, value in segment.items() if key not in {"given_support", "confidence_by_field"}} == {
         key: value for key, value in without_reply.items() if key not in {"given_support", "confidence_by_field"}
     }
+
+
+@pytest.mark.parametrize(("subject", "query", "task", "label"), [
+    ("语文", "谁撰写的？", "石碑上那段说明是管理人写下来的，标题后来才添上。", "locate_fact"),
+    ("物理", "怎么会掉头？", "甲车抵达路口后折返到出发点，小球仍照原来的方向滚动。", "explain"),
+])
+def test_short_questions_link_a_paraphrase_to_one_current_event(subject, query, task, label):
+    absent = classify(query, context=Context(subject))["segments"][0]
+    assert absent["specificity"] == "ambiguous"
+    assert absent["anchor_source"] == "unknown"
+    kept = classify(query, context=Context(subject, task_text=task))["segments"][0]
+    assert kept["specificity"] == "context_resolved"
+    assert kept["anchor_source"] == "original_problem"
+    assert kept["labels"] == [label]
+    assert kept["reasoning_observed"] == []
+    assert kept["request_goal"] == "unknown"
+
+
+@pytest.mark.parametrize(("subject", "query", "task"), [
+    ("语文", "谁写的？", "石碑上的标题有一处写字的格子，作者栏只标了出版单位。"),
+    ("语文", "谁写的？", "一人写下标题，另一人随后撰写了正文。"),
+    ("语文", "谁写的？", "两位同学分别写下了标题和正文，还交换着读过一遍。"),
+    ("语文", "谁写的？", "封皮写着日期，题面并未给出撰写说明的人。"),
+    ("语文", "第②问为什么？", "第②问：碑文记载的是一场商议，还补了一张手写的地图。"),
+    ("语文", "这句话什么意思？", "纸条上留了一句没有署名的文字。"),
+    ("语文", "② 这个呢？", "②中的两封书信写的是同一个人。"),
+    ("语文", "这个代词指什么？", "短文提到一处代词，纸张还留着一段旁批。"),
+    ("物理", "怎么会掉头？", "小车先折返，滑块碰壁后也反向运动。"),
+    ("物理", "怎么会掉头？", "轨道旁有转向标志，实验中从未出现反向运动。"),
+    ("物理", "怎么会掉头？", "线圈反向连接到电源端口，底座上固定着滑块。"),
+    ("物理", "这一步怎么会这样？", "滑块在水平台面保持原速度，刻度读数低于一格。"),
+    ("物理", "哪一步算错了？", "记录纸上只有标尺的读数和实验器材清单。"),
+])
+def test_short_relative_query_does_not_infer_a_gap_from_word_overlap(subject, query, task):
+    segment = classify(query, context=Context(subject, task_text=task))["segments"][0]
+    assert segment["specificity"] == "ambiguous"
+    assert segment["anchor_source"] == "unknown"
+    assert segment["reasoning_observed"] == []
+
+
+def test_referent_switch_keeps_the_new_question_separate_from_current_stem():
+    stem = "甲车抵达路口后折返到出发点，小球仍照原来的方向滚动。"
+    text = f"题干：{stem}\n我的问题：小车为什么掉头？换个问题，怎么会掉头？"
+    first, second = classify(text, context=Context("物理"))["segments"]
+    assert first["specificity"] == "explicit"
+    assert first["anchor_source"] == "user_text"
+    assert second["specificity"] == "ambiguous"
+    assert second["anchor_source"] == "unknown"
+    assert text[second["span"][0]:second["span"][1]] == "怎么会掉头？"
+    text = f"题干：{stem}\n我的问题：换个问题，怎么会掉头？"
+    switched = classify(text, context=Context("物理"))["segments"][0]
+    assert switched["specificity"] == "ambiguous"
+    assert text[switched["span"][0]:switched["span"][1]] == "怎么会掉头？"
+
+
+@pytest.mark.parametrize("reply", [
+    "你卡在哪一步？",
+    "能说清楚你想确认的内容吗？",
+    "请问你是不懂题意，还是不确定第一步？",
+    "你不确定的是哪一部分呢？",
+])
+def test_delivered_clarification_is_separate_from_unfinished_or_quoted_words(reply):
+    text = "小车为什么掉头？"
+    ctx = Context("物理")
+    delivered = classify(text, reply, context=ctx)["segments"][0]
+    partial = classify(text, reply, context=ctx, reply_completed=False)["segments"][0]
+    quoted = classify(text, f"例句是「{reply}」。", context=ctx)["segments"][0]
+    assert delivered["given_support"] == "clarifying_question"
+    assert partial["given_support"] == quoted["given_support"] == "unknown"
+    for field in ("labels", "specificity", "anchor_source", "request_goal", "reasoning_observed", "provenance"):
+        assert delivered[field] == partial[field] == quoted[field]
+
+
+def test_generic_socratic_question_is_not_a_clarification_observation():
+    segment = classify("速度为什么变了？", "你能说说什么条件让小车开始运动吗？", context=Context("物理"))["segments"][0]
+    assert segment["given_support"] == "unknown"
