@@ -119,17 +119,40 @@ export function isBoundaryGeneration(value: string) {
 }
 
 function advanceAuthBoundary() {
-  window.localStorage.setItem(AUTH_BOUNDARY_KEY, String(authBoundarySeq() + 1))
+  const seq = String(authBoundarySeq() + 1)
+  window.localStorage.setItem(AUTH_BOUNDARY_KEY, seq)
+  clearNavigation(seq)
+}
+
+const NAV_OWNER = 'studyagent-nav-owner'
+const NAV_BOUNDARY = 'campus_learning_nav_boundary_seq'
+
+function clearNavigation(seq: string) {
   try {
     sessionStorage.removeItem('campus_learning_nav_stack')
     sessionStorage.removeItem(NAV_OWNER)
+    sessionStorage.removeItem('campus_learning_nav_owner')
+    sessionStorage.setItem(NAV_BOUNDARY, seq)
   } catch { /* Optional. */ }
+}
+
+// A discarded document misses storage events. Compare before using even a
+// server-verifiable nav_id, which could otherwise recreate a pre-logout link.
+export function syncNavigationBoundary(pendingHandoff = false): boolean {
+  const current = String(authBoundarySeq())
+  try {
+    const stored = sessionStorage.getItem(NAV_BOUNDARY)
+    // On first entry the upstream app has already pushed its frames. Wait
+    // for the handoff and profile to be verified before binding them.
+    if (stored === current || (stored === null && (pendingHandoff || current === '0'))) return false
+    clearNavigation(current)
+    return true
+  } catch { return false }
 }
 
 export function generation() {
   try { return window.localStorage.getItem(GENERATION_KEY) || '' } catch { return '' }
 }
-const NAV_OWNER = 'studyagent-nav-owner'
 
 export function navigationOwner(): string | null {
   try { return sessionStorage.getItem(NAV_OWNER) } catch { return null }
@@ -141,6 +164,7 @@ export function confirmNavigationOwner(userId: number) {
     const previous = sessionStorage.getItem(NAV_OWNER)
     if (previous && previous !== String(userId)) sessionStorage.removeItem('campus_learning_nav_stack')
     sessionStorage.setItem(NAV_OWNER, String(userId))
+    sessionStorage.setItem(NAV_BOUNDARY, String(authBoundarySeq()))
   } catch { /* Optional. */ }
 }
 

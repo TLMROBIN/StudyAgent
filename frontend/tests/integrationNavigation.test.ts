@@ -77,9 +77,11 @@ function setup(cold: boolean) {
 for (const cold of [false, true]) {
   test((cold ? 'cold' : 'warm') + ' ES9 → HSP → SA → ES9 keeps the destination until landing', async () => {
     setup(cold)
+    if (cold) localStorage.setItem(auth.AUTH_BOUNDARY_KEY, '5')
     saveFrames([es, hsp])
     assert.equal(await entry.captureEntry(), true)
     assert.deepEqual(frames(), [es, hsp])
+    assert.equal(sessionStorage.getItem('campus_learning_nav_boundary_seq'), cold ? '5' : '0')
     assert.equal(entry.returnLink.value, practice + '&back_id=' + id(2))
     await entry.openResource(7, 8, { app: 'edusimu', animation_id: 9 }, 42)
     assert.ok(location.href.startsWith(origin + es9 + '?'))
@@ -91,6 +93,30 @@ for (const cold of [false, true]) {
     assert.deepEqual(outbound.slice(0, index), [])
   })
 }
+
+test('a new ticket after a known boundary keeps only the newly verified hop', async () => {
+  setup(false)
+  saveFrames([es, hsp])
+  localStorage.setItem(auth.AUTH_BOUNDARY_KEY, '1')
+  assert.equal(await entry.captureEntry(), true)
+  assert.deepEqual(frames().map(f => f.path), [practice])
+  assert.equal(entry.returnLink.value, practice + '&back_id=' + hsp.nav_id)
+  assert.equal(sessionStorage.getItem('campus_learning_nav_boundary_seq'), '1')
+})
+
+test('a legacy stack without a tab sequence cannot restore a previous return source', async () => {
+  setup(false)
+  saveFrames([es, hsp])
+  sessionStorage.removeItem('campus_learning_nav_boundary_seq')
+  sessionStorage.setItem('campus_learning_nav_owner', '1')
+  localStorage.setItem(auth.AUTH_BOUNDARY_KEY, '5')
+  location.href = origin + chat + '&nav_id=' + hsp.nav_id
+  assert.equal(await entry.captureEntry(), true)
+  assert.deepEqual(frames(), [])
+  assert.equal(entry.returnLink.value, '')
+  assert.equal(sessionStorage.getItem('campus_learning_nav_owner'), null)
+  assert.equal(sessionStorage.getItem('campus_learning_nav_boundary_seq'), '5')
+})
 
 test('returning to the same conversation cuts the stack, including at the root', async () => {
   for (const prefix of [[], [es]]) {
@@ -268,6 +294,82 @@ async function isolatedChat() {
 }
 
 const tick = () => new Promise(done => setImmediate(done))
+
+for (const reason of ['logout', 'switch', 'renew'] as const) {
+  for (const key of ['', 'nav_id', 'back_id']) {
+    test(`new document after ${reason} reopens ${key || 'direct chat'} with tab storage intact`, async () => {
+      await isolatedChat()
+      window.dispatchEvent(Object.assign(new Event('pagehide'), { persisted: false }))
+      const tab = sessionStorage
+      const peer = storage()
+      Object.assign(globalThis, { sessionStorage: peer, window: { localStorage, sessionStorage: peer } })
+      if (reason !== 'renew') {
+        auth.newGeneration(reason)
+        auth.clearStoredAuthTokens()
+      }
+      auth.storeAuthTokens('new', 'next')
+      auth.newGeneration()
+      auth.confirmNavigationOwner(1)
+
+      const crossed = reason !== 'renew'
+      const address = chat + (key ? '&' + key + '=' + (key === 'back_id' ? sa : hsp).nav_id : '')
+      location.href = origin + address
+      let lookups = 0
+      let parent: unknown
+      Object.assign(globalThis, {
+        sessionStorage: tab, window: Object.assign(new EventTarget(), { localStorage, sessionStorage: tab }),
+        document: Object.assign(new EventTarget(), { documentElement: { classList: { toggle() {} } }, visibilityState: 'visible' }),
+        history: {
+          state: { campusNav: hsp.nav_id, campusReturn: hsp.nav_id } as unknown,
+          replaceState(state: unknown, _title: string, url?: string) {
+            this.state = state
+            if (url) location.href = origin + url
+          },
+        },
+        fetch: async (url: string, init: RequestInit) => {
+          assert.equal(new Headers(init.headers).get('Authorization'), 'Bearer new')
+          if (url.endsWith('/auth/me')) return Response.json({ role: 'student', id: 1 })
+          if (url.endsWith('/history/7')) return Response.json({ id: 7, subject: '物理', has_integration_context: true })
+          if (url.endsWith('/context')) return Response.json({}, { headers: { ETag: '"' + hsp.nav_id + '"' } })
+          if (url.includes('/navigation/')) {
+            lookups++
+            if (url.endsWith(sa.nav_id)) return Response.json({ return_to: chat },
+              { headers: { Link: '</api/integration/v1/navigation/' + hsp.nav_id + '>; rel="up"' } })
+            return Response.json({ return_to: practice })
+          }
+          if (url.endsWith('/open')) {
+            const body = JSON.parse(String(init.body))
+            parent = body.parent_id
+            return Response.json({ nav_id: id(4), url: origin + '/edusimu/animations/12?nav_id=' + id(4)
+              + '&return_to=' + encodeURIComponent(body.return_to) })
+          }
+          throw new Error('Unexpected request ' + url)
+        },
+      })
+      assert.deepEqual(frames(), [es, hsp])
+      const fresh = await server.ssrLoadModule('/src/utils/integration.ts?reopen=' + reason + key)
+      assert.equal(await fresh.captureEntry(), true)
+      fresh.installIsolation()
+      window.dispatchEvent(Object.assign(new Event('pageshow'), { persisted: false }))
+      await tick()
+      assert.equal(fresh.isMasked(), false)
+      const retained = crossed ? [] : [es, hsp]
+      assert.deepEqual(frames(), retained)
+      assert.equal(fresh.returnLink.value, !crossed && key ? practice + '&back_id=' + hsp.nav_id : '')
+      if (crossed) {
+        assert.equal(lookups, 0)
+        assert.equal(history.state, null)
+        assert.equal(location.href, origin + chat)
+      }
+      assert.equal(tab.getItem('campus_learning_nav_boundary_seq'), crossed ? '1' : '0')
+      await fresh.openResource(7, 8, { app: 'edusimu', animation_id: 12 }, 42)
+      assert.equal(parent, !crossed && key ? hsp.nav_id : null)
+      assert.deepEqual(frames().map(f => f.path), [...retained.map(f => f.path), sa.path])
+      assert.equal(auth.getStoredAccessToken(), 'new')
+      assert.equal(auth.getStoredRefreshToken(), 'next')
+    })
+  }
+}
 
 test('ordinary same-owner re-login keeps the verified stack and return link', async () => {
   await isolatedChat()

@@ -4,6 +4,7 @@ import {
   GENERATION_KEY,
   AUTH_BOUNDARY_KEY,
   authBoundarySeq,
+  syncNavigationBoundary,
   isBoundaryGeneration,
   ACCESS_TOKEN_STORAGE_KEY,
   navigationOwner,
@@ -182,8 +183,10 @@ export async function captureEntry() {
   const url = new URL(location.href)
   const q = url.searchParams
   const ticket = q.get('handoff_id')
-  const nav = q.get('nav_id')
-  const back = q.get('back_id')
+  const stale = syncNavigationBoundary(Boolean(ticket))
+  if (stale && (history.state?.campusNav || history.state?.campusReturn)) history.replaceState(null, '')
+  let nav = q.get('nav_id')
+  let back = q.get('back_id')
   const hasKeys = ['handoff_id', 'return_to', 'nav_id', 'back_id'].some((k) => q.has(k))
   captured = hasKeys || (url.pathname === root && q.has('c'))
   if (!captured) return true
@@ -235,7 +238,16 @@ export async function captureEntry() {
           withNavigation(target, key, id) !== url.pathname + url.search + url.hash
         )
           throw new Error()
-        await confirmStudent()
+        // Discard the old source before any request, including an OIDC
+        // resume. The chat itself still requires independent verification.
+        if (stale) {
+          history.replaceState(null, '', target)
+          nav = back = null
+        }
+      } else if (url.pathname + url.search + url.hash !== target) throw new Error()
+      await confirmStudent()
+      const id = back || nav
+      if (id) {
         let source = id
         if (!back) {
           const stack = frames()
@@ -245,9 +257,6 @@ export async function captureEntry() {
             source = top.nav_id // A surviving loop parent still needs a server lookup.
         }
         await verifyNav(id, target, Boolean(back), source)
-      } else {
-        if (url.pathname + url.search + url.hash !== target) throw new Error()
-        await confirmStudent()
       }
     }
     initialChat = directPath(target)
@@ -331,6 +340,7 @@ export function installIsolation() {
     returnNav = null
     if (first) location.replace(import.meta.env.BASE_URL + 'login')
   }
+  if (syncNavigationBoundary()) return reset()
   const crossed = () => {
     if (!boundaryCrossed && authBoundarySeq() === baselineBoundarySeq) return false
     reset()
