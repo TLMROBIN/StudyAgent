@@ -725,6 +725,159 @@ try {
     await context.close()
   })
 
+  // T6a: Correction 409 refresh -> close dialog (Escape) while non-empty Page 2 is in flight -> must NOT merge item #11 or clear cursor; normal pagination still works
+  await runCase('T6a correction 409 cancel via Escape before non-empty Page 2 resolves does not merge rows or alter cursor', async () => {
+    state = createState()
+    const { context, page, errors } = await openContext({ width: 1024, height: 768 }, true)
+    await page.goto('/student/growth')
+    await page.getByRole('button', { name: /展开核对逐条记录/ }).tap()
+    await page.getByRole('button', { name: '加载更多记录' }).tap()
+    await expect(page.locator('.qp-evidence-card')).toHaveCount(11)
+
+    state.failNextPatch409 = true
+    await page.locator('.qp-evidence-card').filter({ hasText: '第11条物理第二页记录' }).getByRole('button', { name: '纠正这条记录' }).tap()
+    const corrDialog = page.getByRole('dialog', { name: '纠正这条提问记录' })
+    await corrDialog.getByText('提问动作归类不准确').tap()
+    await corrDialog.getByRole('button', { name: '保存更正' }).tap()
+    await expect(corrDialog).toContainText('这条记录的版本已变化')
+
+    const p2Gate = createGate()
+    state.gates.physicsPage2 = p2Gate
+    const patchesBefore = state.patchCount
+    await corrDialog.getByRole('button', { name: '刷新最新版本' }).tap()
+    await page.waitForTimeout(120)
+    // Close dialog via Escape while Page 2 is still in flight
+    await page.keyboard.press('Escape')
+    await expect(corrDialog).toBeHidden()
+    await expect(page.locator('.qp-evidence-card')).toHaveCount(10)
+    await expect(page.getByRole('button', { name: '加载更多记录' })).toBeVisible()
+
+    // Release normal non-empty Page 2 containing item #11 (id=511, revision=2)
+    p2Gate.release()
+    await page.waitForTimeout(200)
+    // Must stay at 10 items, item #11 and its locate button must NOT be merged, cursor stays intact
+    await expect(page.locator('.qp-evidence-card')).toHaveCount(10)
+    await expect(page.getByText('第11条物理第二页记录')).toHaveCount(0)
+    await expect(page.locator('#qp-locate-511')).toHaveCount(0)
+    await expect(page.getByRole('button', { name: '加载更多记录' })).toBeVisible()
+    assert.equal(state.patchCount, patchesBefore)
+
+    // Normal pagination still works afterwards
+    await page.getByRole('button', { name: '加载更多记录' }).tap()
+    await expect(page.locator('.qp-evidence-card')).toHaveCount(11)
+    await expect(page.getByText('第11条物理第二页记录')).toBeVisible()
+    await page.locator('.qp-evidence-card').filter({ hasText: '第11条物理第二页记录' }).scrollIntoViewIfNeeded()
+    await shot(page, 't6a-tablet-1024-cancel-nonempty-preserved')
+    assert.deepEqual(errors, [])
+    await context.close()
+  })
+
+  // T6b: Single-delete 409 refresh -> touch cancel while non-empty Page 2 is in flight -> reopen different target & same target -> old lookup cannot merge rows or hijack reopened dialog
+  await runCase('T6b single-delete 409 touch cancel and reopen same/different target isolates stale lookup cleanly', async () => {
+    state = createState()
+    const { context, page, errors } = await openContext({ width: 360, height: 780 }, true)
+    await page.goto('/student/growth')
+    await page.getByRole('button', { name: /展开核对逐条记录/ }).tap()
+    await page.getByRole('button', { name: '加载更多记录' }).tap()
+    await expect(page.locator('.qp-evidence-card')).toHaveCount(11)
+
+    state.failNextDelete409 = true
+    await page.locator('.qp-evidence-card').filter({ hasText: '第11条物理第二页记录' }).getByRole('button', { name: '删除这条' }).tap()
+    const delDialog = page.getByRole('dialog', { name: '删除这条提问记录' })
+    await delDialog.getByRole('button', { name: '确认删除' }).tap()
+    await expect(delDialog).toContainText('记录版本已变化')
+
+    const p2Gate = createGate()
+    state.gates.physicsPage2 = p2Gate
+    const deletesBefore = state.deleteCount
+    await delDialog.getByRole('button', { name: '刷新最新状态' }).tap()
+    await page.waitForTimeout(120)
+    // Touch-close dialog while Page 2 is in flight
+    await delDialog.getByRole('button', { name: '取消' }).tap()
+    await expect(delDialog).toBeHidden()
+    await expect(page.locator('.qp-evidence-card')).toHaveCount(10)
+
+    // Reopen delete dialog on a DIFFERENT item (#2) before releasing stale Page 2
+    await page.locator('.qp-evidence-card').filter({ hasText: '物理普通记录2' }).getByRole('button', { name: '删除这条' }).tap()
+    await expect(delDialog).toBeVisible()
+    p2Gate.release()
+    await page.waitForTimeout(200)
+    // Stale lookup must NOT merge item #11, must NOT alter cursor, and must NOT overwrite reopened dialog
+    await expect(page.locator('.qp-evidence-card')).toHaveCount(10)
+    await expect(page.getByText('第11条物理第二页记录')).toHaveCount(0)
+    await expect(page.locator('#qp-locate-511')).toHaveCount(0)
+    await expect(delDialog).toBeVisible()
+    await expect(delDialog.getByRole('button', { name: '确认删除' })).toBeEnabled()
+    await expect(delDialog).not.toContainText('已同步最新版本')
+    assert.equal(state.deleteCount, deletesBefore)
+    await delDialog.getByRole('button', { name: '取消' }).tap()
+    await expect(delDialog).toBeHidden()
+
+    // Reopen SAME target (#2) while its own old 409 refresh prefs check is still in flight -> old lookup must not hijack reopened dialog
+    state.failNextPatch409 = true
+    const card2 = page.locator('.qp-evidence-card').filter({ hasText: '物理普通记录2' })
+    await card2.getByRole('button', { name: '纠正这条记录' }).tap()
+    const corrDialog = page.getByRole('dialog', { name: '纠正这条提问记录' })
+    await corrDialog.getByRole('button', { name: '保存更正' }).tap()
+    await expect(corrDialog).toContainText('这条记录的版本已变化')
+
+    const sameTargetPrefsGate = createGate()
+    state.gates.prefsGet = sameTargetPrefsGate
+    await corrDialog.getByRole('button', { name: '刷新最新版本' }).tap()
+    await page.waitForTimeout(60)
+    await corrDialog.getByRole('button', { name: '取消' }).tap()
+    await expect(corrDialog).toBeHidden()
+    // Reopen SAME item (#2) immediately and pick wrong_action
+    await card2.getByRole('button', { name: '纠正这条记录' }).tap()
+    await corrDialog.getByText('提问动作归类不准确').tap()
+    // Release old lookup's prefs gate -> because dialogEpoch changed, old lookup must abort without touching reopened dialog
+    sameTargetPrefsGate.release()
+    await page.waitForTimeout(200)
+    await expect(corrDialog.locator('input[value="wrong_action"]')).toBeChecked()
+    await expect(corrDialog.getByRole('button', { name: '保存更正' })).toBeEnabled()
+    await shot(page, 't6b-mobile-360-reopen-isolated')
+    assert.deepEqual(errors, [])
+    await context.close()
+  })
+
+  // T6c: Contrast — cancel dialog while Page 2 is in flight, then Page 2 returns 200 EMPTY TAIL + prefs 503 -> STILL protectively wipes Page-1 view!
+  await runCase('T6c cancel while Page 2 is in flight still wipes Page-1 view when Page 2 resolves to empty tail + 503', async () => {
+    state = createState()
+    const { context, page, errors } = await openContext({ width: 360, height: 780 }, true)
+    await page.goto('/student/growth')
+    await page.getByRole('button', { name: /展开核对逐条记录/ }).tap()
+    await page.getByRole('button', { name: '加载更多记录' }).tap()
+
+    state.failNextDelete409 = true
+    await page.locator('.qp-evidence-card').filter({ hasText: '第11条物理第二页记录' }).getByRole('button', { name: '删除这条' }).tap()
+    const delDialog = page.getByRole('dialog', { name: '删除这条提问记录' })
+    await delDialog.getByRole('button', { name: '确认删除' }).tap()
+    await expect(delDialog).toContainText('记录版本已变化')
+
+    const p2Gate = createGate()
+    state.gates.physicsPage2 = p2Gate
+    await delDialog.getByRole('button', { name: '刷新最新状态' }).tap()
+    await page.waitForTimeout(120)
+    // Close dialog via Escape while Page 2 is STILL in flight
+    await page.keyboard.press('Escape')
+    await expect(delDialog).toBeHidden()
+    // Pilot disables + tail prefs returns 503 -> Page 2 resolves as 200 empty tail
+    state.preferences.pilot_available = false
+    state.preferences.available_subjects = []
+    state.failNextPrefs503 = true
+    p2Gate.release()
+
+    await expect(page.locator('.qp-evidence-card')).toHaveCount(0)
+    await expect(page.getByText('近四周物理，3道可核对的题中')).toHaveCount(0)
+    await expect(page.getByRole('button', { name: '定位原对话' })).toHaveCount(0)
+    await expect(page.getByRole('button', { name: '重新加载' })).toBeVisible()
+    // Manual read-only recovery confirms pilot disabled
+    await page.getByRole('button', { name: '重新加载' }).tap()
+    await expect(page.locator('.qp-panel')).toContainText('○ 试点已暂停')
+    assert.deepEqual(errors, [])
+    await context.close()
+  })
+
   // T5d: Ordinary pagination (加载更多记录) hits 200 empty tail after pilot disable -> wipes existing Page-1 evidence & switches to paused view!
   await runCase('T5d ordinary pagination 200 empty tail after pilot disable wipes existing page-1 evidence', async () => {
     state = createState()

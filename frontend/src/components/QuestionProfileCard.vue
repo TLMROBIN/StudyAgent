@@ -79,9 +79,10 @@ const pauseStepDone = ref(false)
 const pauseDeleteError = ref('')
 const pauseDeleteNeedsRefresh = ref(false)
 
-// Correction dialog state (preserved on 4xx/409/503 so student can refresh and retry)
+// Correction dialog state (keeps only minimal target ref + non-sensitive choice on 4xx/409/503)
+type EvidenceTargetRef = { id: number; etag: string | null }
 const correctionDialogOpen = ref(false)
-const correctionTarget = ref<QuestionProfileEvidenceItem | null>(null)
+const correctionTarget = ref<EvidenceTargetRef | null>(null)
 const selectedCorrectionCode = ref<EvidenceCorrectionCode>('wrong_source')
 const correctionSubmitting = ref(false)
 const correctionRefreshing = ref(false)
@@ -92,13 +93,14 @@ const undoingEvidenceIds = ref<Set<number>>(new Set())
 
 const MAX_TARGET_LOOKUP_PAGES = 10
 
-// Delete dialog state (rebinds target & requires successful refresh after 409)
+// Delete dialog state (rebinds minimal target ref & requires successful refresh after 409)
 type DeleteMode = 'item' | 'subject' | 'all'
 const deleteDialogOpen = ref(false)
 const deleteMode = ref<DeleteMode>('item')
-const deleteTargetItem = ref<QuestionProfileEvidenceItem | null>(null)
+const deleteTargetItem = ref<EvidenceTargetRef | null>(null)
 const deleteAllConfirmed = ref(false)
 const deleteSubmitting = ref(false)
+const deleteRefreshing = ref(false)
 const deleteError = ref('')
 const deleteNeedsRefresh = ref(false)
 const deleteMissingTarget = ref(false)
@@ -109,6 +111,8 @@ let paginationController: AbortController | null = null
 let requestEpoch = 0
 let subjectViewEpoch = 0
 let subjectReadEpoch = 0
+let correctionDialogEpoch = 0
+let deleteDialogEpoch = 0
 
 const isStudent = computed(() => auth.user?.role === 'student')
 const pilotAvailable = computed(() => isPilotAvailable(preferences.value))
@@ -187,23 +191,35 @@ function invalidateSubjectReads() {
   loadingMoreEvidence.value = false
 }
 
+function handleCorrectionDialogClose() {
+  correctionDialogEpoch += 1
+  correctionTarget.value = null
+  correctionSubmitting.value = false
+  correctionRefreshing.value = false
+  correctionError.value = ''
+  correctionNeedsRefresh.value = false
+  correctionMissingTarget.value = false
+}
+
+function handleDeleteDialogClose() {
+  deleteDialogEpoch += 1
+  deleteTargetItem.value = null
+  deleteSubmitting.value = false
+  deleteRefreshing.value = false
+  deleteAllConfirmed.value = false
+  deleteError.value = ''
+  deleteNeedsRefresh.value = false
+  deleteMissingTarget.value = false
+}
+
 function closeSubjectScopedDialogs() {
   if (correctionDialogOpen.value) {
     correctionDialogOpen.value = false
-    correctionTarget.value = null
-    correctionSubmitting.value = false
-    correctionRefreshing.value = false
-    correctionError.value = ''
-    correctionNeedsRefresh.value = false
-    correctionMissingTarget.value = false
+    handleCorrectionDialogClose()
   }
   if (deleteDialogOpen.value && (deleteMode.value === 'item' || deleteMode.value === 'subject')) {
     deleteDialogOpen.value = false
-    deleteTargetItem.value = null
-    deleteSubmitting.value = false
-    deleteError.value = ''
-    deleteNeedsRefresh.value = false
-    deleteMissingTarget.value = false
+    handleDeleteDialogClose()
   }
 }
 
@@ -247,17 +263,10 @@ function resetAllState() {
   pauseDeleteError.value = ''
   pauseDeleteNeedsRefresh.value = false
   correctionDialogOpen.value = false
-  correctionTarget.value = null
-  correctionError.value = ''
-  correctionNeedsRefresh.value = false
-  correctionMissingTarget.value = false
+  handleCorrectionDialogClose()
   undoingEvidenceIds.value = new Set()
   deleteDialogOpen.value = false
-  deleteTargetItem.value = null
-  deleteAllConfirmed.value = false
-  deleteError.value = ''
-  deleteNeedsRefresh.value = false
-  deleteMissingTarget.value = false
+  handleDeleteDialogClose()
   statusAnnouncement.value = ''
 }
 
@@ -930,10 +939,13 @@ function locateConversation(item: QuestionProfileEvidenceItem) {
 }
 
 function openCorrectionDialog(item: QuestionProfileEvidenceItem) {
-  correctionTarget.value = item
+  correctionDialogEpoch += 1
+  correctionTarget.value = { id: item.id, etag: resolveRevisionTag(item.etag, item.revision) }
   const currentCode = item.correction_code
   const validExisting = QUESTION_PROFILE_CORRECTION_OPTIONS.find((opt) => opt.code === currentCode)
   selectedCorrectionCode.value = validExisting ? validExisting.code : 'wrong_source'
+  correctionSubmitting.value = false
+  correctionRefreshing.value = false
   correctionError.value = ''
   correctionNeedsRefresh.value = false
   correctionMissingTarget.value = false
@@ -1029,22 +1041,11 @@ async function findLatestEvidenceItemById(
       }
       const rows = page.items || []
       const nextPageCursor = page.next_cursor ?? null
-      const existingIds = new Set(evidenceItems.value.map((item) => item.id))
-      const appended = rows.filter((item) => !existingIds.has(item.id))
+      const dialogActive = ctx.stillOpen()
 
-      if (appended.length) {
-        evidenceItems.value = [...evidenceItems.value, ...appended]
-      }
-      const hit = evidenceItems.value.find((item) => item.id === targetId)
-      if (hit) {
-        nextCursor.value = nextPageCursor
-        return ctx.stillOpen() ? { status: 'found', item: hit } : { status: 'aborted' }
-      }
-
-      if (!nextPageCursor) {
-        // Re-verify visibility before concluding record deletion so mid-pagination pilot disable (200 empty tail)
-        // or transient 503 is never misreported as deleted and stale page-1 evidence is wiped immediately,
-        // even if the student closed the dialog while the visibility check was in flight.
+      // Empty tail may indicate mid-pagination pilot disable or permission revocation (HTTP 200 []).
+      // Run protective visibility check even if the dialog closed mid-flight, without altering cursor when visible.
+      if (rows.length === 0 && !nextPageCursor) {
         const endVis = await verifySubjectVisibility(subject, {
           opEpoch: ctx.opEpoch,
           opGen: ctx.opGen,
@@ -1059,9 +1060,38 @@ async function findLatestEvidenceItemById(
         return { status: 'deleted' }
       }
 
-      if (!ctx.stillOpen()) {
+      // If the dialog was closed or superseded by a newer open, never merge non-empty rows or alter cursor.
+      if (!dialogActive) {
         return { status: 'aborted' }
       }
+
+      const existingIds = new Set(evidenceItems.value.map((item) => item.id))
+      const appended = rows.filter((item) => !existingIds.has(item.id))
+
+      if (appended.length) {
+        evidenceItems.value = [...evidenceItems.value, ...appended]
+      }
+      const hit = evidenceItems.value.find((item) => item.id === targetId)
+      if (hit) {
+        nextCursor.value = nextPageCursor
+        return { status: 'found', item: hit }
+      }
+
+      if (!nextPageCursor) {
+        const endVis = await verifySubjectVisibility(subject, {
+          opEpoch: ctx.opEpoch,
+          opGen: ctx.opGen,
+          opUserId: ctx.opUserId,
+          viewEpoch: ctx.viewEpoch,
+          stillActive: () => subEpoch === subjectReadEpoch,
+        })
+        if (endVis.status === 'aborted' || !ctx.stillOpen()) return { status: 'aborted' }
+        if (endVis.status === 'disabled') return { status: 'disabled', reason: endVis.reason }
+        if (endVis.status === 'failed') return { status: 'refresh_failed' }
+        nextCursor.value = null
+        return { status: 'deleted' }
+      }
+
       cursor = nextPageCursor
       nextCursor.value = cursor
     }
@@ -1096,6 +1126,7 @@ async function refreshCorrectionTarget() {
   const opUserId = auth.user?.id
   const subject = activeSubject.value
   const viewEpoch = subjectViewEpoch
+  const dialogEpoch = correctionDialogEpoch
   correctionRefreshing.value = true
   try {
     const result = await findLatestEvidenceItemById(target.id, subject, {
@@ -1103,10 +1134,13 @@ async function refreshCorrectionTarget() {
       opGen,
       opUserId,
       viewEpoch,
-      stillOpen: () => correctionDialogOpen.value && correctionTarget.value?.id === target.id,
+      stillOpen: () => correctionDialogOpen.value
+        && correctionDialogEpoch === dialogEpoch
+        && correctionTarget.value?.id === target.id,
     })
     if (result.status === 'aborted') return
     if (result.status === 'disabled') {
+      correctionTarget.value = { id: target.id, etag: null }
       correctionError.value = result.reason === 'pilot_disabled'
         ? '当前提问记录试点已暂停或你暂无该学科读取权限，无法继续更正（服务端原记录并未判定为已删除）。你可关闭弹窗后在页面关闭保存或删除全部记录。'
         : '你已暂停保存提问记录，无法继续核对或更正该条记录（原记录并未判定为已删除）。'
@@ -1114,11 +1148,13 @@ async function refreshCorrectionTarget() {
       return
     }
     if (result.status === 'refresh_failed') {
+      correctionTarget.value = { id: target.id, etag: null }
       correctionError.value = '刷新最新版本失败，暂时无法确认当前权限，已先隐藏旧摘要与记录；你的选择仍保留在这里，请稍后重试刷新。'
       correctionNeedsRefresh.value = true
       return
     }
     if (result.status === 'unconfirmed') {
+      correctionTarget.value = { id: target.id, etag: null }
       correctionError.value = '记录数量较多或翻页状态异常，暂未能确认这条记录的最新版本。你的选择已保留，请稍后重试刷新或关闭后翻页核对。'
       correctionNeedsRefresh.value = true
       return
@@ -1130,13 +1166,13 @@ async function refreshCorrectionTarget() {
       correctionError.value = '已核对全部记录，这条记录已被删除或不再有效，无法继续更正。'
       return
     }
-    correctionTarget.value = result.item
+    correctionTarget.value = { id: result.item.id, etag: resolveRevisionTag(result.item.etag, result.item.revision) }
     correctionMissingTarget.value = false
     correctionError.value = ''
     correctionNeedsRefresh.value = false
     ElMessage.info('已同步最新版本，可继续提交你的更正')
   } finally {
-    if (opEpoch === requestEpoch && subjectViewEpoch === viewEpoch) {
+    if (opEpoch === requestEpoch && subjectViewEpoch === viewEpoch && correctionDialogEpoch === dialogEpoch) {
       correctionRefreshing.value = false
     }
   }
@@ -1144,17 +1180,18 @@ async function refreshCorrectionTarget() {
 
 async function submitCorrection() {
   const target = correctionTarget.value
-  if (!target || correctionSubmitting.value || correctionNeedsRefresh.value || correctionMissingTarget.value) return
+  if (!target?.etag || correctionSubmitting.value || correctionRefreshing.value || correctionNeedsRefresh.value || correctionMissingTarget.value) return
   const opEpoch = requestEpoch
   const opGen = generation()
   const opUserId = auth.user?.id
   const subject = activeSubject.value
   const viewEpoch = subjectViewEpoch
+  const dialogEpoch = correctionDialogEpoch
   const previousCount = evidenceItems.value.length
   correctionSubmitting.value = true
   correctionError.value = ''
   correctionNeedsRefresh.value = false
-  const tag = resolveRevisionTag(target.etag, target.revision)
+  const tag = target.etag
   try {
     await patchQuestionProfileEvidence(
       target.id,
@@ -1162,7 +1199,7 @@ async function submitCorrection() {
       tag,
     )
     if (!isSameAuthContext(opEpoch, opGen, opUserId)) return
-    if (subjectViewEpoch === viewEpoch && correctionTarget.value?.id === target.id) {
+    if (subjectViewEpoch === viewEpoch && correctionDialogEpoch === dialogEpoch && correctionTarget.value?.id === target.id) {
       correctionDialogOpen.value = false
       correctionTarget.value = null
     }
@@ -1175,19 +1212,21 @@ async function submitCorrection() {
     const reloadCount = Math.max(previousCount, evidenceItems.value.length)
     await reloadSubjectAfterMutation(subject, reloadCount, '更正已保存', opEpoch, opGen, opUserId)
   } catch (error) {
-    if (!isSameSubjectContext(opEpoch, opGen, opUserId, subject, viewEpoch)) return
+    if (!isSameSubjectContext(opEpoch, opGen, opUserId, subject, viewEpoch) || correctionDialogEpoch !== dialogEpoch) return
     const status = extractHttpStatus(error)
     if (status === 409) {
+      correctionTarget.value = { id: target.id, etag: null }
       correctionError.value = '这条记录的版本已变化。你的选择仍保留在这里，请先刷新最新版本再提交。'
       correctionNeedsRefresh.value = true
     } else if (status === 400 || status === 422 || status === 428) {
+      correctionTarget.value = { id: target.id, etag: null }
       correctionError.value = `${extractApiMessage(error, '当前更正暂未生效')}。你的选择已保留，请刷新后核对。`
       correctionNeedsRefresh.value = true
     } else {
       correctionError.value = extractApiMessage(error, '提交更正失败，你的选择已保留，请稍后重试。')
     }
   } finally {
-    if (opEpoch === requestEpoch && subjectViewEpoch === viewEpoch) {
+    if (opEpoch === requestEpoch && subjectViewEpoch === viewEpoch && correctionDialogEpoch === dialogEpoch) {
       correctionSubmitting.value = false
     }
   }
@@ -1238,9 +1277,12 @@ async function undoCorrection(item: QuestionProfileEvidenceItem) {
 }
 
 function openDeleteDialog(mode: DeleteMode, item: QuestionProfileEvidenceItem | null = null) {
+  deleteDialogEpoch += 1
   deleteMode.value = mode
-  deleteTargetItem.value = item
+  deleteTargetItem.value = item ? { id: item.id, etag: resolveRevisionTag(item.etag, item.revision) } : null
   deleteAllConfirmed.value = false
+  deleteSubmitting.value = false
+  deleteRefreshing.value = false
   deleteError.value = ''
   deleteNeedsRefresh.value = false
   deleteMissingTarget.value = false
@@ -1254,14 +1296,15 @@ const deleteDialogTitle = computed(() => {
 })
 
 async function refreshDeleteTarget() {
-  if (deleteSubmitting.value) return
+  if (deleteSubmitting.value || deleteRefreshing.value) return
   const opEpoch = requestEpoch
   const opGen = generation()
   const opUserId = auth.user?.id
   const subject = activeSubject.value
   const viewEpoch = subjectViewEpoch
+  const dialogEpoch = deleteDialogEpoch
   const mode = deleteMode.value
-  deleteSubmitting.value = true
+  deleteRefreshing.value = true
   try {
     if (mode === 'item') {
       const targetId = deleteTargetItem.value?.id
@@ -1276,10 +1319,14 @@ async function refreshDeleteTarget() {
         opGen,
         opUserId,
         viewEpoch,
-        stillOpen: () => deleteDialogOpen.value && deleteMode.value === 'item' && deleteTargetItem.value?.id === targetId,
+        stillOpen: () => deleteDialogOpen.value
+          && deleteDialogEpoch === dialogEpoch
+          && deleteMode.value === 'item'
+          && deleteTargetItem.value?.id === targetId,
       })
       if (result.status === 'aborted') return
       if (result.status === 'disabled') {
+        deleteTargetItem.value = { id: targetId, etag: null }
         deleteError.value = result.reason === 'pilot_disabled'
           ? '当前提问记录试点已暂停或你暂无该学科读取权限，无法继续核对单条记录（服务端原记录并未判定为已删除）。你可关闭弹窗后使用页面的全部删除或退订入口。'
           : '你已暂停保存提问记录，无法继续核对单条记录（原记录并未判定为已删除）。你可关闭弹窗后使用全部删除入口。'
@@ -1287,11 +1334,13 @@ async function refreshDeleteTarget() {
         return
       }
       if (result.status === 'refresh_failed') {
+        deleteTargetItem.value = { id: targetId, etag: null }
         deleteError.value = '刷新最新版本失败，暂时无法确认当前权限，已先隐藏旧摘要与记录，请稍后重试刷新。'
         deleteNeedsRefresh.value = true
         return
       }
       if (result.status === 'unconfirmed') {
+        deleteTargetItem.value = { id: targetId, etag: null }
         deleteError.value = '记录数量较多或翻页状态异常，暂未能确认这条记录的最新版本。请稍后重试刷新或关闭后翻页核对。'
         deleteNeedsRefresh.value = true
         return
@@ -1303,7 +1352,7 @@ async function refreshDeleteTarget() {
         deleteError.value = '已核对全部记录，这条记录已被删除或不再有效。'
         return
       }
-      deleteTargetItem.value = result.item
+      deleteTargetItem.value = { id: result.item.id, etag: resolveRevisionTag(result.item.etag, result.item.revision) }
       deleteMissingTarget.value = false
       deleteNeedsRefresh.value = false
       deleteError.value = ''
@@ -1312,7 +1361,7 @@ async function refreshDeleteTarget() {
     }
     try {
       const refreshed = await fetchQuestionProfilePreferences()
-      if (!isSameAuthContext(opEpoch, opGen, opUserId)) return
+      if (!isSameAuthContext(opEpoch, opGen, opUserId) || deleteDialogEpoch !== dialogEpoch) return
       if (mode === 'subject' && !isSameSubjectContext(opEpoch, opGen, opUserId, subject, viewEpoch)) return
       preferences.value = refreshed
       available.value = shouldShowQuestionProfileCard(refreshed)
@@ -1323,21 +1372,21 @@ async function refreshDeleteTarget() {
       deleteError.value = ''
       ElMessage.info('已同步最新偏好版本，可继续确认删除')
     } catch {
-      if (!isSameAuthContext(opEpoch, opGen, opUserId)) return
+      if (!isSameAuthContext(opEpoch, opGen, opUserId) || deleteDialogEpoch !== dialogEpoch) return
       if (mode === 'subject' && !isSameSubjectContext(opEpoch, opGen, opUserId, subject, viewEpoch)) return
       deleteError.value = '刷新最新状态失败，请稍后重试刷新。'
       deleteNeedsRefresh.value = true
     }
   } finally {
-    if (opEpoch === requestEpoch && (mode === 'all' || subjectViewEpoch === viewEpoch)) {
-      deleteSubmitting.value = false
+    if (opEpoch === requestEpoch && deleteDialogEpoch === dialogEpoch && (mode === 'all' || subjectViewEpoch === viewEpoch)) {
+      deleteRefreshing.value = false
     }
   }
 }
 
 async function confirmDelete() {
-  if (deleteSubmitting.value || deleteNeedsRefresh.value || deleteMissingTarget.value) return
-  if (deleteMode.value === 'item' && !deleteTargetItem.value) return
+  if (deleteSubmitting.value || deleteRefreshing.value || deleteNeedsRefresh.value || deleteMissingTarget.value) return
+  if (deleteMode.value === 'item' && !deleteTargetItem.value?.etag) return
   if (deleteMode.value === 'all' && !deleteAllConfirmed.value) return
   const opEpoch = requestEpoch
   const opGen = generation()
@@ -1345,17 +1394,18 @@ async function confirmDelete() {
   const mode = deleteMode.value
   const subject = activeSubject.value
   const viewEpoch = subjectViewEpoch
+  const dialogEpoch = deleteDialogEpoch
   const targetItem = deleteTargetItem.value
   deleteSubmitting.value = true
   deleteError.value = ''
 
   try {
-    if (mode === 'item' && targetItem) {
+    if (mode === 'item' && targetItem?.etag) {
       const previousCount = evidenceItems.value.length
-      const tag = resolveRevisionTag(targetItem.etag, targetItem.revision)
+      const tag = targetItem.etag
       await deleteQuestionProfileEvidenceItem(targetItem.id, tag)
       if (!isSameAuthContext(opEpoch, opGen, opUserId)) return
-      if (subjectViewEpoch === viewEpoch && deleteTargetItem.value?.id === targetItem.id) {
+      if (subjectViewEpoch === viewEpoch && deleteDialogEpoch === dialogEpoch && deleteTargetItem.value?.id === targetItem.id) {
         deleteTargetItem.value = null
         deleteDialogOpen.value = false
       }
@@ -1373,7 +1423,7 @@ async function confirmDelete() {
       if (preferences.value && nextEtag) {
         preferences.value = { ...preferences.value, etag: nextEtag }
       }
-      if (subjectViewEpoch === viewEpoch) {
+      if (subjectViewEpoch === viewEpoch && deleteDialogEpoch === dialogEpoch) {
         deleteDialogOpen.value = false
       }
       if (activeSubject.value !== subject) {
@@ -1403,24 +1453,29 @@ async function confirmDelete() {
       if (preferences.value && nextEtag) {
         preferences.value = { ...preferences.value, etag: nextEtag }
       }
-      deleteDialogOpen.value = false
+      if (deleteDialogEpoch === dialogEpoch) {
+        deleteDialogOpen.value = false
+      }
       settingsDialogOpen.value = false
       ElMessage.success('已删除全部提问记录（原答疑对话已保留）')
       statusAnnouncement.value = '已删除全部提问记录。'
       await loadProfile()
     }
   } catch (error) {
-    if (!isSameAuthContext(opEpoch, opGen, opUserId)) return
+    if (!isSameAuthContext(opEpoch, opGen, opUserId) || deleteDialogEpoch !== dialogEpoch) return
     if (mode !== 'all' && !isSameSubjectContext(opEpoch, opGen, opUserId, subject, viewEpoch)) return
     const status = extractHttpStatus(error)
     if (status === 409 || status === 428) {
+      if (mode === 'item' && targetItem) {
+        deleteTargetItem.value = { id: targetItem.id, etag: null }
+      }
       deleteNeedsRefresh.value = true
       deleteError.value = '记录版本已变化，请先刷新最新状态后再删除。'
     } else {
       deleteError.value = extractApiMessage(error, '删除未能完成，请稍后重试。')
     }
   } finally {
-    if (opEpoch === requestEpoch && (mode === 'all' || subjectViewEpoch === viewEpoch)) {
+    if (opEpoch === requestEpoch && deleteDialogEpoch === dialogEpoch && (mode === 'all' || subjectViewEpoch === viewEpoch)) {
       deleteSubmitting.value = false
     }
   }
@@ -1876,6 +1931,7 @@ onBeforeUnmount(() => {
       class="qp-dialog"
       align-center
       append-to-body
+      @close="handleCorrectionDialogClose"
     >
       <div class="qp-dialog-stack">
         <p class="qp-copy">
@@ -1924,7 +1980,7 @@ onBeforeUnmount(() => {
             v-if="!correctionMissingTarget"
             type="button"
             class="qp-primary-btn"
-            :disabled="correctionSubmitting || correctionNeedsRefresh || !correctionTarget"
+            :disabled="correctionSubmitting || correctionRefreshing || correctionNeedsRefresh || !correctionTarget?.etag"
             @click="submitCorrection"
           >
             {{ correctionSubmitting ? '正在保存…' : '保存更正' }}
@@ -1941,6 +1997,7 @@ onBeforeUnmount(() => {
       class="qp-dialog"
       align-center
       append-to-body
+      @close="handleDeleteDialogClose"
     >
       <div class="qp-dialog-stack">
         <p v-if="deleteMode === 'item'" class="qp-copy">
@@ -1965,10 +2022,10 @@ onBeforeUnmount(() => {
             v-if="deleteNeedsRefresh"
             type="button"
             class="ghost-button qp-action-btn"
-            :disabled="deleteSubmitting"
+            :disabled="loadingSubject || deleteSubmitting || deleteRefreshing"
             @click="refreshDeleteTarget"
           >
-            刷新最新状态
+            {{ (loadingSubject || deleteRefreshing) ? '正在刷新…' : '刷新最新状态' }}
           </button>
         </div>
       </div>
@@ -1981,7 +2038,7 @@ onBeforeUnmount(() => {
             v-if="!deleteMissingTarget"
             type="button"
             class="ghost-button ghost-button--danger qp-action-btn"
-            :disabled="deleteSubmitting || deleteNeedsRefresh || (deleteMode === 'item' && !deleteTargetItem) || (deleteMode === 'all' && !deleteAllConfirmed)"
+            :disabled="deleteSubmitting || deleteRefreshing || deleteNeedsRefresh || (deleteMode === 'item' && !deleteTargetItem?.etag) || (deleteMode === 'all' && !deleteAllConfirmed)"
             @click="confirmDelete"
           >
             {{ deleteSubmitting ? '正在删除…' : '确认删除' }}
