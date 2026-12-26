@@ -20,6 +20,7 @@ from backend.models.llm_provider import LLMProviderConfig
 from backend.models.llm_usage import LLMUsageEvent
 from backend.models.notification import Notification
 from backend.models.system_config import SystemConfig
+from backend.models.teach_back import TeachBackState, TeachBackTurn
 from backend.models.user import Classroom, User, UserRole, teacher_classes
 
 __all__ = [
@@ -40,6 +41,8 @@ __all__ = [
     "ReleaseNote",
     "ReleaseNoteReadState",
     "SystemConfig",
+    "TeachBackState",
+    "TeachBackTurn",
     "StudentErrorEvent",
     "StudentIncentiveEvent",
     "StudentIncentiveProfile",

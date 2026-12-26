@@ -1,4 +1,5 @@
 import { clearFeedbackDrafts } from './feedbackDraft'
+import { clearAllTeachBackStorage } from './teachBack'
 
 export const ACCESS_TOKEN_STORAGE_KEY = 'studyagent-access-token'
 export const REFRESH_TOKEN_STORAGE_KEY = 'studyagent-refresh-token'
@@ -63,6 +64,7 @@ export function storeAuthTokens(accessToken: string, refreshToken: string) {
 
 export function clearSessionHints() {
   clearFeedbackDrafts()
+  clearAllTeachBackStorage()
   if (!storageAvailable()) return
   window.localStorage.removeItem(ID_TOKEN_HINT_STORAGE_KEY)
   window.localStorage.removeItem(CAMPUS_SSO_SESSION_STORAGE_KEY)
@@ -174,6 +176,7 @@ export function newGeneration(reason: 'login' | 'switch' | 'logout' = 'login') {
   // bearer while the logout request is in flight.
   const id = (reason === 'login' ? '' : reason + ':') + Array.from(bytes, b => b.toString(16).padStart(2, '0')).join('')
   localStorage.setItem(GENERATION_KEY, id)
+  clearAllTeachBackStorage()
   if (reason !== 'login') advanceAuthBoundary()
   for (const key of Object.keys(localStorage)) {
     if (key.startsWith('studyagent:pending-chat:') || key.startsWith('studyagent:last-conversation:')) localStorage.removeItem(key)

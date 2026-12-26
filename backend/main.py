@@ -27,6 +27,7 @@ from backend.services.rag_service import rag_service
 from backend.services.socratic_service import socratic_service
 from backend.services.student_grade_service import student_grade_service
 from backend.services.store_service import store
+from backend.services.teach_back_service import publish_runtime_policy
 
 logger = logging.getLogger(__name__)
 
@@ -87,6 +88,8 @@ async def lifespan(_: FastAPI):
         student_grade_service.initialize_students(session)
     finally:
         session.close()
+    with SessionLocal() as session:
+        publish_runtime_policy(session)
     seed_default_agent_config()
     if settings.pdf_parser_backend in {"mineru", "auto"}:
         log_gpu_runtime_status("backend", requested_device=settings.mineru_device, python_bin=settings.mineru_python_bin)

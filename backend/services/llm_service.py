@@ -1,11 +1,12 @@
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from base64 import b64encode
 import asyncio
+from hashlib import sha256
 from io import BytesIO
 import json
 import logging
@@ -20,6 +21,7 @@ from sqlalchemy import select
 
 from backend.services.chat_routing_service import effective_image_keys, read_chat_assignments
 from backend.services.first_refusal_audit import record_model
+from backend.services.llm_quota_service import QuotaSettlementError
 from backend.config import get_settings
 from backend.database import SessionLocal
 from backend.services.metrics_service import (
@@ -219,6 +221,24 @@ class ProviderState:
         return self.open_until is None or self.open_until <= datetime.now(UTC)
 
 
+@dataclass(frozen=True)
+class ExactChatModel:
+    config_id: int
+    account_id: int
+    model_key: str
+    provider_model: str
+    provider_name: str
+    endpoint_digest: str
+
+    @classmethod
+    def from_config(cls, config: LLMModelConfig) -> ExactChatModel:
+        return cls(
+            config.id, config.provider_account_id, config.model_key,
+            config.provider_model, config.provider_account.provider_name,
+            sha256((config.provider_account.base_url or "").encode()).hexdigest(),
+        )
+
+
 @dataclass
 class LLMUsage:
     prompt_tokens: int = 0
@@ -231,13 +251,17 @@ class LLMUsage:
 
 @dataclass
 class LLMStreamEvent:
-    type: Literal["chunk", "usage", "reasoning_progress"]
+    type: Literal["chunk", "usage", "reasoning_progress", "incomplete"]
     content: str = ""
     usage: LLMUsage | None = None
     provider_name: str = ""
     provider_model: str = ""
     model_key: str | None = None
     used_fallback: bool = False
+
+
+def _incomplete_output(reasons: Iterable[str | None]) -> bool:
+    return any(reason in ("length", "max_tokens", "content_filter") for reason in reasons)
 
 
 MODEL_CALL_FAILED_MESSAGE = "模型调用失败，请联系管理员老师或稍后再试。"
@@ -658,7 +682,10 @@ class LLMService:
         use_fallback_providers: bool = True,
         strict_model: bool = False,
         input_topic: bool = False,
+        reject_truncated: bool = False,
         raise_on_provider_failure: bool = False,
+        require_topic_quota_policy: bool = False,
+        before_dispatch: Callable[[], None] | None = None,
     ) -> str:
         selected_model_key = (model_key or "") if strict_model or input_topic else self.normalize_chat_model_key(model_key)
         if input_topic:
@@ -675,11 +702,18 @@ class LLMService:
                 continue
             metric_labels = {"provider": provider.name, "model_key": provider.model_key or selected_model_key}
             try:
+                if before_dispatch is not None:
+                    before_dispatch()
                 if input_topic:
-                    if not self._allow_topic_provider_request(provider):
+                    allowed = (
+                        self._allow_topic_provider_request(provider, require_policy=True)
+                        if require_topic_quota_policy else self._allow_topic_provider_request(provider)
+                    )
+                    if not allowed:
                         chat_topic_provider_requests_total.labels(**metric_labels, result="quota_denied").inc()
                         continue
-                    chat_topic_provider_requests_total.labels(**metric_labels, result="attempted").inc()
+                    if before_dispatch is None:
+                        chat_topic_provider_requests_total.labels(**metric_labels, result="attempted").inc()
                 text = await self._complete_openai_compatible(
                     provider,
                     messages,
@@ -688,6 +722,8 @@ class LLMService:
                     timeout_seconds=self.settings.llm_request_timeout_seconds,
                     client_kind="chat",
                     **({"topic_usage_labels": metric_labels} if input_topic else {}),
+                    **({"reject_truncated": True} if reject_truncated else {}),
+                    **({"before_dispatch": before_dispatch} if before_dispatch is not None else {}),
                 )
                 if input_topic:
                     chat_topic_provider_requests_total.labels(
@@ -704,6 +740,8 @@ class LLMService:
                     chat_topic_provider_requests_total.labels(**metric_labels, result="cancelled").inc()
                 raise
             except Exception as exc:
+                if before_dispatch is not None and isinstance(exc, QuotaSettlementError):
+                    raise
                 if input_topic:
                     chat_topic_provider_requests_total.labels(**metric_labels, result="error").inc()
                     logger.warning("topic_provider_failed provider=%s model_key=%s error_type=%s",
@@ -732,11 +770,11 @@ class LLMService:
             raise last_failure from None
         return fallback_text.strip()
 
-    def _allow_topic_provider_request(self, provider: ProviderState) -> bool:
+    def _allow_topic_provider_request(self, provider: ProviderState, *, require_policy: bool = False) -> bool:
         if provider.account_id is None:
-            return True
+            return not require_policy
         from backend.models.llm_model import LLMModelConfig
-        from backend.services.llm_quota_service import llm_quota_service
+        from backend.services.llm_quota_service import llm_quota_service, valid_provider_request_limits
 
         with self._session_factory() as db:
             model = db.scalar(select(LLMModelConfig).where(
@@ -746,7 +784,9 @@ class LLMService:
                 LLMModelConfig.is_enabled.is_(True),
                 LLMModelConfig.capability_text.is_(True),
             ))
-            return model is not None and llm_quota_service.allow_classifier_provider_request(model)
+            if model is None or (require_policy and not valid_provider_request_limits(model.quota_policy)):
+                return False
+            return llm_quota_service.allow_classifier_provider_request(model)
 
     async def stream_response(
         self,
@@ -900,6 +940,42 @@ class LLMService:
         logger.warning("llm_stream_failed reason=%s model_key=%s", fallback_reason, selected_model_key)
         raise terminal_error
 
+    async def stream_exact_chat_events(
+        self,
+        messages: list[dict[str, str]],
+        *,
+        model: ExactChatModel,
+        claim_dispatch: Callable[[], bool],
+        deep_reasoning: bool = False,
+        max_completion_tokens: int | None = None,
+    ) -> AsyncIterator[LLMStreamEvent]:
+        """Use the frozen account and model after the caller claims this one dispatch."""
+        with self._session_factory() as session:
+            from backend.models.llm_model import LLMModelConfig
+
+            config = self._active_models_by_key(
+                session, [model.model_key], LLMModelConfig.capability_text,
+            ).get(model.model_key)
+            if (
+                config is None or config.provider_account is None
+                or not config.provider_account.is_enabled or ExactChatModel.from_config(config) != model
+                or not read_chat_assignments(session).allows_student_model(model.model_key)
+            ):
+                raise LLMCallError(code="selected_model_unavailable", rejected_before_output=True)
+            provider = self._provider_for_config(config)
+        if not provider.base_url or not provider.api_key or (
+            deep_reasoning and not self._interactive_text_options(provider, deep_reasoning=True)
+        ):
+            raise LLMCallError(code="selected_model_unavailable", rejected_before_output=True)
+
+        async with closing_llm_stream(self._stream_openai_compatible_events(
+            provider, messages, deep_reasoning=deep_reasoning,
+            max_completion_tokens=max_completion_tokens, claim_dispatch=claim_dispatch,
+        )) as stream:
+            async for event in stream:
+                event.model_key = model.model_key
+                yield event
+
     async def extract_image_text(
         self,
         *,
@@ -1019,6 +1095,7 @@ class LLMService:
         temperature: float | None = None,
         top_p: float | None = None,
         deep_reasoning: bool = False,
+        claim_dispatch: Callable[[], bool] | None = None,
     ) -> AsyncIterator[LLMStreamEvent]:
         content_filter = ThinkingContentFilter()
         emitted_text = ""
@@ -1043,7 +1120,12 @@ class LLMService:
         finish_reasons: list[str] = []
         saw_done = False
         client = await self._get_chat_http_client()
-        async with client.stream("POST", url, headers=headers, json=payload) as response:
+        request_options = {}
+        if claim_dispatch is not None:
+            request_options["follow_redirects"] = False
+            if not claim_dispatch():
+                raise LLMCallError(code="model_call_failed", rejected_before_output=True)
+        async with client.stream("POST", url, headers=headers, json=payload, **request_options) as response:
             try:
                 try:
                     response.raise_for_status()
@@ -1086,6 +1168,10 @@ class LLMService:
                         raise error
                     usage = self._parse_usage(payload)
                     if usage is not None:
+                        if claim_dispatch is not None:
+                            finish_reason = (payload.get("choices") or [{}])[0].get("finish_reason")
+                            if finish_reason:
+                                finish_reasons.append(str(finish_reason))
                         usage_event_count += 1
                         yield LLMStreamEvent(
                             type="usage",
@@ -1133,6 +1219,9 @@ class LLMService:
             raise LLMCallError(
                 _CHAT_FAILURE_MESSAGES["upstream_connection_failed"], code="upstream_connection_failed"
             )
+        if claim_dispatch is not None and _incomplete_output(finish_reasons):
+            yield LLMStreamEvent(type="incomplete")
+            return
         final_visible_text = content_filter.flush()
         if final_visible_text:
             emitted_text += final_visible_text
@@ -1273,6 +1362,8 @@ class LLMService:
         timeout_seconds: float | None = None,
         client_kind: Literal["chat", "vision"] = "vision",
         topic_usage_labels: dict[str, str] | None = None,
+        reject_truncated: bool = False,
+        before_dispatch: Callable[[], None] | None = None,
     ) -> str:
         headers = {"Authorization": f"Bearer {provider.api_key}", "Content-Type": "application/json"}
         payload = {
@@ -1293,7 +1384,13 @@ class LLMService:
             if client_kind == "chat"
             else await self._get_vision_http_client()
         )
-        response = await client.post(url, headers=headers, json=payload, timeout=timeout)
+        request_options = {}
+        if before_dispatch is not None:
+            before_dispatch()
+            request_options["follow_redirects"] = False
+            if topic_usage_labels is not None:
+                chat_topic_provider_requests_total.labels(**topic_usage_labels, result="attempted").inc()
+        response = await client.post(url, headers=headers, json=payload, timeout=timeout, **request_options)
         response.raise_for_status()
         body = response.json()
         if topic_usage_labels is not None:
@@ -1308,7 +1405,10 @@ class LLMService:
                     )
             else:
                 chat_topic_provider_requests_total.labels(**topic_usage_labels, result="usage_missing").inc()
-        message = body.get("choices", [{}])[0].get("message", {})
+        choice = body.get("choices", [{}])[0]
+        if reject_truncated and _incomplete_output([choice.get("finish_reason")]):
+            return ""
+        message = choice.get("message", {})
         return _content_text(message.get("content", ""))
 
     @staticmethod

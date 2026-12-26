@@ -6,18 +6,50 @@ import { useRouter } from 'vue-router'
 import { rememberConversation, recalledConversation } from '../utils/chatSession'
 
 import PhysicsLinks from '../components/PhysicsLinks.vue'
+import TeachBackPanel, { type TeachBackCarryOverPreview } from '../components/TeachBackPanel.vue'
 import { link, contextETag, leaveEntry, initialChat, restorePosition, returnLink } from '../utils/integration'
 import { observeHints } from '../utils/hintVisibility'
 import FormulaEditor from '../components/FormulaEditor.vue'
 import GitHubRepoText from '../components/GitHubRepoText.vue'
 import { readFormulaSelection, type FormulaSelection } from '../utils/formulaEditor'
+import { generation } from '../utils/authSession'
+import {
+  appendCarryOverToDraft,
+  buildStuckCarryOverText,
+  buildTeachBackDraftKey,
+  buildTeachBackExitKey,
+  canStartTeachBackAtMessage,
+  clearTeachBackDraft as clearStoredTeachBackDraft,
+  clearTeachBackStorageForConversation,
+  excerptText,
+  groupTeachBackEpisodesForAnchor,
+  isExplicitNewTopicIntent,
+  isModelAllowedForTeachBack,
+  isStaleTeachBackEvent,
+  isStandaloneHelpPhrase,
+  normalizeTeachBackMode,
+  readTeachBackDraft,
+  readTeachBackExit,
+  readTeachBackPending,
+  saveTeachBackExit,
+  saveTeachBackPending,
+  teachBackTargetLabel,
+  teachBackTargetOptionsFor,
+  writeTeachBackDraft,
+  type TeachBackEpisodeGroup,
+  type TeachBackExitPointer,
+  type TeachBackRetryCandidate,
+} from '../utils/teachBack'
 
 import { useAuthorizedAssets } from '../composables/useAuthorizedAssets'
 import { useAuthStore } from '../stores/auth'
 import {
   api,
   ChatGenerationInProgressError,
+  controlTeachBack,
+  retryCheckTeachBack,
   StreamResponseError,
+  streamTeachBack,
   type AgentRolePublic,
   type ChatModelOption,
   type ChatModelStatus,
@@ -25,6 +57,9 @@ import {
   type ChatConversationRead,
   type ChatMessageAttachment,
   type ChatMessageRead,
+  type TeachBackSummary,
+  type TeachBackTarget,
+  type TeachBackTurn,
   fetchActiveNotifications,
   fetchChatModelStatuses,
   fetchChatModels,
@@ -181,12 +216,16 @@ function returnToSource() {
 }
 
 function freezeChat() {
+  volatileTeachBackExits.clear()
   streamAbortController?.abort()
   activeReplyController?.abort()
+  resetTeachBackState({ clearSummary: true })
+  volatileTeachBackDrafts.clear()
 }
 
 function recheckMaterial() {
   const id = currentConversationId.value
+  if (id && teachBackActive.value) void refreshTeachBackSummary(id)
   if (id && (material.value || contextUnavailable.value)) {
     resetMaterial()
     void loadMaterial(id)
@@ -341,13 +380,14 @@ const currentConversationArchived = computed(() => Boolean(currentConversation.v
 const activeConversationCount = computed(() => conversations.value.filter((item) => !item.is_archived).length)
 const activeConversationLimitReached = computed(() => activeConversationCount.value >= MAX_ACTIVE_CONVERSATIONS)
 // 名额满时不替学生自动归档，直接提示由学生自己挑一个旧对话归档或删除；服务端同样校验并返回 409。
-const composerLocked = computed(() => (
+const composerEditingLocked = computed(() => (
   !selectedSubject.value
   || contextUnavailable.value
   || currentConversationArchived.value
   || currentConversationResolved.value
   || (!currentConversationId.value && activeConversationLimitReached.value)
 ))
+const composerLocked = computed(() => composerEditingLocked.value || teachBackExitBlocksSend.value)
 const composerLockMessage = computed(() => {
   if (subjectUnavailableMessage.value) return subjectUnavailableMessage.value
   if (currentConversationArchived.value) return '归档对话仅可查看，请先恢复为未归档对话。'
@@ -355,6 +395,1143 @@ const composerLockMessage = computed(() => {
   if (!currentConversationId.value && activeConversationLimitReached.value) return `${CONVERSATION_LIMIT_MESSAGE}，再新建。`
   return ''
 })
+
+// ---- Teach-back ("换我来讲") state & helpers ----
+const teachBack = ref<TeachBackSummary | null>(null)
+const teachBackUnsupported = ref(false)
+const teachBackPickerOpen = ref(false)
+const teachBackTriggerRef = ref<HTMLButtonElement | null>(null)
+const teachBackInputRef = ref<{ $el?: HTMLElement } | null>(null)
+const teachBackInput = ref('')
+const teachBackComposerComposing = ref(false)
+const teachBackStorageRestricted = ref(false)
+const teachBackStarting = ref(false)
+const teachBackSending = ref(false)
+const teachBackStopping = ref(false)
+const teachBackSubmittedLock = ref(false)
+const teachBackExit = shallowRef<TeachBackExitPointer | null>(null)
+const teachBackExitBusy = ref<'stopping' | 'checking' | null>(null)
+const teachBackStoppingExitState = computed(() => (
+  teachBackExit.value ? (teachBackExitBusy.value ?? 'unconfirmed') : 'idle'
+))
+const teachBackExitStorageRestricted = ref(false)
+const teachBackExitSettling = ref(false)
+const teachBackExitCanSendOrdinary = ref(false)
+const teachBackExitBlocksSend = computed(() => Boolean(teachBackExit.value) && !teachBackExitCanSendOrdinary.value)
+const canControlTeachBackExit = computed(() => !currentConversationArchived.value && !currentConversationResolved.value
+  && !authStore.user?.chat_banned && !authStore.user?.must_change_password)
+const volatileTeachBackExits = new Map<string, TeachBackExitPointer>()
+let teachBackExitController: AbortController | null = null
+const teachBackActiveRequest = ref<{
+  requestId: string
+  conversationId: number
+  episodeId: string
+  anchorMessageId: number
+  target: TeachBackTarget
+  message: string
+} | null>(null)
+const teachBackRetryCandidate = shallowRef<TeachBackRetryCandidate | null>(null)
+const teachBackRetryChecking = ref(false)
+const teachBackErrorNotice = ref('')
+const teachBackLocalPrompt = ref<'help' | 'new_topic' | null>(null)
+const teachBackDefaultModelSnapshot = ref<string | null>(null)
+const teachBackExpandedEpisodes = ref<Set<string>>(new Set())
+const teachBackCarryOver = ref<TeachBackCarryOverPreview | null>(null)
+const teachBackCarryOverUndoDraft = ref<string | null>(null)
+const teachBackCompletedBanner = ref<{ episodeId: string; text: string } | null>(null)
+let teachBackPendingTargetChangeDraft = ''
+let teachBackAbortController: AbortController | null = null
+let teachBackRunSeq = 0
+let openConversationSeq = 0
+let hydratingTeachBackDraft = false
+const announcedTeachBackRequests = new Set<string>()
+const volatileTeachBackDrafts = new Map<string, string>()
+
+const teachBackActive = computed(() => Boolean(!teachBackExit.value && teachBack.value?.available && teachBack.value.mode !== 'ordinary'))
+const teachBackMode = computed(() => teachBack.value?.mode ?? 'ordinary')
+const teachBackTargetOptions = computed(() => teachBackTargetOptionsFor(teachBack.value?.allowed_targets))
+const teachBackAnchorMessage = computed(() => {
+  const anchorId = teachBack.value?.anchor_message_id ?? teachBack.value?.latest_anchor_message_id
+  if (!anchorId) return null
+  return messages.value.find((item) => item.role === 'assistant' && item.id === anchorId) || null
+})
+const teachBackTaskStartMessage = computed(() => {
+  const startId = teachBack.value?.task_start_message_id
+  if (startId) {
+    const matched = messages.value.find((item) => item.id === startId)
+    if (matched) return matched
+  }
+  return messages.value.find((item) => item.role === 'user' && (item.delivery_status || 'completed') === 'completed') || null
+})
+const teachBackTaskImageAttachment = computed<ChatMessageAttachment | null>(() => {
+  const imageMessageId = teachBack.value?.task_image_message_id
+  if (imageMessageId !== undefined) {
+    const attachment = messages.value.find(item => item.id === imageMessageId)?.attachment
+    return attachment?.content_type.startsWith('image/') ? attachment : null
+  }
+  const startMsg = teachBackTaskStartMessage.value
+  if (startMsg?.attachment?.content_type.startsWith('image/')) return startMsg.attachment
+  const startIdx = startMsg ? messages.value.indexOf(startMsg) : 0
+  const slice = startIdx >= 0 ? messages.value.slice(startIdx) : messages.value
+  for (const item of slice) {
+    if (item.role === 'user' && item.attachment?.content_type.startsWith('image/')) {
+      return item.attachment
+    }
+  }
+  return null
+})
+const teachBackQuestionExcerpt = computed(() => {
+  const raw = teachBackTaskStartMessage.value?.content
+  if (!raw || raw === IMAGE_ONLY_PLACEHOLDER) return teachBackTaskImageAttachment.value ? '[题图问题]' : ''
+  return excerptText(raw, 72)
+})
+const teachBackAnchorExcerpt = computed(() => excerptText(teachBackAnchorMessage.value?.content, 80))
+const teachBackActiveEpisodeTurnCount = computed(() => {
+  const ep = teachBack.value?.episode_id
+  if (!ep || !teachBack.value) return 0
+  return teachBack.value.turns.filter((turn) => turn.episode_id === ep).length
+})
+const teachBackDraftKey = computed(() => buildTeachBackDraftKey(
+  authStore.user?.id,
+  form.subject,
+  currentConversationId.value,
+  teachBack.value?.episode_id ?? null,
+))
+const teachBackModelCheck = computed(() => {
+  if (!selectedModel.value) return { allowed: false, reason: '当前模型暂不可用，讲解稿已保留。' }
+  if (selectedModelProblem.value) {
+    return { allowed: false, reason: `当前模型不可用（${selectedModelProblem.value}），讲解稿已保留。` }
+  }
+  return isModelAllowedForTeachBack(teachBack.value, selectedModel.value)
+})
+const teachBackDefaultModelChanged = computed(() => Boolean(
+  teachBackActive.value
+  && !chosenModel.value
+  && teachBackDefaultModelSnapshot.value
+  && defaultModel.value?.key
+  && teachBackDefaultModelSnapshot.value !== defaultModel.value.key,
+))
+const canRetryTeachBack = computed(() => {
+  const candidate = teachBackRetryCandidate.value
+  const tb = teachBack.value
+  if (!candidate || !tb || !teachBackActive.value || !tb.available) return false
+  if (teachBackSending.value || teachBackStopping.value || teachBackSubmittedLock.value) return false
+  if (!teachBackModelCheck.value.allowed || teachBackDefaultModelChanged.value) return false
+  return candidate.conversationId === currentConversationId.value
+    && candidate.episodeId === tb.episode_id
+    && candidate.message === teachBackInput.value.trim()
+    && candidate.llmModel === (selectedModel.value?.key ?? '')
+    && candidate.explicitModel === Boolean(chosenModel.value)
+    && candidate.deepReasoning === (form.deepReasoning && canUseDeepReasoning.value)
+})
+const canSendTeachBack = computed(() => Boolean(
+  teachBackActive.value
+  && teachBack.value?.available
+  && !teachBack.value?.pending
+  && teachBackInput.value.trim()
+  && !teachBackSending.value
+  && !teachBackStopping.value
+  && !teachBackSubmittedLock.value
+  && teachBackModelCheck.value.allowed
+  && !teachBackDefaultModelChanged.value,
+))
+
+function setTeachBackTriggerRef(el: unknown) {
+  teachBackTriggerRef.value = el instanceof HTMLButtonElement ? el : null
+}
+
+function canShowTeachBackTrigger(index: number): boolean {
+  return canStartTeachBackAtMessage({
+    role: authStore.user?.role,
+    subject: form.subject,
+    conversationId: currentConversationId.value,
+    archived: currentConversationArchived.value,
+    resolved: currentConversationResolved.value,
+    hasIntegrationContext: Boolean(material.value || contextUnavailable.value),
+    teachBack: teachBack.value,
+    teachBackUnsupported: teachBackUnsupported.value,
+    sending: sending.value,
+    teachBackSending: teachBackSending.value,
+    hasStoppedQuestion: Boolean(stoppedQuestion.value),
+    messages: messages.value,
+    messageIndex: index,
+  }) && !teachBackPickerOpen.value && teachBackStoppingExitState.value === 'idle'
+}
+
+function episodesForAnchor(anchorId?: number): TeachBackEpisodeGroup[] {
+  return groupTeachBackEpisodesForAnchor(teachBack.value, anchorId)
+}
+
+function isEpisodeExpanded(group: TeachBackEpisodeGroup): boolean {
+  return group.isActive || teachBackExpandedEpisodes.value.has(group.episodeId)
+}
+
+function toggleEpisodeExpanded(episodeId: string) {
+  const next = new Set(teachBackExpandedEpisodes.value)
+  if (next.has(episodeId)) next.delete(episodeId)
+  else next.add(episodeId)
+  teachBackExpandedEpisodes.value = next
+}
+
+function resetTeachBackState(options: { clearSummary?: boolean; keepCarryOver?: boolean } = {}) {
+  teachBackRunSeq += 1
+  teachBackAbortController?.abort()
+  teachBackAbortController = null
+  teachBackPickerOpen.value = false
+  teachBackStarting.value = false
+  teachBackSending.value = false
+  teachBackStopping.value = false
+  teachBackSubmittedLock.value = false
+  teachBackActiveRequest.value = null
+  teachBackRetryCandidate.value = null
+  teachBackRetryChecking.value = false
+  teachBackErrorNotice.value = ''
+  teachBackLocalPrompt.value = null
+  teachBackDefaultModelSnapshot.value = null
+  teachBackCompletedBanner.value = null
+  teachBackPendingTargetChangeDraft = ''
+  hydratingTeachBackDraft = true
+  teachBackInput.value = ''
+  hydratingTeachBackDraft = false
+  if (!options.keepCarryOver) {
+    teachBackCarryOver.value = null
+    teachBackCarryOverUndoDraft.value = null
+  }
+  if (options.clearSummary) {
+    teachBackExitController?.abort()
+    teachBackExitController = null
+    teachBackExit.value = null
+    teachBackExitBusy.value = null
+    teachBackExitStorageRestricted.value = false
+    teachBackExitSettling.value = false
+    teachBackExitCanSendOrdinary.value = false
+    teachBack.value = null
+    teachBackExpandedEpisodes.value = new Set()
+  }
+}
+
+watch(teachBackInput, (value) => {
+  if (hydratingTeachBackDraft) return
+  teachBackLocalPrompt.value = null
+  if (teachBackRetryCandidate.value && value.trim() !== teachBackRetryCandidate.value.message) {
+    teachBackRetryCandidate.value = null
+  }
+  const key = teachBackDraftKey.value
+  if (key) {
+    const ok = saveTeachBackDraftInPage(key, value)
+    teachBackStorageRestricted.value = !ok && Boolean(value.trim())
+  }
+}, { flush: 'sync' })
+
+watch([chosenModel, () => form.deepReasoning], () => {
+  if (teachBackRetryCandidate.value) {
+    const c = teachBackRetryCandidate.value
+    if (
+      c.llmModel !== (selectedModel.value?.key ?? '')
+      || c.explicitModel !== Boolean(chosenModel.value)
+      || c.deepReasoning !== (form.deepReasoning && canUseDeepReasoning.value)
+    ) {
+      teachBackRetryCandidate.value = null
+    }
+  }
+})
+
+watch(() => authStore.user?.id, (nextId, prevId) => {
+  if (prevId !== undefined && nextId !== prevId) {
+    freezeChat()
+    resetPendingImage()
+    clearLocalAttachmentUrls()
+  }
+})
+
+function confirmTeachBackDefaultModelChange() {
+  teachBackDefaultModelSnapshot.value = defaultModel.value?.key ?? null
+}
+
+function focusTeachBackTextarea() {
+  void nextTick(() => {
+    const textarea = teachBackInputRef.value?.$el?.querySelector<HTMLTextAreaElement>('textarea')
+    textarea?.focus()
+  })
+}
+
+function focusOrdinaryTextarea() {
+  void nextTick(() => {
+    const textarea = messageInputRef.value?.$el?.querySelector<HTMLTextAreaElement>('textarea')
+    textarea?.focus()
+  })
+}
+
+function getTeachBackComposerSelection() {
+  const input = teachBackInputRef.value?.$el?.querySelector('textarea')
+  if (input?.value === teachBackInput.value) return readFormulaSelection(input)
+}
+
+async function restoreTeachBackComposerSelection(selection: FormulaSelection) {
+  const expectedKey = teachBackDraftKey.value
+  await nextTick()
+  const input = teachBackInputRef.value?.$el?.querySelector('textarea')
+  if (!input || input.disabled || input.value !== teachBackInput.value || expectedKey !== teachBackDraftKey.value) return
+  input.setSelectionRange(selection.selectionStart, selection.selectionEnd, selection.selectionDirection)
+  input.focus({ preventScroll: true })
+}
+
+function loadTeachBackDraftForCurrentEpisode() {
+  const key = teachBackDraftKey.value
+  const { value, storageAvailable } = readTeachBackDraft(key)
+  teachBackStorageRestricted.value = !storageAvailable
+  hydratingTeachBackDraft = true
+  teachBackInput.value = volatileTeachBackDrafts.get(key) ?? value
+  hydratingTeachBackDraft = false
+}
+
+function saveTeachBackDraftInPage(key: string, value: string): boolean {
+  if (!key) return false
+  const saved = writeTeachBackDraft(key, value)
+  if (saved || !value.trim()) volatileTeachBackDrafts.delete(key)
+  else volatileTeachBackDrafts.set(key, value)
+  return saved
+}
+
+function clearTeachBackDraft(key: string) {
+  volatileTeachBackDrafts.delete(key)
+  clearStoredTeachBackDraft(key)
+}
+
+function parkedTeachBackDraftKey(summary: TeachBackSummary): string {
+  const anchor = summary.anchor_message_id
+  return anchor && summary.target
+    ? buildTeachBackDraftKey(authStore.user?.id, form.subject, currentConversationId.value, `draft-${anchor}-${summary.target}`)
+    : ''
+}
+
+function openTeachBackPicker() {
+  if (teachBackExit.value || !teachBack.value?.available || teachBack.value.mode !== 'ordinary' || teachBackUnsupported.value) return
+  teachBackCarryOver.value = null
+  teachBackErrorNotice.value = ''
+  teachBackPickerOpen.value = true
+}
+
+function cancelTeachBackPicker() {
+  teachBackPickerOpen.value = false
+  teachBackPendingTargetChangeDraft = ''
+  void nextTick(() => {
+    teachBackTriggerRef.value?.focus()
+  })
+}
+
+function extractTeachBackApiError(error: unknown): { status: number | null; code?: string; message: string; currentVersion?: number } {
+  if (error instanceof StreamResponseError) {
+    return {
+      status: error.status,
+      code: error.code,
+      message: error.message,
+      currentVersion: error.currentVersion,
+    }
+  }
+  const status = requestStatus(error)
+  const detail = (error as { response?: { data?: { detail?: unknown } } })?.response?.data?.detail
+  if (detail && typeof detail === 'object') {
+    const obj = detail as Record<string, unknown>
+    return {
+      status,
+      code: typeof obj.code === 'string' ? obj.code : undefined,
+      message: typeof obj.message === 'string' ? obj.message : '',
+      currentVersion: typeof obj.current_version === 'number' ? obj.current_version : undefined,
+    }
+  }
+  return {
+    status,
+    message: typeof detail === 'string' ? detail : requestErrorMessage(error),
+  }
+}
+
+async function refreshTeachBackSummary(conversationId: number): Promise<TeachBackSummary | null> {
+  if (teachBackExit.value) return null
+  const run = teachBackRunSeq
+  const gen = generation()
+  const expectedUserId = authStore.user?.id
+  try {
+    const { data } = await api.get<ChatConversationRead>(`/chat/history/${conversationId}`)
+    if (run !== teachBackRunSeq || teachBackExit.value || generation() !== gen
+      || authStore.user?.id !== expectedUserId || currentConversationId.value !== conversationId) {
+      return null
+    }
+    if (data.teach_back && teachBack.value?.conversation_id === conversationId
+      && data.teach_back.version < teachBack.value.version) return teachBack.value
+    showTeachBackSummary(conversationId, data.teach_back ?? null)
+    return teachBackExit.value ? null : teachBack.value
+  } catch {
+    return null
+  }
+}
+
+async function startTeachBackWithTarget(target: TeachBackTarget) {
+  const cid = currentConversationId.value
+  const tb = teachBack.value
+  if (!cid || !tb || teachBackExit.value || !tb.available || tb.mode !== 'ordinary' || teachBackStarting.value) return
+  const anchorId = tb.latest_anchor_message_id ?? teachBackAnchorMessage.value?.id
+  if (!anchorId) return
+
+  const gen = generation()
+  const userId = authStore.user?.id
+  teachBackStarting.value = true
+  teachBackErrorNotice.value = ''
+  try {
+    const summary = await controlTeachBack(cid, {
+      action: 'start',
+      expected_version: tb.version,
+      anchor_message_id: anchorId,
+      target,
+    })
+    if (generation() !== gen || authStore.user?.id !== userId || currentConversationId.value !== cid) return
+    showTeachBackSummary(cid, summary)
+    if (!teachBackActive.value) return
+    teachBackPickerOpen.value = false
+    teachBackCompletedBanner.value = null
+    teachBackDefaultModelSnapshot.value = defaultModel.value?.key ?? null
+    loadTeachBackDraftForCurrentEpisode()
+    const parkedKey = parkedTeachBackDraftKey(summary)
+    const restored = teachBackPendingTargetChangeDraft
+      || (volatileTeachBackDrafts.get(parkedKey) ?? readTeachBackDraft(parkedKey).value)
+    teachBackPendingTargetChangeDraft = ''
+    if (!teachBackInput.value && restored.trim()) {
+      teachBackInput.value = restored
+      clearTeachBackDraft(parkedKey)
+      ElMessage.info('已保留刚才写下的讲解草稿。')
+    }
+    screenReaderAnnouncement.value = `已进入换我来讲：${teachBackTargetLabel(summary.target)}。我来听，你先讲。`
+    followLatest.value = true
+    queueScrollToBottom()
+    focusTeachBackTextarea()
+  } catch (error) {
+    if (generation() !== gen || authStore.user?.id !== userId || currentConversationId.value !== cid) return
+    const parsed = extractTeachBackApiError(error)
+    if (parsed.status === 404 || parsed.status === 405) {
+      teachBackUnsupported.value = true
+      teachBackPickerOpen.value = false
+      ElMessage.info('当前服务暂未开放反向讲解，你的普通草稿仍在。')
+      return
+    }
+    if (parsed.status === 403 && parsed.code === 'teach_back_disabled') {
+      teachBackPickerOpen.value = false
+      await refreshTeachBackSummary(cid)
+      ElMessage.info('反向讲解暂未开放，你的普通草稿仍在。')
+      return
+    }
+    if (parsed.status === 409 && parsed.code === 'teach_back_stale') {
+      await refreshTeachBackSummary(cid)
+      ElMessage.warning(parsed.message || '这段对话已更新，请确认后再试。')
+      return
+    }
+    if (parsed.code === 'teach_back_invalid_target') {
+      await refreshTeachBackSummary(cid)
+      ElMessage.info('这一步缺少可读的原题图。可以选择文字目标，或回普通答疑补图。')
+      return
+    }
+    ElMessage.error(parsed.message || '暂时无法开启换我来讲，普通草稿已保留。')
+  } finally {
+    teachBackStarting.value = false
+  }
+}
+
+async function changeTeachBackTarget() {
+  const cid = currentConversationId.value
+  const tb = teachBack.value
+  if (!cid || !tb || !tb.episode_id || tb.mode !== 'listening' || teachBackSending.value) return
+  await exitTeachBack('manual', { openPickerAfter: true })
+}
+
+function getLastStudentTeachBackUtterance(episodeId: string | null): string {
+  const currentDraft = teachBackInput.value.trim()
+  if (currentDraft) return currentDraft
+  if (!episodeId || !teachBack.value) return ''
+  const turns = teachBack.value.turns.filter((turn) => turn.episode_id === episodeId)
+  return turns[turns.length - 1]?.message?.trim() || ''
+}
+
+function currentTeachBackExit(key: string): TeachBackExitPointer | null {
+  const pointer = volatileTeachBackExits.get(key) ?? readTeachBackExit(key)
+  return pointer?.generation === generation() ? pointer : null
+}
+
+function showOrdinaryDuringExit(summary: TeachBackSummary): TeachBackSummary {
+  return {
+    ...summary,
+    mode: 'ordinary',
+    episode_id: null,
+    target: null,
+    anchor_message_id: null,
+  }
+}
+
+function rememberTeachBackExit(key: string, pointer: TeachBackExitPointer, cid: number) {
+  volatileTeachBackExits.set(key, pointer)
+  teachBackExitStorageRestricted.value = !saveTeachBackExit(key, pointer)
+  // Revoke the lecture viewer before issuing either network request.
+  resetTeachBackState({ keepCarryOver: true })
+  teachBackExit.value = pointer
+  teachBackExitSettling.value = false
+  teachBackExitCanSendOrdinary.value = false
+  const userId = authStore.user?.id
+  const saved = readTeachBackPending(userId)
+  if (saved?.conversationId === cid && saved.episodeId === pointer.episodeId) saveTeachBackPending(userId, null)
+}
+
+function activeRequestForTeachBackEpisode(cid: number, episodeId: string) {
+  const request = teachBackActiveRequest.value
+  return request?.conversationId === cid && request.episodeId === episodeId ? request : null
+}
+
+function showTeachBackSummary(cid: number, summary: TeachBackSummary | null) {
+  const key = buildTeachBackExitKey(authStore.user?.id, cid)
+  let pointer = currentTeachBackExit(key)
+  if (summary?.conversation_id !== cid) summary = null
+  if (!pointer && key && summary && !summary.available && summary.mode !== 'ordinary' && summary.episode_id) {
+    pointer = {
+      generation: generation(),
+      version: summary.version,
+      episodeId: summary.episode_id,
+      requestId: summary.pending_request_id ?? activeRequestForTeachBackEpisode(cid, summary.episode_id)?.requestId ?? null,
+      reason: 'disabled',
+    }
+    rememberTeachBackExit(key, pointer, cid)
+  }
+  if (pointer) {
+    if (summary && teachBackExitConfirmed(summary, cid, pointer)) {
+      confirmTeachBackExit(key, summary)
+    } else {
+      teachBackExit.value = pointer
+      teachBackExitStorageRestricted.value = !readTeachBackExit(key)
+      teachBackExitSettling.value = isOriginalTeachBackSettlement(summary, pointer)
+      updateTeachBackExitSendPermission(summary, pointer)
+      teachBack.value = summary && showOrdinaryDuringExit(summary)
+    }
+  } else {
+    teachBack.value = summary
+  }
+}
+
+function isOriginalTeachBackSettlement(summary: TeachBackSummary | null, pointer: TeachBackExitPointer): boolean {
+  return summary?.pending_status === 'unsettled' && Boolean(pointer.requestId)
+    && summary.pending_request_id === pointer.requestId
+}
+
+function updateTeachBackExitSendPermission(summary: TeachBackSummary | null, pointer: TeachBackExitPointer) {
+  teachBackExitCanSendOrdinary.value = Boolean(summary && summary.version >= pointer.version
+    && summary.mode === 'ordinary' && !summary.episode_id && isOriginalTeachBackSettlement(summary, pointer))
+}
+
+function teachBackExitConfirmed(summary: TeachBackSummary | null, cid: number, pointer: TeachBackExitPointer): boolean {
+  return Boolean(summary && summary.conversation_id === cid && summary.version >= pointer.version
+    && summary.mode === 'ordinary' && !summary.episode_id && !summary.pending && !summary.pending_request_id)
+}
+
+function confirmTeachBackExit(key: string, summary: TeachBackSummary) {
+  saveTeachBackExit(key, null)
+  volatileTeachBackExits.delete(key)
+  teachBack.value = summary
+  teachBackExit.value = null
+  teachBackExitStorageRestricted.value = false
+  teachBackExitSettling.value = false
+  teachBackExitCanSendOrdinary.value = false
+  screenReaderAnnouncement.value = '已确认退出讲解。'
+}
+
+async function exitTeachBack(
+  reason: 'manual' | 'stuck',
+  options: { openPickerAfter?: boolean; preserveDraftToOrdinary?: boolean } = {},
+): Promise<boolean> {
+  const cid = currentConversationId.value
+  const userId = authStore.user?.id
+  const tb = teachBack.value
+  if (!cid || !tb?.episode_id || !teachBackActive.value || teachBackExit.value) return false
+  const key = buildTeachBackExitKey(userId, cid)
+  if (!key) return false
+
+  const active = activeRequestForTeachBackEpisode(cid, tb.episode_id)
+  const saved = readTeachBackPending(userId)
+  const pointer: TeachBackExitPointer = {
+    generation: generation(),
+    version: tb.version,
+    episodeId: tb.episode_id,
+    reason,
+    requestId: active?.requestId ?? tb.pending_request_id
+      ?? (saved?.conversationId === cid && saved.episodeId === tb.episode_id ? saved.requestId : null),
+  }
+  const lastUtterance = getLastStudentTeachBackUtterance(tb.episode_id) || active?.message || ''
+  const draftKey = teachBackDraftKey.value
+  const draft = teachBackInput.value || (volatileTeachBackDrafts.get(draftKey) ?? readTeachBackDraft(draftKey).value)
+  if (options.preserveDraftToOrdinary && draft.trim()) {
+    teachBackCarryOverUndoDraft.value = form.message
+    form.message = appendCarryOverToDraft(form.message, draft)
+  } else {
+    if (draft.trim()) saveTeachBackDraftInPage(parkedTeachBackDraftKey(tb), draft)
+    if (reason === 'stuck') {
+      teachBackCarryOver.value = { target: tb.target, lastUtterance: excerptText(lastUtterance, 120) }
+    }
+  }
+  clearTeachBackDraft(draftKey)
+  rememberTeachBackExit(key, pointer, cid)
+  teachBack.value = showOrdinaryDuringExit(tb)
+  focusOrdinaryTextarea()
+
+  const confirmed = await settleTeachBackExit('initial')
+  if (confirmed && options.openPickerAfter && generation() === pointer.generation
+    && currentConversationId.value === cid && authStore.user?.id === userId && !teachBackExit.value) {
+    teachBackPendingTargetChangeDraft = draft
+    teachBackPickerOpen.value = true
+  }
+  return confirmed
+}
+
+async function settleTeachBackExit(action: 'initial' | 'check' | 'retry'): Promise<boolean> {
+  const pointer = teachBackExit.value
+  const cid = currentConversationId.value
+  const userId = authStore.user?.id
+  if (!pointer || !cid || teachBackExitBusy.value || generation() !== pointer.generation) return false
+  const key = buildTeachBackExitKey(userId, cid)
+  if (!key) return false
+
+  const controller = new AbortController()
+  teachBackExitController = controller
+  teachBackExitBusy.value = action === 'check' ? 'checking' : 'stopping'
+  const config = { signal: controller.signal, timeout: 10000 }
+  const isCurrent = () => teachBackExitController === controller && teachBackExit.value === pointer
+    && currentConversationId.value === cid && authStore.user?.id === userId && generation() === pointer.generation
+  let archived = currentConversationArchived.value
+  const readStatus = async () => {
+    const { data } = await api.get<ChatConversationRead>(`/chat/history/${cid}`, config)
+    if (!isCurrent() || data.id !== cid) return null
+    archived = data.is_archived
+    currentConversationResolved.value = data.resolved
+    const conversation = currentConversation.value
+    if (conversation) conversation.is_archived = data.is_archived
+    const summary = data.teach_back
+    if (!summary || summary.conversation_id !== cid || summary.version < pointer.version) return null
+    updateTeachBackExitSendPermission(summary, pointer)
+    if (isOriginalTeachBackSettlement(summary, pointer)) teachBackExitSettling.value = true
+    return summary
+  }
+  const stop = async (requestId: string) => {
+    const { data } = await api.delete<{ stopped: boolean; pending?: boolean; conversation_id: number | null }>(
+      `/chat/requests/${encodeURIComponent(requestId)}`, config,
+    )
+    if (isCurrent() && data.conversation_id === cid && data.stopped && data.pending) {
+      teachBackExitSettling.value = true
+    }
+  }
+  const sameEpisode = (summary: TeachBackSummary) => summary.episode_id === pointer.episodeId
+    && (!summary.pending_request_id || summary.pending_request_id === pointer.requestId)
+  const canRetry = () => !archived && canControlTeachBackExit.value
+
+  try {
+    if (action === 'initial' && canRetry() && pointer.requestId) {
+      // A stop error is ambiguous. A later explicit status check can confirm the result.
+      await stop(pointer.requestId)
+      if (!isCurrent()) return false
+    }
+    let summary = await readStatus()
+    if (!summary || !isCurrent()) return false
+    if (action === 'retry' && canRetry() && !teachBackExitSettling.value && pointer.requestId
+      && summary.pending_request_id === pointer.requestId
+      && (sameEpisode(summary) || (summary.mode === 'ordinary' && !summary.episode_id))) {
+      await stop(pointer.requestId)
+      if (!isCurrent()) return false
+      summary = await readStatus()
+      if (!summary || !isCurrent()) return false
+    }
+    if (action !== 'check' && canRetry() && summary.mode !== 'ordinary' && sameEpisode(summary)) {
+      summary = await controlTeachBack(cid, {
+        action: 'exit',
+        expected_version: summary.version,
+        episode_id: pointer.episodeId,
+        reason: pointer.reason === 'disabled' ? 'manual' : pointer.reason,
+      }, config)
+    }
+    if (!isCurrent() || summary.conversation_id !== cid || summary.version < pointer.version) return false
+    updateTeachBackExitSendPermission(summary, pointer)
+    if (isOriginalTeachBackSettlement(summary, pointer)) teachBackExitSettling.value = true
+    if (!teachBackExitConfirmed(summary, cid, pointer)) return false
+    confirmTeachBackExit(key, summary)
+    void loadChatModels().catch(console.error)
+    return true
+  } catch {
+    return false
+  } finally {
+    if (teachBackExitController === controller) {
+      teachBackExitController = null
+      teachBackExitBusy.value = null
+    }
+  }
+}
+
+function refreshUnconfirmedTeachBackStop() {
+  void settleTeachBackExit('check')
+}
+
+function applyTeachBackCarryOver() {
+  const preview = teachBackCarryOver.value
+  if (!preview) return
+  const text = buildStuckCarryOverText(preview.target, preview.lastUtterance)
+  teachBackCarryOverUndoDraft.value = form.message
+  form.message = appendCarryOverToDraft(form.message, text)
+  teachBackCarryOver.value = null
+  screenReaderAnnouncement.value = '已把刚才的卡点追加到普通输入框，请确认后再发送。'
+  focusOrdinaryTextarea()
+}
+
+function dismissTeachBackCarryOver() {
+  teachBackCarryOver.value = null
+  focusOrdinaryTextarea()
+}
+
+function undoTeachBackCarryOver() {
+  if (teachBackCarryOverUndoDraft.value === null) return
+  form.message = teachBackCarryOverUndoDraft.value
+  teachBackCarryOverUndoDraft.value = null
+  screenReaderAnnouncement.value = '已撤回刚才带入的卡点，原普通草稿已恢复。'
+  focusOrdinaryTextarea()
+}
+
+function teachBackFailureMessage(error: unknown): string {
+  const parsed = extractTeachBackApiError(error)
+  if (parsed.code === 'topic_classifier_unavailable') {
+    return parsed.message || '学科识别暂时繁忙，内容已保留，本次不扣答疑次数。'
+  }
+  if (parsed.code === 'teach_back_unverified') {
+    return parsed.message || '这次没能核对，草稿已保留。'
+  }
+  if (parsed.code === 'quota_settlement_unconfirmed') {
+    return parsed.message || '回复已保存，额度结算未确认。请查看记录，暂勿重复提交。'
+  }
+  if (parsed.code === 'teach_back_stale') {
+    return parsed.message || '这段对话已更新，请确认后再发。'
+  }
+  if (parsed.code === 'request_conflict') {
+    return parsed.message || '这条请求状态已变化，请先确认最新记录。'
+  }
+  if (parsed.code === 'chat_replay_unavailable' || parsed.code === 'chat_resume_not_found') {
+    return parsed.message || '原请求已无法续接，请先查看学习记录。'
+  }
+  if (parsed.code === 'teach_back_disabled') {
+    return parsed.message || '反向讲解暂未开放，普通草稿仍在。'
+  }
+  if (parsed.code === 'llm_quota_exhausted') {
+    return parsed.message ? `${parsed.message} 讲解稿已保留，可切换模型。` : '当前模型今日额度已用完，讲解稿已保留，可切换模型。'
+  }
+  if (parsed.code === 'llm_quota_unavailable') {
+    return '暂时无法检查本站额度，讲解稿已保留，请稍后再试。'
+  }
+  if (parsed.status === 422) {
+    return parsed.message || '请检查输入内容或所选模型后重试，讲解稿已保留。'
+  }
+  if (parsed.status === 404) {
+    return '当前记录不可见或已更新，请刷新学习记录。'
+  }
+  if (isOffline()) {
+    return '网络连接已断开，恢复网络后请先查看记录。讲解稿已保留。'
+  }
+  return parsed.message || '这次没能完成核对，讲解稿已保留。'
+}
+
+function sendTeachBackMessage() {
+  if (!canSendTeachBack.value) return
+  const text = teachBackInput.value.trim()
+  if (!text) return
+  if (isStandaloneHelpPhrase(text)) {
+    teachBackLocalPrompt.value = 'help'
+    screenReaderAnnouncement.value = '如果你卡住了，可以直接点返回普通答疑，不会扣次数。'
+    return
+  }
+  if (isExplicitNewTopicIntent(text)) {
+    teachBackLocalPrompt.value = 'new_topic'
+    screenReaderAnnouncement.value = '这段还在讲原来的题。要换题或发新图，请回普通答疑。'
+    return
+  }
+  void runTeachBackTurn()
+}
+
+async function retryTeachBackTurn() {
+  const candidate = teachBackRetryCandidate.value
+  const tb = teachBack.value
+  if (!candidate || !tb || !canRetryTeachBack.value || teachBackRetryChecking.value) return
+
+  const gen = generation()
+  const userId = authStore.user?.id
+  teachBackRetryChecking.value = true
+  teachBackErrorNotice.value = ''
+  try {
+    const check = await retryCheckTeachBack(candidate.failedRequestId, {
+      kind: 'teach_back',
+      conversation_id: candidate.conversationId,
+      episode_id: candidate.episodeId,
+      expected_version: tb.version,
+      message: candidate.message,
+      llm_model: candidate.llmModel,
+      explicit_model: candidate.explicitModel,
+      deep_reasoning: candidate.deepReasoning,
+    })
+    if (generation() !== gen || authStore.user?.id !== userId || currentConversationId.value !== candidate.conversationId) return
+    if (check.retry_allowed === false || check.can_retry === false) {
+      teachBackRetryCandidate.value = null
+      teachBackErrorNotice.value = check.reason || '上次请求已不可直接重试，请查看记录或修改后再发。'
+      await refreshTeachBackSummary(candidate.conversationId)
+      return
+    }
+    const nextVersion = typeof check.current_version === 'number'
+      ? check.current_version
+      : (typeof check.version === 'number' ? check.version : tb.version)
+    if (teachBack.value) {
+      teachBack.value = { ...teachBack.value, version: nextVersion }
+    }
+    await runTeachBackTurn({ retryOf: candidate.failedRequestId, frozenCandidate: candidate })
+  } catch (error) {
+    if (generation() !== gen || authStore.user?.id !== userId) return
+    teachBackRetryCandidate.value = null
+    const msg = teachBackFailureMessage(error)
+    teachBackErrorNotice.value = msg
+    ElMessage.error(msg)
+    if (currentConversationId.value) void refreshTeachBackSummary(currentConversationId.value)
+  } finally {
+    teachBackRetryChecking.value = false
+  }
+}
+
+async function resumeTeachBackTurn(requestId: string) {
+  const cid = currentConversationId.value
+  const tb = teachBack.value
+  if (!cid || !tb || !tb.episode_id || teachBackSending.value) return
+  await runTeachBackTurn({ resumeRequestId: requestId })
+}
+
+async function stopTeachBackTurn() {
+  const activeReq = teachBackActiveRequest.value
+  const requestId = activeReq?.requestId || teachBack.value?.pending_request_id
+  const cid = currentConversationId.value
+  if (!requestId || !cid || teachBackStopping.value) return
+
+  const gen = generation()
+  const userId = authStore.user?.id
+  teachBackStopping.value = true
+  const run = ++teachBackRunSeq
+  teachBackAbortController?.abort()
+  teachBackAbortController = null
+  teachBackSending.value = false
+  teachBackSubmittedLock.value = false
+  teachBackActiveRequest.value = null
+
+  try {
+    const { data: stopped } = await api.delete<{ stopped: boolean; pending?: boolean }>(
+      `/chat/requests/${encodeURIComponent(requestId)}`,
+    )
+    if (run !== teachBackRunSeq || generation() !== gen || authStore.user?.id !== userId || currentConversationId.value !== cid) return
+    const summary = await refreshTeachBackSummary(cid)
+    if (run !== teachBackRunSeq || generation() !== gen || authStore.user?.id !== userId || currentConversationId.value !== cid) return
+    if (activeReq?.message && !teachBackInput.value.trim()) {
+      teachBackInput.value = activeReq.message
+    }
+    if (!stopped.stopped || stopped.pending || !summary || summary.pending) {
+      teachBackErrorNotice.value = '停止状态暂未确认，请先查看最新记录。'
+      return
+    }
+    saveTeachBackPending(userId, null)
+    if (summary.mode === 'ordinary') {
+      ElMessage.info('已更新讲解记录，当前为普通答疑。')
+      return
+    }
+    screenReaderAnnouncement.value = '已停止本轮讲解回复，你可以修改后继续讲或返回普通答疑。'
+    ElMessage.info('已停止本轮回复，仍留在当前讲解中。')
+  } catch {
+    if (run !== teachBackRunSeq || generation() !== gen || authStore.user?.id !== userId || currentConversationId.value !== cid) return
+    teachBackErrorNotice.value = '停止状态暂未确认，请先查看最新记录。'
+    ElMessage.warning('停止状态暂未确认，请先查看最新记录。')
+    void refreshTeachBackSummary(cid)
+  } finally {
+    if (run === teachBackRunSeq) {
+      teachBackStopping.value = false
+      void loadChatModels().catch(console.error)
+    }
+  }
+}
+
+async function runTeachBackTurn(options: {
+  resumeRequestId?: string
+  retryOf?: string
+  frozenCandidate?: TeachBackRetryCandidate
+} = {}) {
+  const cid = currentConversationId.value
+  const tb = teachBack.value
+  if (!cid || !tb || !tb.episode_id) return
+  if (teachBackSubmittedLock.value || teachBackSending.value) return
+
+  const isResume = Boolean(options.resumeRequestId)
+  const modelKey = options.frozenCandidate?.llmModel ?? selectedModel.value?.key ?? ''
+  const explicitModel = options.frozenCandidate?.explicitModel ?? Boolean(chosenModel.value)
+  const deepReasoning = options.frozenCandidate?.deepReasoning ?? (form.deepReasoning && canUseDeepReasoning.value)
+  const message = isResume
+    ? ''
+    : (options.frozenCandidate?.message ?? teachBackInput.value.trim())
+
+  if (!isResume && (!message || !modelKey || !tb.available)) return
+
+  const gen = generation()
+  const userId = authStore.user?.id
+  const episodeId = tb.episode_id
+  const anchorMessageId = tb.anchor_message_id ?? teachBackAnchorMessage.value?.id ?? 0
+  const target: TeachBackTarget = tb.target ?? 'reason'
+  const expectedVersion = tb.version
+  const draftKey = buildTeachBackDraftKey(userId, form.subject, cid, episodeId)
+  const requestId = options.resumeRequestId || (
+    typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+      ? `tb-${crypto.randomUUID()}`
+      : `tb-${Date.now()}-${Math.random().toString(16).slice(2)}`
+  )
+  const runSeq = ++teachBackRunSeq
+  const controller = new AbortController()
+  teachBackAbortController = controller
+  teachBackSubmittedLock.value = true
+  teachBackSending.value = true
+  teachBackErrorNotice.value = ''
+  teachBackLocalPrompt.value = null
+  teachBackRetryCandidate.value = null
+  teachBackCompletedBanner.value = null
+
+  const submittedRawInput = teachBackInput.value
+  if (!isResume) {
+    hydratingTeachBackDraft = true
+    teachBackInput.value = ''
+    hydratingTeachBackDraft = false
+  }
+
+  teachBackActiveRequest.value = {
+    requestId,
+    conversationId: cid,
+    episodeId,
+    anchorMessageId,
+    target,
+    message: isResume ? '' : message,
+  }
+  saveTeachBackPending(userId, { requestId, conversationId: cid, episodeId, expectedVersion })
+  screenReaderAnnouncement.value = isResume ? '正在找回刚才的回复。' : '我在听。'
+  followLatest.value = true
+  queueScrollToBottom()
+
+  let doneHandled = false
+  const isCurrentRun = () => (
+    !controller.signal.aborted
+    && teachBackAbortController === controller
+    && runSeq === teachBackRunSeq
+    && generation() === gen
+    && authStore.user?.id === userId
+    && currentConversationId.value === cid
+  )
+
+  try {
+    await streamTeachBack(
+      cid,
+      {
+        episode_id: episodeId,
+        expected_version: expectedVersion,
+        request_id: requestId,
+        message,
+        llm_model: modelKey,
+        explicit_model: explicitModel,
+        deep_reasoning: deepReasoning,
+        ...(options.retryOf ? { retry_of: options.retryOf } : {}),
+      },
+      ({ event, data }) => {
+        if (!isCurrentRun() || !teachBack.value) return
+        if (event === 'restart') {
+          return
+        }
+        if (isStaleTeachBackEvent({
+          expectedConversationId: cid,
+          expectedEpisodeId: episodeId,
+          expectedRequestId: requestId,
+          currentVersion: teachBack.value.version,
+          data,
+        })) {
+          return
+        }
+        if (event === 'meta') {
+          const nextVersion = typeof data.version === 'number' ? data.version : teachBack.value.version
+          const nextMode = normalizeTeachBackMode(data.mode, 'checking')
+          teachBack.value = {
+            ...teachBack.value,
+            version: nextVersion,
+            mode: nextMode,
+            pending: true,
+            pending_request_id: requestId,
+          }
+          saveTeachBackPending(userId, { requestId, conversationId: cid, episodeId, expectedVersion: nextVersion })
+          return
+        }
+        if (event === 'done') {
+          if (doneHandled) return
+          doneHandled = true
+          const content = typeof data.content === 'string' ? data.content : ''
+          const nextVersion = typeof data.version === 'number' ? data.version : teachBack.value.version
+          const nextMode = normalizeTeachBackMode(data.mode, 'ordinary')
+          const existingTurns = teachBack.value.turns.slice()
+          const completedTurn: TeachBackTurn = {
+            request_id: requestId,
+            episode_id: episodeId,
+            anchor_message_id: anchorMessageId,
+            target,
+            message: message || teachBackActiveRequest.value?.message || '',
+            content,
+            status: 'completed',
+            explained: data.explained === true,
+          }
+          const existingIdx = existingTurns.findIndex((item) => item.request_id === requestId)
+          if (existingIdx >= 0) {
+            existingTurns[existingIdx] = {
+              ...existingTurns[existingIdx],
+              ...completedTurn,
+              message: completedTurn.message || existingTurns[existingIdx].message,
+            }
+          } else {
+            existingTurns.push(completedTurn)
+          }
+
+          const finishedEpisode = nextMode === 'ordinary'
+          teachBack.value = {
+            ...teachBack.value,
+            version: nextVersion,
+            mode: nextMode,
+            pending: false,
+            pending_request_id: null,
+            episode_id: finishedEpisode ? null : episodeId,
+            anchor_message_id: finishedEpisode ? null : anchorMessageId,
+            target: finishedEpisode ? null : target,
+            turns: existingTurns,
+          }
+          teachBackActiveRequest.value = null
+          saveTeachBackPending(userId, null)
+          if (!isResume && !teachBackInput.value.trim()) {
+            clearTeachBackDraft(draftKey)
+          }
+          if (finishedEpisode) {
+            const expanded = new Set(teachBackExpandedEpisodes.value)
+            expanded.add(episodeId)
+            teachBackExpandedEpisodes.value = expanded
+            teachBackCompletedBanner.value = {
+              episodeId,
+              text: completedTurn.explained ? '这一步已讲完，已回到普通答疑。' : '已回到普通答疑。',
+            }
+            focusOrdinaryTextarea()
+          } else {
+            focusTeachBackTextarea()
+          }
+          if (!announcedTeachBackRequests.has(requestId) && content) {
+            announcedTeachBackRequests.add(requestId)
+            screenReaderAnnouncement.value = completedTurn.explained
+              ? `讲解已完成：${content}`
+              : `AI 同学回应：${content}`
+          }
+          followLatest.value = true
+          queueScrollToBottom()
+          void loadChatModels().catch(console.error)
+          if (isResume) {
+            void refreshTeachBackSummary(cid)
+          }
+        }
+      },
+      { signal: controller.signal, retryAttempts: 2, retryDelayMs: 1200, resumeRequestId: options.resumeRequestId },
+    )
+    if (!isCurrentRun() || doneHandled) return
+    throw new Error('SSE stream interrupted before completion')
+  } catch (error) {
+    if (!isCurrentRun() || doneHandled) return
+    if (error instanceof DOMException && error.name === 'AbortError') return
+
+    const parsed = extractTeachBackApiError(error)
+    teachBackActiveRequest.value = null
+
+    if (!isResume && !teachBackInput.value.trim() && submittedRawInput) {
+      hydratingTeachBackDraft = true
+      teachBackInput.value = submittedRawInput
+      hydratingTeachBackDraft = false
+      teachBackStorageRestricted.value = !saveTeachBackDraftInPage(draftKey, submittedRawInput)
+    }
+
+    if (parsed.status === 404 && !isResume && !parsed.code) {
+      teachBackUnsupported.value = true
+      saveTeachBackPending(userId, null)
+      ElMessage.info('当前服务暂未开放反向讲解，你的普通草稿仍在。')
+      return
+    }
+    if (parsed.status === 405) {
+      teachBackUnsupported.value = true
+      saveTeachBackPending(userId, null)
+      ElMessage.info('当前服务暂未开放反向讲解，你的普通草稿仍在。')
+      return
+    }
+
+    if (parsed.status !== null) {
+      saveTeachBackPending(userId, null)
+    }
+
+    if (error instanceof ChatGenerationInProgressError) {
+      activeReplyConflict.value = {
+        requestId: error.activeRequestId,
+        resend: async () => {
+          await refreshTeachBackSummary(cid)
+        },
+      }
+      Object.assign(activeReply, { content: '', assets: [], error: '', viewing: false, finished: false })
+      activeReplyDialog.value = true
+      screenReaderAnnouncement.value = '上一条回复仍在生成，草稿已保留。'
+      return
+    }
+
+    if (teachBack.value?.pending || parsed.code === 'teach_back_disabled'
+      || parsed.code === 'teach_back_stale' || parsed.code === 'request_conflict'
+      || parsed.code === 'quota_settlement_unconfirmed' || parsed.code === 'chat_resume_not_found'
+      || parsed.code === 'chat_replay_unavailable') {
+      await refreshTeachBackSummary(cid)
+      if (!isCurrentRun()) return
+    }
+
+    if (
+      !isResume
+      && !options.retryOf
+      && error instanceof StreamResponseError
+      && error.retryAllowed
+      && parsed.code !== 'teach_back_unverified'
+      && parsed.code !== 'quota_settlement_unconfirmed'
+    ) {
+      teachBackRetryCandidate.value = {
+        failedRequestId: requestId,
+        conversationId: cid,
+        episodeId,
+        expectedVersion: teachBack.value?.version ?? expectedVersion,
+        message,
+        llmModel: modelKey,
+        explicitModel,
+        deepReasoning,
+        target,
+      }
+    }
+
+    const msg = teachBackFailureMessage(error)
+    teachBackErrorNotice.value = msg
+    screenReaderAnnouncement.value = msg
+    ElMessage.error(msg)
+    if (parsed.code === 'llm_quota_exhausted' || parsed.code === 'llm_quota_unavailable'
+      || parsed.code === 'selected_model_unavailable' || parsed.status === 422) {
+      void loadChatModels().catch(console.error)
+      void refreshChatModelStatuses()
+    }
+  } finally {
+    if (teachBackAbortController === controller) {
+      teachBackAbortController = null
+      teachBackSending.value = false
+      teachBackSubmittedLock.value = false
+    }
+  }
+}
 
 function rememberCurrentConversation(id: number | null) {
   const student = authStore.user?.id
@@ -733,7 +1910,8 @@ async function restoreLatestDraftContext(): Promise<boolean> {
     removeDraft(pointer.storage_key)
     return false
   }
-  if (pointer.conversation_id && conversations.value.some((item) => item.id === pointer.conversation_id)) {
+  if (pointer.conversation_id && (conversations.value.some((item) => item.id === pointer.conversation_id)
+    || currentTeachBackExit(buildTeachBackExitKey(authStore.user?.id, pointer.conversation_id)))) {
     return openConversation(pointer.conversation_id)
   }
 
@@ -974,13 +2152,14 @@ function restoreChatModelChoice() {
 }
 
 function chooseChatModel(model: ChatModelOption | null) {
-  if (sending.value || (model && modelProblem(model, true))) return
+  if (sending.value || teachBackSending.value || (model && modelProblem(model, true))) return
   if (selectedModel.value?.key !== (model ?? defaultModel.value)?.key) form.deepReasoning = false
   chosenModel.value = model
   if (model) {
     writeDraftStorageValue(modelChoiceStorageKey(), JSON.stringify({ key: model.key, name: model.name }))
   } else {
     removeDraftStorageValue(modelChoiceStorageKey())
+    teachBackDefaultModelSnapshot.value = defaultModel.value?.key ?? null
   }
   modelPickerOpen.value = false
 }
@@ -1047,9 +2226,14 @@ async function refreshChatModelStatuses() {
 
 async function openConversation(id: number): Promise<boolean> {
   followLatest.value = true
+  const openSeq = ++openConversationSeq
+  const gen = generation()
+  const userId = authStore.user?.id
   try {
     const { data } = await api.get<ChatConversationRead>(`/chat/history/${id}`)
+    if (openSeq !== openConversationSeq || generation() !== gen || authStore.user?.id !== userId) return false
     resetMaterial()
+    resetTeachBackState({ clearSummary: true })
     if (initialChat && initialChat !== id) leaveEntry()
     stoppedQuestion.value = null
     currentConversationId.value = id
@@ -1074,8 +2258,27 @@ async function openConversation(id: number): Promise<boolean> {
       suggested_replies: normalizeSuggestedReplies(item.suggested_replies),
       agent_role_snapshot: item.agent_role_snapshot || null,
     }))
+    showTeachBackSummary(id, data.teach_back ?? null)
     if (data.has_integration_context && data.subject === '物理') await loadMaterial(id)
     loadDraftForCurrentContext()
+    if (teachBackActive.value && teachBack.value) {
+      teachBackDefaultModelSnapshot.value = defaultModel.value?.key ?? null
+      loadTeachBackDraftForCurrentEpisode()
+      const savedPending = readTeachBackPending(authStore.user?.id)
+      const pendingRequestId = teachBack.value.pending && teachBack.value.pending_request_id
+        ? teachBack.value.pending_request_id
+        : (savedPending && savedPending.conversationId === id && savedPending.episodeId === teachBack.value.episode_id
+            ? savedPending.requestId
+            : null)
+      if (pendingRequestId) {
+        void resumeTeachBackTurn(pendingRequestId)
+      }
+    } else if (teachBack.value) {
+      const savedPending = readTeachBackPending(authStore.user?.id)
+      if (savedPending && savedPending.conversationId === id) {
+        saveTeachBackPending(authStore.user?.id, null)
+      }
+    }
     await loadAgentRoles(data.subject)
     await preloadMessageAttachments(messages.value)
     resetRecommendations()
@@ -1098,7 +2301,7 @@ function resetResolveDialog() {
 }
 
 function openResolveDialog() {
-  if (!currentConversationId.value || currentConversationResolved.value || sending.value) {
+  if (!currentConversationId.value || currentConversationResolved.value || sending.value || teachBackSending.value) {
     return
   }
   resolveReflection.value = ''
@@ -1120,6 +2323,7 @@ async function completeConversation(skipReflection: boolean) {
       reflection,
     })
     currentConversationResolved.value = data.resolved
+    if (data.resolved) resetTeachBackState({ clearSummary: false })
     resolveReflection.value = ''
     resolveDialogVisible.value = false
     if (data.incentive?.points_awarded) {
@@ -1185,6 +2389,7 @@ function startNewConversation(options: { subject?: string } = {}): boolean {
   }
   followLatest.value = true
   resetMaterial()
+  resetTeachBackState({ clearSummary: true })
   leaveEntry()
   currentConversationId.value = null
   rememberCurrentConversation(null)
@@ -1245,7 +2450,7 @@ async function toggleConversationPin(item: ConversationSummary) {
 }
 
 async function toggleConversationArchive(item: ConversationSummary) {
-  if (sending.value || archivingConversationIds.value.has(item.id)) return
+  if (sending.value || teachBackSending.value || archivingConversationIds.value.has(item.id)) return
   if (item.is_archived && activeConversationLimitReached.value) {
     ElMessage.warning(`${CONVERSATION_LIMIT_MESSAGE}，再恢复这个对话。`)
     return
@@ -1254,7 +2459,10 @@ async function toggleConversationArchive(item: ConversationSummary) {
   try {
     const { data } = await api.patch<ChatConversationRead>(`/chat/${item.id}/archive`, { is_archived: !item.is_archived })
     item.is_archived = data.is_archived
-    if (item.id === currentConversationId.value) rememberCurrentConversation(data.is_archived ? null : item.id)
+    if (item.id === currentConversationId.value) {
+      rememberCurrentConversation(data.is_archived ? null : item.id)
+      if (data.is_archived) resetTeachBackState({ clearSummary: false })
+    }
     ElMessage.success(data.is_archived ? '对话已归档，可在“已归档”中查看和恢复' : '对话已恢复到历史记录')
   } catch (error) {
     const detail = (error as { response?: { data?: { detail?: unknown } } })?.response?.data?.detail
@@ -1272,7 +2480,7 @@ async function toggleConversationArchive(item: ConversationSummary) {
 }
 
 async function deleteConversation(item: ConversationSummary) {
-  if (sending.value || deletingConversationIds.value.has(item.id)) {
+  if (sending.value || teachBackSending.value || deletingConversationIds.value.has(item.id)) {
     return
   }
   try {
@@ -1293,6 +2501,11 @@ async function deleteConversation(item: ConversationSummary) {
   try {
     await api.delete(`/chat/${item.id}`)
     removeDraft(buildDraftStorageKey(item.subject, item.id))
+    volatileTeachBackExits.delete(buildTeachBackExitKey(authStore.user?.id, item.id))
+    clearTeachBackStorageForConversation(authStore.user?.id, item.id)
+    for (const key of volatileTeachBackDrafts.keys()) {
+      if (key.includes(`:conversation-${item.id}:`)) volatileTeachBackDrafts.delete(key)
+    }
     conversations.value = conversations.value.filter((conversation) => conversation.id !== item.id)
     if (currentConversationId.value === item.id) {
       startNewConversation({ subject: form.subject })
@@ -1408,6 +2621,7 @@ async function restorePendingChat(): Promise<boolean> {
   let recoveredAttachment: ChatMessageAttachment | null = null
   if (pending.conversationId) {
     if (!await openConversation(pending.conversationId)) return false
+    if (teachBackExitBlocksSend.value) return true
     recoveredAttachment = messages.value.find(item => item.role === 'user' && item.id === pending.userMessageId)?.attachment ?? null
     messages.value = messages.value.slice(0, pending.historyLength)
   }
@@ -2353,6 +3567,8 @@ function canShowSuggestedReplies(index: number, item: ChatMessageRead): boolean 
   return item.role === 'assistant'
     && index === messages.value.length - 1
     && !sending.value
+    && !teachBackActive.value
+    && !teachBackPickerOpen.value
     && Boolean(selectedSubject.value)
     && !form.message.trim() && !pendingImageFile.value && !composerLocked.value
     && normalizeSuggestedReplies(item.suggested_replies).length > 0
@@ -2450,7 +3666,7 @@ async function runMessage(
   revision?: StoppedQuestion & { text: string },
   retry?: SubmittedDraft,
 ) {
-  if (!recovery && (revision ? !canResendEditedQuestion.value : !canSend.value)) {
+  if (teachBackExitBlocksSend.value || (!recovery && (revision ? !canResendEditedQuestion.value : !canSend.value))) {
     return
   }
   retryMessageId.value = null
@@ -2633,6 +3849,9 @@ async function runMessage(
             void loadConversations().catch(console.error)
             void loadIncentiveSummary().catch(console.error)
             void loadChatModels().catch(console.error)
+            if (currentConversationId.value && form.subject === '物理' && !material.value && !teachBackUnsupported.value) {
+              void refreshTeachBackSummary(currentConversationId.value)
+            }
             resetRecommendations()
           }
         }
@@ -2797,6 +4016,9 @@ onBeforeUnmount(() => {
   resetMaterial()
   window.removeEventListener('studyagent:freeze',freezeChat)
   window.removeEventListener('studyagent:visible',recheckMaterial)
+  window.removeEventListener('online', refreshUnconfirmedTeachBackStop)
+  teachBackExitController?.abort()
+  teachBackExitController = null
   closeActiveReplyPreview()
   document.removeEventListener('visibilitychange', refreshSubjectsOnFocus)
   if (modelStatusTimer) {
@@ -2806,6 +4028,9 @@ onBeforeUnmount(() => {
   // Leaving the page detaches this viewer; only the Stop button cancels the job.
   streamAbortController?.abort()
   streamAbortController = null
+  teachBackAbortController?.abort()
+  teachBackAbortController = null
+  teachBackRunSeq += 1
   resetResolveDialog()
   resetCropDialog()
   resetPendingImage()
@@ -2815,6 +4040,7 @@ onBeforeUnmount(() => {
 onMounted(async () => {
   window.addEventListener('studyagent:freeze',freezeChat)
   window.addEventListener('studyagent:visible',recheckMaterial)
+  window.addEventListener('online', refreshUnconfirmedTeachBackStop)
   restoreChatModelChoice()
   void refreshChatPermissionNotice()
   void loadNotifications()
@@ -2859,7 +4085,7 @@ onMounted(async () => {
             <el-select
               :model-value="selectedSubject?.name ?? ''"
               class="session-subject-select"
-              :disabled="sending || resolveSubmitting || !chatSubjects.length"
+              :disabled="sending || teachBackSending || resolveSubmitting || !chatSubjects.length"
               :loading="chatSubjectsLoading"
               placeholder="选择学科"
               aria-label="当前答疑学科"
@@ -2887,7 +4113,7 @@ onMounted(async () => {
             </button>
           </div>
           <el-dropdown
-            :disabled="sending || resolveSubmitting"
+            :disabled="sending || teachBackSending || resolveSubmitting"
             trigger="click"
             placement="bottom-end"
             @command="handleSessionMenuCommand"
@@ -2895,7 +4121,7 @@ onMounted(async () => {
             <button
               type="button"
               class="study-tool-button"
-              :disabled="sending || resolveSubmitting"
+              :disabled="sending || teachBackSending || resolveSubmitting"
               aria-label="更多会话操作"
               aria-haspopup="menu"
             >
@@ -3052,6 +4278,88 @@ onMounted(async () => {
               :role="item.delivery_status === 'failed' ? 'alert' : 'status'"
             >{{ messageDeliveryLabel(item) }}</p>
           </article>
+          <div
+            v-if="item.role === 'assistant' && item.id && episodesForAnchor(item.id).length"
+            class="teach-back-episodes"
+            aria-label="换我来讲记录"
+          >
+            <section
+              v-for="group in episodesForAnchor(item.id)"
+              :key="group.episodeId"
+              class="teach-back-episode"
+              :class="{ 'teach-back-episode--active': group.isActive }"
+            >
+              <button
+                type="button"
+                class="teach-back-episode__toggle"
+                :aria-expanded="isEpisodeExpanded(group)"
+                @click="toggleEpisodeExpanded(group.episodeId)"
+              >
+                <span>
+                  {{ group.isActive ? '正在讲这一步' : (group.hasUnsettled ? '讲解记录（结算未确认）' : (group.turns.some(turn => turn.explained) ? '这一步已讲完' : '讲解记录')) }}
+                  · {{ teachBackTargetLabel(group.target) }}
+                </span>
+                <span class="teach-back-episode__meta">
+                  {{ group.turns.length ? `${group.turns.length} 轮` : '等你先讲' }} · {{ isEpisodeExpanded(group) ? '收起' : '展开回看' }}
+                </span>
+              </button>
+              <div v-if="isEpisodeExpanded(group)" class="teach-back-episode__body">
+                <p
+                  v-if="group.isActive && !group.turns.length && !(teachBackActiveRequest && teachBackActiveRequest.episodeId === group.episodeId)"
+                  class="teach-back-listening-hint"
+                >
+                  我来听。你先讲，讲到这一步就好。
+                </p>
+                <div
+                  v-for="turn in group.turns"
+                  :key="turn.request_id"
+                  class="teach-back-turn"
+                >
+                  <article class="teach-back-bubble teach-back-bubble--student" aria-label="你的讲解">
+                    <span class="teach-back-bubble__role">学生 · 我来讲</span>
+                    <div class="message-body" v-html="renderMessageBody(turn.message)"></div>
+                  </article>
+                  <article class="teach-back-bubble teach-back-bubble--ai" aria-label="AI 同学回应">
+                    <span class="teach-back-bubble__role">AI 同学</span>
+                    <div class="message-body" v-html="renderMessageBody(turn.content)"></div>
+                    <p v-if="turn.status === 'unsettled'" class="teach-back-bubble__unsettled" role="status">
+                      回复已保存，额度结算未确认。请查看记录，暂勿重复提交。
+                    </p>
+                  </article>
+                </div>
+                <div
+                  v-if="group.isActive && teachBackActiveRequest && teachBackActiveRequest.episodeId === group.episodeId"
+                  class="teach-back-turn"
+                >
+                  <article v-if="teachBackActiveRequest.message" class="teach-back-bubble teach-back-bubble--student" aria-label="你的讲解">
+                    <span class="teach-back-bubble__role">学生 · 我来讲</span>
+                    <div class="message-body" v-html="renderMessageBody(teachBackActiveRequest.message)"></div>
+                  </article>
+                  <article class="teach-back-bubble teach-back-bubble--ai teach-back-bubble--waiting" aria-label="AI 同学正在听讲">
+                    <span class="teach-back-bubble__role">AI 同学</span>
+                    <p class="teach-back-listening-hint" role="status">我在听</p>
+                  </article>
+                </div>
+                <p
+                  v-if="teachBackCompletedBanner && teachBackCompletedBanner.episodeId === group.episodeId && !group.isActive && !group.hasUnsettled"
+                  class="teach-back-listening-hint"
+                  role="status"
+                >
+                  {{ teachBackCompletedBanner.text }}
+                </p>
+              </div>
+            </section>
+          </div>
+          <div v-if="canShowTeachBackTrigger(index)" class="teach-back-trigger-row">
+            <button
+              :ref="setTeachBackTriggerRef"
+              type="button"
+              class="teach-back-trigger-btn"
+              @click="openTeachBackPicker"
+            >
+              换我来讲
+            </button>
+          </div>
           <button
             v-if="item === stoppedQuestion?.bubble && index === messages.length - 1 && !composerLocked"
             type="button"
@@ -3081,7 +4389,160 @@ onMounted(async () => {
 
       <button v-if="!followLatest" type="button" class="chat-return-latest" aria-label="回到最新回复" title="回到最新回复" @click="returnToLatest"><svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M12 4v16m-6-6 6 6 6-6" /></svg></button>
       </div>
+      <TeachBackPanel
+        :picker-open="teachBackPickerOpen"
+        :active="teachBackActive"
+        :available="Boolean(teachBack?.available)"
+        :mode="teachBackMode"
+        :target="teachBack?.target ?? null"
+        :target-options="teachBackTargetOptions"
+        :starting="teachBackStarting"
+        :sending="teachBackSending"
+        :turn-count="teachBackActiveEpisodeTurnCount"
+        :question-excerpt="teachBackQuestionExcerpt"
+        :anchor-excerpt="teachBackAnchorExcerpt"
+        :image-attachment="teachBackTaskImageAttachment"
+        :image-src="messageAttachmentSrc(teachBackTaskImageAttachment)"
+        :has-unsent-image="Boolean(pendingImageFile)"
+        :stopping-exit-state="teachBackStoppingExitState"
+        :exit-storage-restricted="teachBackExitStorageRestricted"
+        :exit-settling="teachBackExitSettling"
+        :exit-can-send="teachBackExitCanSendOrdinary"
+        :exit-disabled="teachBackExit?.reason === 'disabled'"
+        :can-retry-exit="canControlTeachBackExit && !teachBackExitCanSendOrdinary"
+        :carry-over="teachBackCarryOver"
+        :can-undo-carry-over="teachBackCarryOverUndoDraft !== null"
+        @select-target="startTeachBackWithTarget"
+        @cancel-picker="cancelTeachBackPicker"
+        @change-target="changeTeachBackTarget"
+        @exit="exitTeachBack"
+        @open-image="openMessageAttachment"
+        @refresh-status="refreshUnconfirmedTeachBackStop"
+        @retry-exit="settleTeachBackExit('retry')"
+        @apply-carry-over="applyTeachBackCarryOver"
+        @dismiss-carry-over="dismissTeachBackCarryOver"
+        @undo-carry-over="undoTeachBackCarryOver"
+      />
       <div class="chat-controls">
+        <template v-if="teachBackActive">
+          <el-input
+            ref="teachBackInputRef"
+            v-model="teachBackInput"
+            class="chat-message-input teach-back-message-input"
+            :disabled="teachBackSending || teachBackStopping || !teachBack?.available"
+            type="textarea"
+            :rows="3"
+            maxlength="6000"
+            resize="none"
+            :placeholder="teachBack?.available ? '用自己的话讲这一步就行' : '当前反向讲解已关闭，请点返回普通答疑'"
+            aria-label="讲给 AI 听的这一步说明"
+            @focus="handleMessageInputFocus"
+            @compositionstart="teachBackComposerComposing = true"
+            @compositionend="teachBackComposerComposing = false"
+            @change="teachBackComposerComposing = false"
+          />
+          <FormulaEditor
+            :key="teachBackDraftKey || 'teach-back-formula'"
+            v-model="teachBackInput"
+            :disabled="teachBackSending || teachBackStopping || !teachBack?.available"
+            :composer-composing="teachBackComposerComposing"
+            :get-composer-selection="getTeachBackComposerSelection"
+            @finished="restoreTeachBackComposerSelection"
+          />
+          <div v-if="teachBackLocalPrompt === 'help'" class="teach-back-banner teach-back-banner--inline" role="status">
+            <span>卡住了可以直接返回普通答疑，不会扣答疑次数。</span>
+            <div class="teach-back-banner__actions">
+              <button type="button" class="primary-button teach-back-action-btn" @click="exitTeachBack('stuck')">返回普通答疑</button>
+              <button type="button" class="ghost-button teach-back-action-btn" @click="teachBackLocalPrompt = null">继续写</button>
+            </div>
+          </div>
+          <div v-else-if="teachBackLocalPrompt === 'new_topic'" class="teach-back-banner teach-back-banner--inline" role="status">
+            <span>这段还在讲原来的题。要换题或发新图，请回普通答疑。</span>
+            <div class="teach-back-banner__actions">
+              <button type="button" class="primary-button teach-back-action-btn" @click="exitTeachBack('manual', { preserveDraftToOrdinary: true })">带着草稿返回</button>
+              <button type="button" class="ghost-button teach-back-action-btn" @click="teachBackLocalPrompt = null">留在这里</button>
+            </div>
+          </div>
+          <div v-if="teachBackDefaultModelChanged" class="teach-back-banner teach-back-banner--stopping teach-back-banner--inline" role="status">
+            <span>默认模型已变更为 {{ defaultModel?.name || '新模型' }}，请确认后再发。</span>
+            <button type="button" class="ghost-button teach-back-action-btn" @click="confirmTeachBackDefaultModelChange">确认使用当前默认模型</button>
+          </div>
+          <p v-if="teachBackSending" class="stream-hint" role="status">{{ teachBackStopping ? '正在停止本轮回复…' : '我在听，核对完成后会给出简短回应。' }}</p>
+          <p v-else-if="teachBackErrorNotice" class="chat-error" role="alert">{{ teachBackErrorNotice }}</p>
+          <button
+            v-if="teachBack?.pending && !teachBackSending && !teachBackStopping && currentConversationId"
+            type="button"
+            class="ghost-button teach-back-action-btn"
+            @click="refreshTeachBackSummary(currentConversationId)"
+          >查看最新讲解状态</button>
+          <p v-if="!teachBackSending && !teachBackErrorNotice && !teachBackModelCheck.allowed" class="teach-back-composer-note" role="status">{{ teachBackModelCheck.reason }}</p>
+          <p v-if="teachBackStorageRestricted" class="teach-back-composer-note">这份未发草稿只保留在当前页面。</p>
+          <div class="chat-composer-footer chat-composer-footer--teach-back">
+            <button
+              ref="modelPickerTrigger"
+              type="button"
+              class="ghost-button chat-model-trigger"
+              :class="{ 'chat-model-trigger--problem': Boolean(selectedModelProblem || !teachBackModelCheck.allowed) }"
+              aria-haspopup="dialog"
+              :aria-expanded="modelPickerOpen"
+              :disabled="teachBackSending"
+              :title="selectedModel ? `${selectedModel.name} · ${selectedModelQuota}${selectedModelProblem ? ` · ${selectedModelProblem}` : ''}` : undefined"
+              @click="openModelPicker"
+            >
+              <strong>
+                <span class="sr-only">答疑模型 · </span>
+                <span class="chat-model-name">{{ selectedModel?.name || '默认答疑' }}<span v-if="!chosenModel && selectedModel" class="chat-model-default-tag">（默认）</span></span>
+                <span class="chat-model-caret" aria-hidden="true">⌄</span>
+              </strong>
+              <small>{{ selectedModelQuota }}<template v-if="selectedModelProblem"> · {{ selectedModelProblem }}</template></small>
+            </button>
+            <label class="deep-reasoning-control">
+              <input v-model="form.deepReasoning" type="checkbox" :disabled="teachBackSending || !canUseDeepReasoning || !teachBack?.available" />
+              <span>
+                深度推理
+                <small v-if="selectedModel?.reasoning_defaults_to_low" class="reasoning-default">未勾选用低档</small>
+              </span>
+              <span v-if="!selectedModel?.reasoning_defaults_to_low" class="composer-helper">{{ canUseDeepReasoning ? '复杂题可开启，等待更久' : '当前模型不支持' }}</span>
+            </label>
+            <div class="chat-primary-actions">
+              <button
+                type="button"
+                class="ghost-button teach-back-action-btn"
+                @click="exitTeachBack('stuck')"
+              >
+                我也卡住了
+              </button>
+              <button
+                v-if="teachBackSending"
+                type="button"
+                class="ghost-button teach-back-action-btn"
+                :disabled="teachBackStopping"
+                @click="stopTeachBackTurn"
+              >
+                停止本轮
+              </button>
+              <button
+                v-else-if="canRetryTeachBack"
+                type="button"
+                class="primary-button send-question-button"
+                :disabled="teachBackRetryChecking"
+                @click="retryTeachBackTurn"
+              >
+                {{ teachBackRetryChecking ? '检查中…' : '重试本次讲解' }}
+              </button>
+              <button
+                v-else
+                type="button"
+                class="primary-button send-question-button"
+                :disabled="!canSendTeachBack"
+                @click="sendTeachBackMessage"
+              >
+                讲给 AI 听
+              </button>
+            </div>
+          </div>
+        </template>
+        <template v-else>
         <input ref="fileInputRef" type="file" style="display: none" @change="handleImageSelection" />
         <input
           ref="cameraInputRef"
@@ -3102,7 +4563,7 @@ onMounted(async () => {
           ref="messageInputRef"
           v-model="form.message"
           class="chat-message-input"
-          :disabled="sending || composerLocked"
+          :disabled="sending || composerEditingLocked"
           type="textarea"
           :rows="3"
           maxlength="6000"
@@ -3117,7 +4578,7 @@ onMounted(async () => {
         <FormulaEditor
           :key="buildDraftStorageKey()"
           v-model="form.message"
-          :disabled="sending || composerLocked"
+          :disabled="sending || composerEditingLocked"
           :composer-composing="composerComposing"
           :get-composer-selection="getComposerSelection"
           @finished="restoreComposerSelection"
@@ -3207,6 +4668,7 @@ onMounted(async () => {
               type="button"
               class="primary-button send-question-button"
               :disabled="!canSend || matchesSubmittedDraft"
+              :aria-describedby="teachBackExit ? 'teach-back-exit-status' : undefined"
               :title="matchesSubmittedDraft ? '请先查看学习记录，或修改草稿后发送新问题。' : undefined"
               @click="sendMessage"
             >
@@ -3214,6 +4676,7 @@ onMounted(async () => {
             </button>
           </div>
         </div>
+        </template>
         <p class="sr-only" role="status" aria-atomic="true">
           {{ selectedModel?.name }}，{{ selectedModelQuota }}{{ selectedModelProblem ? `，${selectedModelProblem}` : '' }}
         </p>
@@ -3245,6 +4708,7 @@ onMounted(async () => {
             <strong>{{ model.name }}<template v-if="model.key === defaultModel?.key">（默认）</template></strong>
             <small>
               {{ modelQuotaLabel(model) }}<template v-if="modelProblem(model, true)"> · {{ modelProblem(model, true) }}</template>
+              <template v-if="teachBackActive && teachBack?.allowed_model_keys?.length && !teachBack.allowed_model_keys.includes(model.key)"> · 暂未开放反向讲解</template>
               <template v-if="model.supports_deep_reasoning"> · 支持深度推理</template>
             </small>
           </button>

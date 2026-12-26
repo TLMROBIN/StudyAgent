@@ -92,6 +92,83 @@ export interface AgentRolePublic {
   subjects?: string[] | null
 }
 
+export type TeachBackTarget = 'reason' | 'relation' | 'diagram'
+export type TeachBackMode = 'ordinary' | 'listening' | 'checking' | 'waiting'
+
+export interface TeachBackTurn {
+  request_id: string
+  episode_id: string
+  anchor_message_id: number
+  target: TeachBackTarget
+  message: string
+  content: string
+  status: 'completed' | 'unsettled'
+  explained?: boolean
+}
+
+export interface TeachBackSummary {
+  conversation_id: number
+  available: boolean
+  version: number
+  mode: TeachBackMode
+  allowed_targets: TeachBackTarget[]
+  latest_anchor_message_id: number | null
+  allowed_model_keys: string[]
+  episode_id: string | null
+  anchor_message_id: number | null
+  task_start_message_id: number | null
+  task_image_message_id?: number | null
+  target: TeachBackTarget | null
+  pending: boolean
+  pending_request_id: string | null
+  pending_status?: 'running' | 'unsettled' | null
+  turns: TeachBackTurn[]
+}
+
+export type TeachBackControlRequest =
+  | {
+      action: 'start'
+      expected_version: number
+      anchor_message_id: number
+      target: TeachBackTarget
+    }
+  | {
+      action: 'exit'
+      expected_version: number
+      episode_id: string
+      reason?: string
+    }
+
+export interface TeachBackStreamRequest {
+  episode_id: string
+  expected_version: number
+  request_id: string
+  message: string
+  llm_model: string
+  explicit_model: boolean
+  deep_reasoning: boolean
+  retry_of?: string
+}
+
+export interface TeachBackRetryCheckRequest {
+  kind: 'teach_back'
+  conversation_id: number
+  episode_id: string
+  expected_version: number
+  message: string
+  llm_model?: string
+  explicit_model?: boolean
+  deep_reasoning?: boolean
+}
+
+export interface TeachBackRetryCheckResponse {
+  retry_allowed?: boolean
+  can_retry?: boolean
+  current_version?: number
+  version?: number
+  reason?: string | null
+}
+
 export interface ChatConversationRead {
   has_integration_context?: boolean
   id: number
@@ -106,6 +183,7 @@ export interface ChatConversationRead {
   last_message_at?: string | null
   messages: ChatMessageRead[]
   incentive?: IncentiveGrant | null
+  teach_back?: TeachBackSummary | null
 }
 
 export interface StreamChatRequest {
@@ -800,6 +878,7 @@ export class StreamResponseError extends Error {
   constructor(
     message: string, status: number, readonly code?: string,
     readonly retryAllowed = false, readonly resendAllowed = false,
+    readonly currentVersion?: number,
   ) {
     super(message)
     this.name = 'StreamResponseError'
@@ -837,6 +916,205 @@ function streamResponseError(payload: string, status: number): StreamResponseErr
     }
   }
   return new StreamResponseError(message, status)
+}
+
+function teachBackResponseError(payload: string, status: number): StreamResponseError {
+  const message = extractResponseDetail(payload, status)
+  try {
+    const detail = JSON.parse(payload)?.detail
+    if (detail && typeof detail === 'object') {
+      const code = typeof detail.code === 'string' ? detail.code : undefined
+      const currentVersion = typeof detail.current_version === 'number' ? detail.current_version : undefined
+      if (status === 429 && code === 'chat_generation_in_progress'
+        && typeof detail.active_request_id === 'string'
+        && detail.active_request_id.length > 0 && detail.active_request_id.length <= 64) {
+        return new ChatGenerationInProgressError(message, detail.active_request_id)
+      }
+      const resendAllowed = status === 503 && code === 'topic_classifier_unavailable'
+      return new StreamResponseError(message, status, code, false, resendAllowed, currentVersion)
+    }
+  } catch {
+    // Plain-text or HTML proxy error.
+  }
+  return new StreamResponseError(message, status)
+}
+
+export async function controlTeachBack(
+  conversationId: number,
+  payload: TeachBackControlRequest,
+  config?: { signal: AbortSignal; timeout: number },
+): Promise<TeachBackSummary> {
+  const { data } = await api.post<TeachBackSummary>(`/chat/${conversationId}/teach-back`, payload, config)
+  return data
+}
+
+export async function retryCheckTeachBack(
+  requestId: string,
+  payload: TeachBackRetryCheckRequest,
+): Promise<TeachBackRetryCheckResponse> {
+  const { data } = await api.post<TeachBackRetryCheckResponse>(
+    `/chat/requests/${encodeURIComponent(requestId)}/retry-check`,
+    payload,
+  )
+  return data
+}
+
+const TEACH_BACK_ALLOWED_SSE_EVENTS = new Set(['meta', 'done', 'error'])
+
+export async function streamTeachBack(
+  conversationId: number,
+  payload: TeachBackStreamRequest,
+  onEvent: (event: StreamEvent) => void,
+  options: StreamChatOptions = {},
+): Promise<void> {
+  const gen = generation()
+  const requestId = payload.request_id
+  const maxAttempts = Math.max(0, options.retryAttempts ?? 2)
+  let attempt = 0
+  let completed = false
+  let refreshed = false
+  let resumeOnly = Boolean(options.resumeRequestId)
+  let minimumVersion = payload.expected_version
+
+  const bodyPayload: TeachBackStreamRequest = {
+    episode_id: payload.episode_id,
+    expected_version: payload.expected_version,
+    request_id: requestId,
+    message: payload.message,
+    llm_model: payload.llm_model,
+    explicit_model: Boolean(payload.explicit_model),
+    deep_reasoning: Boolean(payload.deep_reasoning),
+    ...(payload.retry_of ? { retry_of: payload.retry_of } : {}),
+  }
+
+  while (attempt <= maxAttempts) {
+    let reader: ReadableStreamDefaultReader<Uint8Array> | null = null
+    let sawDone = false
+    try {
+      options.signal?.throwIfAborted?.()
+      if (options.signal?.aborted) throw new DOMException('Aborted', 'AbortError')
+      const resumeRequestId = resumeOnly || attempt > 0 ? options.resumeRequestId || requestId : undefined
+      requireGeneration(gen)
+      const response = await fetch(
+        resumeRequestId
+          ? `${apiBase}/chat/stream/${encodeURIComponent(resumeRequestId)}`
+          : `${apiBase}/chat/stream/teach-back/${encodeURIComponent(String(conversationId))}`,
+        {
+          method: resumeRequestId ? 'GET' : 'POST',
+          signal: options.signal,
+          headers: {
+            Authorization: `Bearer ${getStoredAccessToken()}`,
+            ...(resumeRequestId ? {} : { 'Content-Type': 'application/json' }),
+          },
+          body: resumeRequestId ? undefined : JSON.stringify(bodyPayload),
+        },
+      )
+
+      requireGeneration(gen)
+      if (!response.ok || !response.body) {
+        if (response.status === 401) {
+          if (refreshed) throw createSessionExpiredError()
+          refreshed = true
+          resumeOnly = true
+          try {
+            await refreshAccessToken()
+            continue
+          } catch {
+            throw createSessionExpiredError()
+          }
+        }
+        if (resumeRequestId && response.status === 404) {
+          throw new StreamResponseError('原请求已无法续接，请先查看学习记录。', 404, 'chat_resume_not_found')
+        }
+        const detail = await response.text().catch(() => '')
+        throw teachBackResponseError(detail, response.status)
+      }
+      if (attempt > 0) {
+        onEvent({ event: 'restart', data: { request_id: requestId, attempt } })
+      }
+
+      reader = response.body.getReader()
+      const decoder = new TextDecoder('utf-8')
+      let buffer = ''
+
+      while (true) {
+        const { value, done } = await reader.read()
+        requireGeneration(gen)
+        if (done) break
+        buffer += decoder.decode(value, { stream: true })
+        const frames = buffer.split('\n\n')
+        buffer = frames.pop() || ''
+        for (const frame of frames) {
+          const eventLine = frame.split('\n').find((line) => line.startsWith('event:'))
+          const dataLine = frame.split('\n').find((line) => line.startsWith('data:'))
+          if (!eventLine || !dataLine) continue
+          const event = eventLine.replace('event:', '').trim()
+          if (event === 'heartbeat' || !TEACH_BACK_ALLOWED_SSE_EVENTS.has(event)) {
+            continue
+          }
+          const parsedData = JSON.parse(dataLine.replace('data:', '').trim()) as Record<string, unknown>
+          if (
+            parsedData.conversation_id !== conversationId
+            || parsedData.episode_id !== payload.episode_id
+            || parsedData.request_id !== requestId
+            || typeof parsedData.version !== 'number'
+            || !Number.isSafeInteger(parsedData.version)
+            || parsedData.version < minimumVersion
+          ) continue
+          minimumVersion = parsedData.version
+          if (event === 'error') {
+            const code = typeof parsedData.code === 'string' ? parsedData.code : undefined
+            const message = typeof parsedData.message === 'string' && parsedData.message.trim()
+              ? parsedData.message
+              : '这次没能核对，草稿已保留。'
+            const retryAllowed = parsedData.retry_allowed === true
+              && code !== 'teach_back_unverified'
+              && code !== 'quota_settlement_unconfirmed'
+            const resendAllowed = code === 'topic_classifier_unavailable' && parsedData.resend_allowed === true
+            throw new StreamResponseError(message, 502, code, retryAllowed, resendAllowed)
+          }
+          if (event === 'done') {
+            sawDone = true
+            completed = true
+          }
+          onEvent({ event, data: parsedData })
+        }
+      }
+
+      if (sawDone) return
+      throw new Error('SSE stream interrupted before completion')
+    } catch (error) {
+      if (options.signal?.aborted) throw error
+      if (isSessionExpiredError(error)) throw error
+      if (error instanceof StreamResponseError || completed) throw error
+      if (attempt >= maxAttempts) throw error
+      attempt += 1
+      await new Promise<void>((resolve, reject) => {
+        const stop = () => {
+          window.clearTimeout(timer)
+          reject(new DOMException('Aborted', 'AbortError'))
+        }
+        const timer = window.setTimeout(() => {
+          options.signal?.removeEventListener('abort', stop)
+          resolve()
+        }, options.retryDelayMs ?? 800 * attempt)
+        options.signal?.addEventListener('abort', stop, { once: true })
+        if (options.signal?.aborted) stop()
+      })
+    } finally {
+      if (reader) {
+        try {
+          await reader.cancel()
+        } catch {
+          // ignore reader cancellation errors
+        }
+      }
+    }
+  }
+
+  if (!completed) {
+    throw new Error('SSE stream interrupted before completion')
+  }
 }
 
 export async function streamChat(

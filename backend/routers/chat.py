@@ -11,19 +11,22 @@ import mimetypes
 import re
 from threading import BoundedSemaphore
 from time import perf_counter
-from typing import Any
+from typing import Annotated, Any
 
 from anyio import CancelScope
-from fastapi import APIRouter, HTTPException, Request, UploadFile, status
+from fastapi import APIRouter, Body, HTTPException, Request, UploadFile, status
 from fastapi.responses import FileResponse, StreamingResponse
-from pydantic import ValidationError
+from pydantic import Discriminator, Tag, ValidationError
 from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, selectinload
 
 from backend.config import get_settings
 from backend.database import SessionLocal, db_pool_scope
-from backend.dependencies import CurrentUser, DbSession
+from backend.dependencies import CurrentStudent, CurrentUser, DbSession
+from backend.models.teach_back import TeachBackState, TeachBackTurn
+from backend.services import teach_back_service as teach_back
+from backend.services import teach_back_stream
 from backend.services.math_step_check import confirms_intermediate_step, math_step_evidence
 from backend.services.chat_permission_service import ensure_chat_allowed
 from backend.models.agent_config import AgentConfig
@@ -50,6 +53,11 @@ from backend.models.schemas import (
     ChatSubjectOptionRead,
     ChatRequest,
     ChatRetryCheck,
+    TeachBackExit,
+    TeachBackRetryCheck,
+    TeachBackSend,
+    TeachBackStart,
+    TeachBackSummary,
     ConversationRead,
     ConversationSummaryRead,
     PinConversationRequest,
@@ -1737,6 +1745,7 @@ def _persist_user_turn(
     edited_message: Message | None = None,
     attempt: ChatRequestAttempt | None = None,
 ) -> tuple[Message, ChatMessageAttachment | None]:
+    teach_back.guard_ordinary(db, conversation.id, lock=True)
     user_message = edited_message or Message(
         conversation_id=conversation.id,
         role=MessageRole.USER,
@@ -2055,6 +2064,8 @@ def archive_conversation(conversation_id: int, payload: ArchiveConversationReque
     if conversation.is_archived and not payload.is_archived:
         _ensure_active_conversation_capacity(db, current_user.id, action="恢复这个对话")
     conversation.is_archived = payload.is_archived
+    if payload.is_archived:
+        teach_back.invalidate(db, conversation.id)
     db.commit()
     db.refresh(conversation)
     return _student_conversation_read(conversation)
@@ -2090,6 +2101,7 @@ def get_conversation(conversation_id: int, db: DbSession, current_user: CurrentU
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Conversation not found")
     result = _student_conversation_read(conversation)
     if conversation.subject == "物理" and current_user.role == UserRole.STUDENT:
+        result.teach_back = teach_back.summary(db, conversation, current_user)
         ctx = link.context_row(db, conversation_id)
         if ctx and not conversation.is_archived:
             link.context_owner(db, current_user.id, ctx)
@@ -2141,6 +2153,8 @@ def resolve_conversation(
     grant: dict[str, Any] | None = None
     first_resolve = payload.resolved and not conversation.resolved
     conversation.resolved = payload.resolved
+    if payload.resolved:
+        teach_back.invalidate(db, conversation.id)
     db.add(conversation)
     if first_resolve:
         active_config = _get_active_agent_config(db)
@@ -2208,6 +2222,7 @@ def delete_conversation(conversation_id: int, db: DbSession, current_user: Curre
     if not conversation:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Conversation not found")
     conversation.deleted_by_student_at = datetime.now(UTC)
+    teach_back.invalidate(db, conversation.id)
     db.add(conversation)
     db.commit()
     audit_service.log(
@@ -2395,11 +2410,28 @@ def _retry_original_model(db: DbSession, user_id: int, payload: ChatRequest, ori
     return None
 
 
+def _retry_kind(value):
+    kind = value.get("kind") if isinstance(value, dict) else getattr(value, "kind", None)
+    return "teach_back" if kind == "teach_back" else "ordinary"
+
+
+RetryDraft = Annotated[
+    Annotated[ChatRetryCheck, Tag("ordinary")] | Annotated[TeachBackRetryCheck, Tag("teach_back")],
+    Body(discriminator=Discriminator(_retry_kind)),
+]
+
+
 @router.post("/requests/{request_id}/retry-check")
-def check_chat_retry(request_id: str, draft: ChatRetryCheck, db: DbSession, current_user: CurrentUser):
+def check_chat_retry(request_id: str, draft: RetryDraft, db: DbSession, current_user: CurrentUser):
     ensure_chat_allowed(current_user)
     if len(request_id) > 64:
         raise HTTPException(422, "Invalid chat request id")
+    if isinstance(draft, TeachBackRetryCheck):
+        if current_user.role != UserRole.STUDENT:
+            raise teach_back.not_found()
+        return teach_back.retry_check(db, current_user, request_id, draft)
+    if teach_back.get_turn(db, current_user.id, request_id):
+        raise teach_back.error(409, "request_conflict", "这条请求属于讲解记录。")
     parent = _retry_chat_parent(db, current_user.id, request_id, draft)
     return {"user_message_id": parent.user_message_id}
 
@@ -2424,6 +2456,9 @@ async def _verified_import(db, user, cid, request):
 async def stream_chat_endpoint(request: Request, db: DbSession, current_user: CurrentUser):
     ensure_chat_allowed(current_user)
     payload, image_upload = await _parse_stream_request_payload(request)
+    if payload.request_id and teach_back.get_turn(db, current_user.id, payload.request_id):
+        raise teach_back.error(409, "request_conflict", "这条请求属于讲解记录。")
+    teach_back.guard_ordinary(db, payload.conversation_id)
     imported = None
     if payload.request_id:
         imported = await _verified_import(db, current_user, payload.conversation_id, request)
@@ -2597,6 +2632,10 @@ class _BackgroundRequest(Request):
 @router.get("/stream/{request_id}")
 async def resume_chat_request(request_id: str, request: Request, db: DbSession, current_user: CurrentUser):
     ensure_chat_allowed(current_user)
+    if turn := teach_back.get_turn(db, current_user.id, request_id):
+        if current_user.role != UserRole.STUDENT:
+            raise teach_back.not_found()
+        return await teach_back_stream.replay(current_user.id, request_id, turn.attempt_id)
     attempt = _chat_attempt(db, current_user.id, request_id)
     if attempt and attempt.user_message_id:
         message = db.get(Message, attempt.user_message_id)
@@ -2638,6 +2677,27 @@ async def resume_chat_request(request_id: str, request: Request, db: DbSession, 
 async def stop_chat_request(request_id: str, db: DbSession, current_user: CurrentUser):
     if len(request_id) > 64:
         raise HTTPException(422, "Invalid chat request id")
+    if turn := teach_back.get_turn(db, current_user.id, request_id):
+        if current_user.role != UserRole.STUDENT:
+            raise teach_back.not_found()
+        with teach_back.immediate(db):
+            turn = teach_back.get_turn(db, current_user.id, request_id)
+            state = db.get(TeachBackState, turn.conversation_id)
+            if state.pending_attempt_id == turn.attempt_id:
+                teach_back.leave(db, state, ordinary=False)
+            attempt_id, conversation_id, phase = turn.attempt_id, turn.conversation_id, turn.phase
+        job = None
+        if phase != "settling":
+            with suppress(HTTPException):
+                job = background_chat_service.get(current_user.id, request_id)
+                await background_chat_service.stop(current_user.id, request_id)
+        teach_back_stream.release_cancelled(attempt_id)
+        teach_back_stream.recover_settlement(attempt_id)
+        pending = db.get(TeachBackTurn, attempt_id, populate_existing=True).phase != "finished"
+        return {
+            "stopped": not pending or bool(job and job.finished_at is not None), "pending": pending,
+            "editable": False, "message_id": None, "conversation_id": conversation_id,
+        }
     job = await background_chat_service.stop(current_user.id, request_id)
     message_id = getattr(job.request_state, "chat_user_message_id", None) if job else None
     message = db.get(Message, message_id) if message_id else None
@@ -2659,6 +2719,42 @@ async def stop_chat_request(request_id: str, db: DbSession, current_user: Curren
         "message_id": message.id,
         "conversation_id": message.conversation_id,
     }
+
+
+@router.post("/{conversation_id}/teach-back", response_model=TeachBackSummary)
+def teach_back_control(
+        conversation_id: int,
+    payload: Annotated[TeachBackStart | TeachBackExit, Discriminator("action")],
+    db: DbSession, current_user: CurrentStudent,
+) -> TeachBackSummary:
+    summary, cancelled = teach_back.control(db, current_user, conversation_id, payload)
+    if cancelled:
+        teach_back_stream.release_cancelled(cancelled)
+        teach_back_stream.recover_settlement(cancelled)
+    if summary is None:
+        raise teach_back.not_found()
+    return summary
+
+
+@router.post("/stream/teach-back/{conversation_id}")
+async def stream_teach_back(
+    conversation_id: int, payload: TeachBackSend, db: DbSession, current_user: CurrentStudent,
+):
+    ensure_chat_allowed(current_user)
+    admitted = teach_back.admit(db, current_user, conversation_id, payload)
+    if not admitted.is_new:
+        return await teach_back_stream.replay(current_user.id, payload.request_id, admitted.attempt_id)
+    try:
+        job = background_chat_service.start(
+            current_user.id, payload.request_id,
+            db.get(ChatRequestAttempt, admitted.attempt_id).fingerprint,
+            lambda: teach_back_stream.produce(admitted.attempt_id),
+        )
+    except HTTPException:
+        teach_back_stream._failed_before_provider(admitted.attempt_id, "chat_queue_admission_refused")
+        raise
+    await asyncio.shield(job.ready)
+    return teach_back_stream.subscribe(current_user.id, payload.request_id, job)
 
 
 async def _await_image_understanding(request: Request, **kwargs) -> ImageUnderstandingResult:

@@ -223,6 +223,7 @@ class ConversationRead(ConversationSummaryRead):
     messages: list[MessageRead] = []
     incentive: IncentiveGrantRead | None = None
     has_integration_context: bool = Field(default=False, exclude_if=lambda value: not value)
+    teach_back: "TeachBackSummary | None" = Field(default=None, exclude_if=lambda value: value is None)
 
 
 class ConversationArchiveMessageRead(BaseModel):
@@ -286,6 +287,80 @@ class ChatRetryCheck(BaseModel):
     conversation_id: int = Field(gt=0)
     message: str = Field(default="", max_length=CHAT_MESSAGE_MAX_LENGTH)
     image_message_id: int | None = Field(default=None, gt=0)
+
+
+TeachBackTarget = Literal["reason", "relation", "diagram"]
+TeachBackMode = Literal["ordinary", "listening", "checking", "waiting"]
+
+
+class TeachBackTurnRead(BaseModel):
+    request_id: str
+    episode_id: str
+    anchor_message_id: int
+    target: TeachBackTarget
+    message: str
+    content: str
+    status: Literal["completed", "unsettled"] = "completed"
+    explained: bool = False
+
+
+class TeachBackSummary(BaseModel):
+    conversation_id: int
+    available: bool
+    version: int
+    mode: TeachBackMode
+    allowed_targets: list[TeachBackTarget]
+    allowed_model_keys: list[str]
+    latest_anchor_message_id: int | None
+    episode_id: str | None
+    anchor_message_id: int | None
+    task_start_message_id: int | None
+    task_image_message_id: int | None = None
+    target: TeachBackTarget | None
+    pending: bool
+    pending_request_id: str | None
+    pending_status: Literal["running", "unsettled"] | None = None
+    turns: list[TeachBackTurnRead]
+
+
+class TeachBackStart(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    action: Literal["start"]
+    expected_version: int = Field(ge=0)
+    anchor_message_id: int = Field(gt=0)
+    target: TeachBackTarget
+
+
+class TeachBackExit(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    action: Literal["exit"]
+    expected_version: int = Field(ge=0)
+    episode_id: str = Field(min_length=1, max_length=32)
+    reason: str | None = Field(default=None, max_length=32)
+
+
+class TeachBackSend(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    episode_id: str = Field(min_length=1, max_length=32)
+    expected_version: int = Field(ge=0)
+    request_id: str = Field(min_length=1, max_length=64, pattern=r"^[a-zA-Z0-9._:-]+$")
+    message: str = Field(min_length=1, max_length=CHAT_MESSAGE_MAX_LENGTH)
+    llm_model: str = Field(min_length=1, max_length=64)
+    explicit_model: bool = False
+    deep_reasoning: bool = False
+    retry_of: str | None = Field(default=None, min_length=1, max_length=64, pattern=r"^[a-zA-Z0-9._:-]+$")
+
+
+class TeachBackRetryCheck(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    kind: Literal["teach_back"]
+    conversation_id: int = Field(gt=0)
+    episode_id: str = Field(min_length=1, max_length=32)
+    expected_version: int = Field(ge=0)
+    message: str = Field(min_length=1, max_length=CHAT_MESSAGE_MAX_LENGTH)
+    llm_model: str | None = Field(default=None, min_length=1, max_length=64)
+    explicit_model: bool | None = None
+    deep_reasoning: bool | None = None
 
 
 class ChatModelQuotaRead(BaseModel):

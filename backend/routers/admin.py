@@ -51,6 +51,7 @@ from backend.services.chat_permission_service import set_student_chat_restrictio
 from backend.routers.feedback import _feedback_attachment_read, feedback_reply_is_unread
 
 from backend.services.subject_availability_service import ENABLED_SUBJECTS_KEY, get_enabled_subjects
+from backend.services.teach_back_service import revoke_active_episodes
 from backend.subjects import SUBJECTS
 
 router = APIRouter(prefix="/api/admin", tags=["admin"])
@@ -194,6 +195,8 @@ def update_enabled_subjects(
         db.add(config)
     config.value = json.dumps(enabled, ensure_ascii=False)
     config.updated_by = current_user.id
+    if "物理" in previous and "物理" not in enabled:
+        revoke_active_episodes(db)
     audit_service.log(
         db,
         actor=current_user,
@@ -628,6 +631,7 @@ def ban_student_chat(
         db, student=student, actor=current_user, until=payload.until, reason=payload.reason,
         ip_address=request.client.host if request.client else None,
     )
+    revoke_active_episodes(db, owner_id=student.id)
     db.commit()
     db.refresh(student)
     return UserRead.model_validate(student)
@@ -743,6 +747,8 @@ def update_user(
         is_active=payload.is_active,
         exclude_user_id=user_id,
     )
+    if user.role != UserRole.STUDENT or not user.is_active:
+        revoke_active_episodes(db, owner_id=user.id)
     db.add(user)
     db.commit()
     db.refresh(user)
