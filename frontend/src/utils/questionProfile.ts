@@ -1,97 +1,82 @@
 export const DEFAULT_PILOT_SUBJECTS = ['物理', '语文'] as const
+export const QUESTION_PROFILE_NOTICE_VERSION = 'question-profile-p1' as const
 
 export interface QuestionInputOrigin {
-  kind: 'assistant_option'
-  source_assistant_message_id: number
+  assistant_message_id: number
   option_index: number
 }
 
 export type QuestionProfileSummaryStatus = 'disabled' | 'no_evidence' | 'collecting' | 'ready'
 
-export type EvidenceCorrectionCode =
-  | 'from_teacher_or_template'
-  | 'from_assistant_option'
-  | 'wrong_image_or_question'
-  | 'solved_on_paper'
+export type EvidenceCorrectionCode = 'wrong_source' | 'wrong_action' | 'wrong_context'
 
 export interface QuestionProfilePreferences {
   record_enabled: boolean
   teacher_share_enabled: boolean
   history_enabled: boolean
-  global_enabled?: boolean
-  global_mode?: string
-  pilot_eligible?: boolean
-  pilot_subjects?: string[]
-  can_enable_record?: boolean
+  pilot_available: boolean
+  available_subjects: string[]
+  share_scope: string[]
   generation: number
   revision: number
   etag?: string | null
-  record_since?: string | null
-  share_since?: string | null
-  share_classroom_id?: number | null
-  notice_version?: string | null
-  updated_at?: string | null
+  notice_version: string
+  updated_at: string | null
 }
 
 export interface QuestionProfilePreferencesUpdatePayload {
   record_enabled: boolean
   teacher_share_enabled?: false
   history_enabled?: false
-  notice_version?: string
+  notice_version?: typeof QUESTION_PROFILE_NOTICE_VERSION
+}
+
+export interface QuestionProfileComparisonWindow {
+  known_tasks: number
+  supporting_tasks: number
 }
 
 export interface QuestionProfileObservation {
-  id?: string
-  dimension?: string
-  text: string
-  source_count?: number
-  supporting_tasks?: number
-  known_tasks?: number
-  after_hint?: boolean
-  context_label?: string | null
-  evidence_ids?: number[]
+  action: string
+  description: string
+  source_count: number
+  supporting_tasks: number
+  after_hint: boolean | null
+  evidence_ids: number[]
+  comparison?: {
+    previous: QuestionProfileComparisonWindow
+    recent: QuestionProfileComparisonWindow
+  }
 }
 
 export interface QuestionProfileSummary {
-  subject: string
   status: QuestionProfileSummaryStatus
   window_days: number
   distinct_tasks: number
   known_tasks: number
   observations: QuestionProfileObservation[]
-  coverage_truncated?: boolean
-  partial_generation_notice?: boolean
-  abstain_notice?: string | null
-  updated_at?: string | null
+  coverage_truncated: boolean
+  records_may_be_incomplete: boolean
+  updated_at: string | null
 }
 
 export interface QuestionProfileEvidenceItem {
   id: number
-  subject?: string
   occurred_at: string
   task_label: string
   actions: string[]
-  question_summary?: string | null
-  basis_summary?: string | null
-  after_hint_summary?: string | null
   source_status: string
-  support_dependency?: string | null
   uptake_status: string
-  state?: string
-  abstain_reason?: string | null
-  correction_code?: EvidenceCorrectionCode | string | null
-  corrected_at?: string | null
-  can_undo_correction?: boolean
   revision: number
   etag?: string | null
+  correction_code: EvidenceCorrectionCode | null
   conversation_id: number | null
   user_message_id: number | null
 }
 
 export interface QuestionProfileEvidencePage {
   items: QuestionProfileEvidenceItem[]
-  next_cursor?: string | null
-  has_more?: boolean
+  next_cursor: string | null
 }
 
 export type QuestionProfileCorrectionPayload =
@@ -106,35 +91,30 @@ export interface CorrectionOption {
 
 export const QUESTION_PROFILE_CORRECTION_OPTIONS: readonly CorrectionOption[] = [
   {
-    code: 'from_teacher_or_template',
-    label: '这句话来自老师或课堂模板',
-    hint: '更正后会把这一项从自主表达和近期总结中剔除。',
+    code: 'wrong_source',
+    label: '来源判断不准确',
+    hint: '例如这句话来自老师、课堂模板或推荐追问；更正后会从自主来源与近期总结中剔除。',
   },
   {
-    code: 'from_assistant_option',
-    label: '这句话来自推荐追问',
-    hint: '更正后仅记为推荐选项来源，不计为自主提问。',
+    code: 'wrong_action',
+    label: '提问动作归类不准确',
+    hint: '系统对本轮提问动作的识别与实际不符；更正后会清空争议动作并重新计算总结。',
   },
   {
-    code: 'wrong_image_or_question',
-    label: '你认错了图或题目',
-    hint: '更正后会撤销有争议的题干归属并重新计算总结。',
-  },
-  {
-    code: 'solved_on_paper',
-    label: '我在纸上做过',
-    hint: '仅标记为你的自述，可在对话中补充过程，不会自动计为独立迁移。',
+    code: 'wrong_context',
+    label: '题目或上下文归属有误',
+    hint: '例如认错了题图、题目或跨题关联；更正后会撤销本题归属并重新计算总结。',
   },
 ] as const
 
 const ACTION_LABELS: Record<string, string> = {
-  locate_fact: '澄清概念',
-  verify: '核验思路',
-  compare: '对照方法',
-  explain: '追问原因',
-  interpret_evaluate: '解读评价',
-  procedure: '寻找起点',
-  condition_change: '改变条件',
+  locate_fact: '澄清概念或事实',
+  verify: '核验判断',
+  compare: '对照方法或说法',
+  explain: '追问原因或依据',
+  interpret_evaluate: '解读或评价',
+  procedure: '寻找解法入口',
+  condition_change: '改变条件看变化',
   coordination: '交流确认',
   unclear: '待澄清',
 }
@@ -146,76 +126,74 @@ const SOURCE_STATUS_LABELS: Record<string, string> = {
   teacher_template: '来自老师或课堂模板',
   task_text: '题干已有内容',
   mixed: '混合来源',
+  student_disputed: '已标记来源存疑',
   unknown: '来源未知',
 }
 
 const UPTAKE_STATUS_LABELS: Record<string, string> = {
-  apply: '得到提示后尝试应用',
-  extend_or_correct: '得到提示后补充或修正',
+  apply: '得到提示后尝试应用（非独立理解）',
+  extend_or_correct: '得到提示后补充或修正（非独立理解）',
   repeat: '复述了提示内容',
   acknowledge_only: '仅确认收到（不代表已理解）',
   unknown: '暂未观察到后续利用',
 }
 
-const SUPPORT_DEPENDENCY_LABELS: Record<string, string> = {
-  none_visible: '提示前已表述',
-  after_hint: '在提示之后',
-  unknown: '提示关系未知',
-}
-
-const ABSTAIN_REASON_LABELS: Record<string, string> = {
-  ambiguous_reference: '指代存在多种可能，暂未归类，不计入近期总结。',
-  unclear_image: '题图不够清楚，无法核实锚点，暂未纳入近期总结。',
-  ocr_low_confidence: '图片文字识别不确定，未作为你的推理依据。',
-  insufficient_evidence: '本轮可核对依据不足，相关字段已留空。',
-  shared_or_unknown_origin: '来源无法确认，未计入自主表达。',
-  incomplete_turn: '本轮对话未完整结束，暂未纳入近期总结。',
-}
-
 const CORRECTION_CODE_LABELS: Record<string, string> = {
-  from_teacher_or_template: '已更正：这句话来自老师或课堂模板',
-  from_assistant_option: '已更正：这句话来自推荐追问',
-  wrong_image_or_question: '已更正：题图或题目识别有误',
-  solved_on_paper: '已标记自述：你在纸上做过（不升为独立迁移）',
+  wrong_source: '已更正：来源判断不准确（已从近期总结剔除）',
+  wrong_action: '已更正：提问动作归类不准确（已从近期总结剔除）',
+  wrong_context: '已更正：题目或上下文归属有误（已从近期总结剔除）',
 }
 
 export function isValidQuestionInputOrigin(origin: unknown): origin is QuestionInputOrigin {
-  if (!origin || typeof origin !== 'object') return false
-  const candidate = origin as Partial<QuestionInputOrigin>
-  return candidate.kind === 'assistant_option'
-    && typeof candidate.source_assistant_message_id === 'number'
-    && Number.isInteger(candidate.source_assistant_message_id)
-    && candidate.source_assistant_message_id > 0
-    && typeof candidate.option_index === 'number'
-    && Number.isInteger(candidate.option_index)
-    && candidate.option_index >= 0
+  if (!origin || typeof origin !== 'object' || Array.isArray(origin)) return false
+  const record = origin as Record<string, unknown>
+  const keys = Object.keys(record)
+  if (keys.length !== 2 || !keys.includes('assistant_message_id') || !keys.includes('option_index')) {
+    return false
+  }
+  const assistantMessageId = record.assistant_message_id
+  const optionIndex = record.option_index
+  return typeof assistantMessageId === 'number'
+    && Number.isSafeInteger(assistantMessageId)
+    && assistantMessageId > 0
+    && typeof optionIndex === 'number'
+    && Number.isInteger(optionIndex)
+    && optionIndex >= 0
+    && optionIndex <= 31
+}
+
+export function serializeQuestionInputOrigin(origin: QuestionInputOrigin): string {
+  return JSON.stringify({
+    assistant_message_id: origin.assistant_message_id,
+    option_index: origin.option_index,
+  })
 }
 
 export function resolveRevisionTag(etag?: string | null, revision?: number | null): string {
   const normalized = typeof etag === 'string' ? etag.trim() : ''
   if (normalized) return normalized
   if (typeof revision === 'number' && Number.isInteger(revision) && revision >= 0) {
-    return String(revision)
+    return `"${revision}"`
   }
   return ''
 }
 
-export function resolvePilotSubjects(preferences: QuestionProfilePreferences | null): string[] {
-  const list = preferences?.pilot_subjects?.filter((item) => typeof item === 'string' && item.trim())
-  return list && list.length ? list : [...DEFAULT_PILOT_SUBJECTS]
+export function resolveAvailableSubjects(preferences: QuestionProfilePreferences | null): string[] {
+  const list = preferences?.available_subjects?.filter((item) => typeof item === 'string' && item.trim())
+  return list && list.length ? list : []
 }
 
-export function isGlobalProfileEnabled(preferences: QuestionProfilePreferences | null): boolean {
-  if (!preferences) return false
-  if (preferences.global_enabled === false) return false
-  if (preferences.global_mode === 'off') return false
-  return true
+export function isPilotAvailable(preferences: QuestionProfilePreferences | null): boolean {
+  return Boolean(preferences?.pilot_available)
 }
 
 export function canStudentEnableRecording(preferences: QuestionProfilePreferences | null): boolean {
+  return Boolean(preferences?.pilot_available && resolveAvailableSubjects(preferences).length > 0)
+}
+
+export function shouldShowQuestionProfileCard(preferences: QuestionProfilePreferences | null): boolean {
   if (!preferences) return false
-  if (typeof preferences.can_enable_record === 'boolean') return preferences.can_enable_record
-  return isGlobalProfileEnabled(preferences) && preferences.pilot_eligible !== false
+  return preferences.pilot_available || preferences.record_enabled || preferences.generation > 0
 }
 
 export function formatActionLabel(action: string): string {
@@ -231,16 +209,6 @@ export function formatSourceStatus(status: string): string {
 export function formatUptakeStatus(status: string): string {
   const key = status.trim()
   return UPTAKE_STATUS_LABELS[key] || '暂未观察到后续利用'
-}
-
-export function formatSupportDependency(dep?: string | null): string {
-  if (!dep) return ''
-  return SUPPORT_DEPENDENCY_LABELS[dep.trim()] || ''
-}
-
-export function formatAbstainReason(reason?: string | null): string {
-  if (!reason) return '本轮可核对依据不足，已留空且不计入近期总结。'
-  return ABSTAIN_REASON_LABELS[reason.trim()] || `已留空（${reason.trim()}），不计入近期总结。`
 }
 
 export function formatCorrectionBadge(code?: string | null): string {

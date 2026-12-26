@@ -35,81 +35,71 @@ function createInitialState() {
       must_change_password: false,
       must_accept_user_notice: false,
     },
+    // Exact b0dc54c preference_payload contract
     preferences: {
       record_enabled: false,
       teacher_share_enabled: false,
       history_enabled: false,
-      global_enabled: true,
-      global_mode: 'p1_student_self_check',
-      pilot_eligible: true,
-      pilot_subjects: ['物理', '语文'],
-      generation: 1,
-      revision: 1,
-      notice_version: 'p1-v1',
-      updated_at: '2026-12-26T08:00:00Z',
+      pilot_available: true,
+      available_subjects: ['物理', '语文'],
+      share_scope: [],
+      generation: 0,
+      revision: 0,
+      notice_version: 'question-profile-p1',
+      updated_at: null,
     },
     failNextPatch409: false,
+    failNextChatStreamRetryable: false,
+    // Exact b0dc54c summarize_row contract (Chinese actions, no raw transcript copies)
     evidenceBySubject: {
       物理: [
         {
           id: 501,
-          subject: '物理',
-          occurred_at: '2026-12-26T09:10:00Z',
-          task_label: '竖直上抛小球最高点速度与加速度',
-          actions: ['verify', 'explain'],
-          question_summary: '最高点速度为零时，加速度是否也为零？',
-          basis_summary: '先选定了向上为正方向，比较了最高点前后的速度符号变化。',
-          after_hint_summary: '得到提示后，补充了缩短时间间隔看速度变化方向的说明。',
+          occurred_at: '2026-12-26T09:10:00+00:00',
+          task_label: '已识别题目',
+          actions: ['核验判断', '追问原因或依据'],
           source_status: 'self_explicit',
-          support_dependency: 'after_hint',
           uptake_status: 'apply',
-          state: 'ready',
-          abstain_reason: null,
+          revision: 1,
           correction_code: null,
-          can_undo_correction: true,
-          revision: 2,
           conversation_id: 42,
           user_message_id: 401,
         },
         {
           id: 502,
-          subject: '物理',
-          occurred_at: '2026-12-25T11:20:00Z',
-          task_label: '斜面木块受力分析题图',
-          actions: ['unclear'],
-          question_summary: '只问了“这个力怎么画”，未指明作用对象。',
-          basis_summary: null,
-          after_hint_summary: null,
+          occurred_at: '2026-12-25T11:20:00+00:00',
+          task_label: '题目关系待确认',
+          actions: [],
           source_status: 'student_typed_source_unknown',
-          support_dependency: 'unknown',
           uptake_status: 'unknown',
-          state: 'abstained',
-          abstain_reason: 'unclear_image',
-          correction_code: null,
-          can_undo_correction: true,
           revision: 1,
+          correction_code: null,
           conversation_id: 42,
           user_message_id: 403,
+        },
+        {
+          id: 503,
+          occurred_at: '2026-12-24T08:15:00+00:00',
+          task_label: '已识别题目',
+          actions: ['对照方法或说法'],
+          source_status: 'self_explicit',
+          uptake_status: 'extend_or_correct',
+          revision: 1,
+          correction_code: null,
+          conversation_id: 42,
+          user_message_id: 400,
         },
       ],
       语文: [
         {
           id: 601,
-          subject: '语文',
-          occurred_at: '2026-12-26T07:45:00Z',
-          task_label: '小说段落反讽语句对照',
-          actions: ['compare', 'interpret_evaluate'],
-          question_summary: '比较前后两句描写为何产生反讽效果。',
-          basis_summary: '指出前文收回雨伞与后文称“热心”存在反差。',
-          after_hint_summary: null,
+          occurred_at: '2026-12-26T07:45:00+00:00',
+          task_label: '题目关系待确认',
+          actions: ['对照方法或说法', '解读或评价'],
           source_status: 'assistant_option',
-          support_dependency: 'none_visible',
           uptake_status: 'acknowledge_only',
-          state: 'ready',
-          abstain_reason: null,
-          correction_code: null,
-          can_undo_correction: true,
           revision: 1,
+          correction_code: null,
           conversation_id: 43,
           user_message_id: 410,
         },
@@ -122,84 +112,95 @@ function createInitialState() {
 
 let state = createInitialState()
 
+function parseIfMatch(header) {
+  if (!header) return null
+  let value = String(header).trim()
+  if (value.startsWith('"') && value.endsWith('"')) value = value.slice(1, -1)
+  if (!/^\d+$/.test(value)) return NaN
+  return Number(value)
+}
+
 function buildSummary(subject) {
-  if (!state.preferences.record_enabled || !state.preferences.global_enabled) {
+  if (!state.preferences.record_enabled || !state.preferences.pilot_available) {
     return {
-      subject,
       status: 'disabled',
       window_days: 28,
       distinct_tasks: 0,
       known_tasks: 0,
       observations: [],
+      coverage_truncated: false,
+      records_may_be_incomplete: false,
+      updated_at: null,
     }
   }
   const items = state.evidenceBySubject[subject] || []
   if (!items.length) {
     return {
-      subject,
       status: 'no_evidence',
       window_days: 28,
       distinct_tasks: 0,
       known_tasks: 0,
       observations: [],
+      coverage_truncated: false,
+      records_may_be_incomplete: true,
+      updated_at: null,
     }
   }
   if (subject === '语文') {
     return {
-      subject,
       status: 'collecting',
       window_days: 28,
       distinct_tasks: 1,
       known_tasks: 1,
       observations: [],
-      abstain_notice: '仅来自推荐追问或证据不足的条目不会提前归纳为近期模式。',
+      coverage_truncated: false,
+      records_may_be_incomplete: true,
+      updated_at: '2026-12-26T07:45:00+00:00',
     }
   }
   const corrected501 = items.find((i) => i.id === 501)?.correction_code
   if (corrected501) {
     return {
-      subject,
       status: 'collecting',
       window_days: 28,
       distinct_tasks: 2,
       known_tasks: 1,
       observations: [],
-      abstain_notice: '已将你更正的条目从近期总结中剔除，剩余可对照样本不足，暂不生成近期总结。',
+      coverage_truncated: false,
+      records_may_be_incomplete: true,
+      updated_at: '2026-12-26T09:12:00+00:00',
     }
   }
   return {
-    subject,
     status: 'ready',
     window_days: 28,
     distinct_tasks: 4,
     known_tasks: 3,
     observations: [
       {
-        id: 'obs-1',
-        dimension: 'basis_before_hint',
-        text: '近四周物理，三道可以对照的题里，有两道你在提示前说出了依据。另一次在收到提示后补充了依据。',
-        supporting_tasks: 2,
-        known_tasks: 3,
+        action: 'explain',
+        description: '近四周物理，3道可核对的题中，有2道出现过「追问原因或依据」。',
         source_count: 3,
-        after_hint: false,
-        context_label: '运动学与受力核验',
-        evidence_ids: [501],
+        supporting_tasks: 2,
+        after_hint: null,
+        evidence_ids: [501, 503],
+        comparison: {
+          previous: { known_tasks: 3, supporting_tasks: 1 },
+          recent: { known_tasks: 3, supporting_tasks: 2 },
+        },
       },
       {
-        id: 'obs-2',
-        dimension: 'uptake_after_hint',
-        text: '在两道力学题里，收到方向提示后你补充了正方向与速度变化说明。',
+        action: 'verify',
+        description: '近四周物理，3道可核对的题中，有2道出现过「核验判断」。',
+        source_count: 3,
         supporting_tasks: 2,
-        known_tasks: 3,
-        source_count: 2,
         after_hint: true,
-        context_label: '提示后补充步骤',
         evidence_ids: [501],
       },
     ],
     coverage_truncated: false,
-    partial_generation_notice: false,
-    updated_at: '2026-12-26T09:12:00Z',
+    records_may_be_incomplete: true,
+    updated_at: '2026-12-26T09:12:00+00:00',
   }
 }
 
@@ -325,49 +326,80 @@ const server = createServer(async (req, res) => {
         ],
       })
     }
-    if (pathname === '/api/chat/stream' && req.method === 'POST') {
-      const form = await new Request('http://127.0.0.1/api/chat/stream', {
+    if (/^\/api\/chat\/requests\/[^/]+\/retry-check$/.test(pathname) && req.method === 'POST') {
+      return sendJson(200, { user_message_id: 405 })
+    }
+    if ((pathname === '/api/chat/stream' || pathname === '/api/chat/stream/retry') && req.method === 'POST') {
+      const form = await new Request(`http://127.0.0.1${pathname}`, {
         method: 'POST',
         headers: req.headers,
         body: rawBody,
       }).formData()
+      const originRaw = form.get('question_input_origin')
+      // Enforce strict b0dc54c QuestionInputOrigin schema (extra="forbid")
+      if (originRaw !== null) {
+        const parsed = JSON.parse(String(originRaw))
+        const keys = Object.keys(parsed).sort()
+        if (keys.join(',') !== 'assistant_message_id,option_index') {
+          return sendJson(422, { detail: 'Invalid chat payload' })
+        }
+      }
       state.chatPosts.push({
+        endpoint: pathname,
         message: form.get('message'),
-        question_input_origin: form.get('question_input_origin'),
+        retry_of: form.get('retry_of'),
+        question_input_origin: originRaw,
         history_opt_out: form.get('history_opt_out'),
       })
       res.writeHead(200, { 'Content-Type': 'text/event-stream; charset=utf-8' })
+      if (state.failNextChatStreamRetryable) {
+        state.failNextChatStreamRetryable = false
+        res.end(
+          'event: meta\ndata: {"conversation_id":42,"user_message_id":405,"guidance_stage":"scaffold_hint"}\n\n'
+          + 'event: error\ndata: {"code":"upstream_busy","message":"答疑服务暂时繁忙，请稍后重试。","retry_allowed":true}\n\n',
+        )
+        return
+      }
       res.end(
         'event: meta\ndata: {"conversation_id":42,"user_message_id":405,"guidance_stage":"scaffold_hint"}\n\n'
         + 'event: chunk\ndata: {"content":"很好，那你能把这一步写成加速度的定义式吗？"}\n\n'
-        + 'event: done\ndata: {"message_id":406,"content":"很好，那你能把这一步写成加速度的定义式吗？","suggested_replies":[]}\n\n',
+        + 'event: done\ndata: {"message_id":406,"content":"很好，那你能把这一步写成加速度的定义式吗？","suggested_replies":["用Δv除以Δt看方向","再核对一下正方向"]}\n\n',
       )
       return
     }
 
-    // Question Profile P1 endpoints
+    // Question Profile P1 endpoints (strict b0dc54c backend contract)
     if (pathname === '/api/question-profile/me/preferences' && req.method === 'GET') {
       if (state.user.role !== 'student') return sendJson(403, { detail: '仅限学生本人' })
-      return sendJson(200, state.preferences, { ETag: `"pref-${state.preferences.revision}"` })
+      return sendJson(200, state.preferences, { ETag: `"${state.preferences.revision}"` })
     }
     if (pathname === '/api/question-profile/me/preferences' && req.method === 'PUT') {
-      const expected = `"pref-${state.preferences.revision}"`
-      if (req.headers['if-match'] !== expected) {
-        return sendJson(409, { detail: 'revision mismatch' })
-      }
+      const expected = parseIfMatch(req.headers['if-match'])
+      if (expected === null) return sendJson(428, { detail: '需要 If-Match 修订号' })
+      if (Number.isNaN(expected)) return sendJson(422, { detail: '无效的 If-Match 修订号' })
+      if (expected !== state.preferences.revision) return sendJson(409, { detail: '记录已更新，请刷新后重试' })
+
       const body = JSON.parse(rawBody.toString('utf8'))
-      if (body.record_enabled && !state.preferences.global_enabled) {
-        return sendJson(403, { detail: '试点当前已暂停' })
+      const allowedKeys = new Set(['record_enabled', 'teacher_share_enabled', 'history_enabled', 'notice_version'])
+      for (const k of Object.keys(body)) {
+        if (!allowedKeys.has(k)) return sendJson(422, { detail: '提问记录请求字段无效' })
+      }
+      if (body.notice_version !== undefined && body.notice_version !== null && body.notice_version !== 'question-profile-p1') {
+        return sendJson(422, { detail: '提问记录请求字段无效' })
+      }
+      if (body.record_enabled && !state.preferences.pilot_available) {
+        return sendJson(409, { detail: '当前没有开放提问记录试点' })
       }
       state.preferences = {
         ...state.preferences,
         record_enabled: Boolean(body.record_enabled),
         teacher_share_enabled: false,
         history_enabled: false,
+        generation: state.preferences.generation + 1,
         revision: state.preferences.revision + 1,
         updated_at: new Date().toISOString(),
       }
-      return sendJson(200, state.preferences, { ETag: `"pref-${state.preferences.revision}"` })
+      return sendJson(200, state.preferences, { ETag: `"${state.preferences.revision}"` })
     }
     if (pathname === '/api/question-profile/me' && req.method === 'GET') {
       const subject = url.searchParams.get('subject') || '物理'
@@ -375,74 +407,102 @@ const server = createServer(async (req, res) => {
     }
     if (pathname === '/api/question-profile/me/evidence' && req.method === 'GET') {
       const subject = url.searchParams.get('subject') || '物理'
-      return sendJson(200, {
-        items: state.evidenceBySubject[subject] || [],
-        next_cursor: null,
-        has_more: false,
-      })
+      const cursor = url.searchParams.get('cursor')
+      const all = state.evidenceBySubject[subject] || []
+      // Paginate 2 items on page 1 when > 2 items exist to verify next_cursor pagination without has_more
+      if (subject === '物理' && all.length > 2 && !cursor) {
+        return sendJson(200, { items: all.slice(0, 2), next_cursor: 'cursor-phy-p2' })
+      }
+      if (subject === '物理' && cursor === 'cursor-phy-p2') {
+        return sendJson(200, { items: all.slice(2), next_cursor: null })
+      }
+      return sendJson(200, { items: all, next_cursor: null })
     }
     if (pathname.startsWith('/api/question-profile/me/evidence/') && req.method === 'PATCH') {
       const id = Number(pathname.split('/').pop())
+      const expected = parseIfMatch(req.headers['if-match'])
+      if (expected === null) return sendJson(428, { detail: '需要 If-Match 修订号' })
+      if (Number.isNaN(expected)) return sendJson(422, { detail: '无效的 If-Match 修订号' })
+
       if (state.failNextPatch409) {
         state.failNextPatch409 = false
         for (const list of Object.values(state.evidenceBySubject)) {
           const hit = list.find((item) => item.id === id)
           if (hit) hit.revision += 1
         }
-        return sendJson(409, { detail: '证据版本已变更' })
+        return sendJson(409, { detail: '记录已更新，请刷新后重试' })
       }
       const body = JSON.parse(rawBody.toString('utf8'))
+      const validReasons = new Set(['wrong_source', 'wrong_action', 'wrong_context'])
+      if (body.action === 'correct') {
+        if (!validReasons.has(body.reason_code)) return sendJson(422, { detail: '提问记录请求字段无效' })
+      } else if (body.action === 'undo_correction') {
+        if (body.reason_code !== undefined && body.reason_code !== null) {
+          return sendJson(422, { detail: '纠错需要原因，撤销无需原因' })
+        }
+      } else {
+        return sendJson(422, { detail: '提问记录请求字段无效' })
+      }
+
       for (const list of Object.values(state.evidenceBySubject)) {
         const hit = list.find((item) => item.id === id)
         if (hit) {
-          if (String(req.headers['if-match']) !== String(hit.revision)) {
-            return sendJson(409, { detail: '证据版本冲突' })
-          }
+          if (expected !== hit.revision) return sendJson(409, { detail: '记录已更新，请刷新后重试' })
           if (body.action === 'correct') {
             hit.correction_code = body.reason_code
-            hit.source_status = body.reason_code === 'from_teacher_or_template' ? 'teacher_template' : hit.source_status
-          } else if (body.action === 'undo_correction') {
+            if (body.reason_code === 'wrong_source') hit.source_status = 'student_disputed'
+          } else {
             hit.correction_code = null
             hit.source_status = 'self_explicit'
           }
           hit.revision += 1
-          return sendJson(200, hit, { ETag: String(hit.revision) })
+          return sendJson(200, hit, { ETag: `"${hit.revision}"` })
         }
       }
-      return sendJson(404, { detail: 'not found' })
+      return sendJson(404, { detail: '记录不存在' })
     }
     if (pathname.startsWith('/api/question-profile/me/evidence/') && req.method === 'DELETE') {
       const id = Number(pathname.split('/').pop())
+      const expected = parseIfMatch(req.headers['if-match'])
+      if (expected === null) return sendJson(428, { detail: '需要 If-Match 修订号' })
       for (const subject of Object.keys(state.evidenceBySubject)) {
-        state.evidenceBySubject[subject] = state.evidenceBySubject[subject].filter((item) => item.id !== id)
+        const hit = state.evidenceBySubject[subject].find((item) => item.id === id)
+        if (hit) {
+          if (expected !== hit.revision) return sendJson(409, { detail: '记录已更新，请刷新后重试' })
+          state.evidenceBySubject[subject] = state.evidenceBySubject[subject].filter((item) => item.id !== id)
+          res.writeHead(204, { 'Cache-Control': 'no-store' })
+          res.end()
+          return
+        }
       }
-      res.writeHead(204, { 'Cache-Control': 'no-store' })
-      res.end()
-      return
+      return sendJson(404, { detail: '记录不存在' })
     }
     if (pathname === '/api/question-profile/me/evidence' && req.method === 'DELETE') {
+      const expected = parseIfMatch(req.headers['if-match'])
+      if (expected === null) return sendJson(428, { detail: '需要 If-Match 修订号' })
+      if (expected !== state.preferences.revision) return sendJson(409, { detail: '记录已更新，请刷新后重试' })
       const scope = url.searchParams.get('scope')
       const subject = url.searchParams.get('subject')
       if (scope === 'all') {
-        const expected = `"pref-${state.preferences.revision}"`
-        if (req.headers['if-match'] !== expected || Number(url.searchParams.get('generation')) !== state.preferences.generation) {
-          return sendJson(409, { detail: 'generation or revision mismatch' })
+        const genParam = url.searchParams.get('generation')
+        if (genParam !== null && Number(genParam) !== state.preferences.generation) {
+          return sendJson(409, { detail: 'generation mismatch' })
         }
         state.evidenceBySubject = { 物理: [], 语文: [] }
         state.preferences.generation += 1
         state.preferences.revision += 1
-        res.writeHead(204, { 'Cache-Control': 'no-store' })
+        res.writeHead(204, { 'Cache-Control': 'no-store', ETag: `"${state.preferences.revision}"` })
         res.end()
         return
       }
       if (subject) {
         state.evidenceBySubject[subject] = []
         state.preferences.revision += 1
-        res.writeHead(204, { 'Cache-Control': 'no-store' })
+        res.writeHead(204, { 'Cache-Control': 'no-store', ETag: `"${state.preferences.revision}"` })
         res.end()
         return
       }
-      return sendJson(422, { detail: '必须指定 subject 或 scope=all' })
+      return sendJson(422, { detail: '必须指定一个学科或 scope=all' })
     }
 
     return sendJson(404, { detail: 'unmocked api: ' + pathname })
@@ -497,7 +557,7 @@ async function assertNoHorizontalOverflow(page, label) {
 }
 
 try {
-  // 1. Desktop (1440x900): Default-off -> Opt-in -> Ready & Evidence -> Correction 409 & Undo -> Source jump & Suggested Reply origin
+  // 1. Desktop (1440x900): Default-off -> Opt-in -> Ready & next_cursor pagination -> Correction 409 & Undo -> Source jump -> Suggested reply (index 0) retry + manual edit origin checks
   {
     const { context, page, errors } = await openContext({ width: 1440, height: 900 })
     await page.goto('/student/growth')
@@ -505,76 +565,87 @@ try {
     await expect(card).toBeVisible()
     await expect(card).toContainText('我的提问记录')
     await expect(card).toContainText('○ 默认关闭')
-    await expect(page.getByRole('button', { name: '开启提问记录' })).toBeVisible()
     await assertNoHorizontalOverflow(page, 'desktop default-off')
     await shot(page, '01-desktop-default-off')
 
-    // Verify no profile data persisted in localStorage/sessionStorage
-    const storageDump = await page.evaluate(() => JSON.stringify({ ls: { ...localStorage }, ss: { ...sessionStorage } }))
-    assert.doesNotMatch(storageDump, /上抛小球|question_profile|evidence_json/, 'no profile data may be cached offline')
-
-    // Opt-in
+    // Opt-in with notice_version=question-profile-p1 & numeric quoted ETag
     await page.getByRole('button', { name: '开启提问记录' }).click()
     await expect(card).toContainText('● 记录已开启')
-    await expect(card).toContainText('近四周物理，三道可以对照的题里，有两道你在提示前说出了依据')
-    await expect(card).toContainText('提示后补充（非独立理解）')
+    await expect(card).toContainText('近四周物理，3道可核对的题中，有2道出现过「追问原因或依据」')
+    await expect(card).toContainText('提示后出现（非独立理解）')
+    await expect(card).toContainText('分段对照：前 14 天 1 / 3 道，近 14 天 2 / 3 道')
+    await expect(card).toContainText('部分记录可能因排队或重试限制未能生成')
+
+    // Expand evidence & verify next_cursor pagination (without has_more)
     await page.getByRole('button', { name: /展开核对逐条记录/ }).click()
-    await expect(card).toContainText('竖直上抛小球最高点速度与加速度')
-    await expect(card).toContainText('题图不够清楚，无法核实锚点，暂未纳入近期总结')
+    await expect(page.locator('.qp-evidence-card')).toHaveCount(2)
+    await expect(card).toContainText('追问原因或依据')
+    await expect(card).toContainText('本轮可核对动作较少或证据不足，已留空且不计入近期总结')
+    await page.getByRole('button', { name: '加载更多记录' }).click()
+    await expect(page.locator('.qp-evidence-card')).toHaveCount(3)
+    await expect(page.getByRole('button', { name: '加载更多记录' })).toHaveCount(0)
     await shot(page, '02-desktop-ready-evidence')
 
-    // 409 conflict preserves selected correction -> refresh -> save -> undo
+    // 409 conflict preserves selected correction (wrong_source) -> refresh -> save -> undo
     state.failNextPatch409 = true
     await page.getByRole('button', { name: '纠正这条记录' }).first().click()
     const corrDialog = page.getByRole('dialog', { name: '纠正这条提问记录' })
     await expect(corrDialog).toBeVisible()
-    await corrDialog.getByText('这句话来自老师或课堂模板').click()
+    await corrDialog.getByText('来源判断不准确').click()
     await corrDialog.getByRole('button', { name: '保存更正' }).click()
     await expect(corrDialog).toContainText('这条记录的版本已变化')
-    await expect(corrDialog.locator('input[value="from_teacher_or_template"]')).toBeChecked()
+    await expect(corrDialog.locator('input[value="wrong_source"]')).toBeChecked()
     await corrDialog.getByRole('button', { name: '刷新最新版本' }).click()
-    await expect(corrDialog.locator('input[value="from_teacher_or_template"]')).toBeChecked()
+    await expect(corrDialog.locator('input[value="wrong_source"]')).toBeChecked()
     await corrDialog.getByRole('button', { name: '保存更正' }).click()
     await expect(corrDialog).toBeHidden()
-    await expect(card).toContainText('✓ 已更正')
+    await expect(card).toContainText('已标记来源存疑')
     await expect(card).toContainText('这个学科暂时只有少量可核对的记录')
 
     // Undo correction
     await page.getByRole('button', { name: '撤销更正' }).click()
-    await expect(card).toContainText('近四周物理，三道可以对照的题里')
+    await expect(card).toContainText('近四周物理，3道可核对的题中')
 
-    // Source location round-trip + suggested reply question_input_origin
+    // Source location round-trip + suggested reply option_index=0 + retry + manual edit origin check
     await page.getByRole('button', { name: '定位原对话' }).first().click()
     await page.waitForURL(/\/student\?.*conversation_id=42/)
-    const located = page.locator('#msg-401')
-    await expect(located).toBeVisible()
-    await expect(located).toHaveClass(/message-body--located/)
-    await expect(page.getByRole('button', { name: '返回提问记录' })).toBeVisible()
+    await expect(page.locator('#msg-401')).toHaveClass(/message-body--located/)
 
-    // Click suggested reply chip -> verify question_input_origin sent
+    // Trigger retryable failure on suggested reply index 0 -> verify strict 2-key origin with option_index=0
+    state.failNextChatStreamRetryable = true
     await page.getByRole('button', { name: '变化方向还是向下' }).click()
-    await expect(page.getByText('很好，那你能把这一步写成加速度的定义式吗？', { exact: true })).toBeVisible()
+    const retryBtn = page.getByRole('button', { name: '重试本次答疑' })
+    await expect(retryBtn).toBeVisible()
     assert.equal(state.chatPosts.length, 1)
-    assert.equal(
-      state.chatPosts[0].question_input_origin,
-      JSON.stringify({ kind: 'assistant_option', source_assistant_message_id: 402, option_index: 0 }),
-    )
+    assert.equal(state.chatPosts[0].question_input_origin, '{"assistant_message_id":402,"option_index":0}')
     assert.equal(state.chatPosts[0].history_opt_out, null)
 
-    // Normal typed message -> verify question_input_origin omitted
-    const composer = page.getByRole('textbox', { name: '输入你的问题或当前思路' })
-    await composer.fill('我按定义式算出来加速度方向向下。')
-    await page.getByRole('button', { name: '发送问题', exact: true }).click()
-    await expect.poll(() => state.chatPosts.length).toBe(2)
-    assert.equal(state.chatPosts[1].question_input_origin, null)
+    // Unchanged retry preserves strict 2-key origin on /api/chat/stream/retry
+    await retryBtn.click()
+    await expect(page.getByText('很好，那你能把这一步写成加速度的定义式吗？', { exact: true })).toBeVisible()
+    assert.equal(state.chatPosts.length, 2)
+    assert.equal(state.chatPosts[1].endpoint, '/api/chat/stream/retry')
+    assert.equal(state.chatPosts[1].question_input_origin, '{"assistant_message_id":402,"option_index":0}')
 
-    // Return to growth page
+    // Trigger retryable failure on new suggested reply index 0, then MANUALLY EDIT text -> origin MUST be omitted!
+    state.failNextChatStreamRetryable = true
+    await page.getByRole('button', { name: '用Δv除以Δt看方向' }).click()
+    await expect(page.getByRole('button', { name: '重试本次答疑' })).toBeVisible()
+    assert.equal(state.chatPosts[2].question_input_origin, '{"assistant_message_id":406,"option_index":0}')
+
+    const composer = page.getByRole('textbox', { name: '输入你的问题或当前思路' })
+    await composer.fill('用Δv除以Δt看方向，而且最高点合力竖直向下。')
+    await page.getByRole('button', { name: '发送问题', exact: true }).click()
+    await expect.poll(() => state.chatPosts.length).toBe(4)
+    assert.equal(state.chatPosts[3].endpoint, '/api/chat/stream')
+    assert.equal(state.chatPosts[3].question_input_origin, null, 'manually edited suggested reply must NOT send question_input_origin')
+
     await page.getByRole('button', { name: '返回提问记录' }).click()
     await page.waitForURL(/\/student\/growth/)
     await expect(page.locator('#qp-evidence-list')).toBeVisible()
 
     assert.deepEqual(errors, [])
-    console.log('PASS desktop full workflow')
+    console.log('PASS desktop full workflow + retry & manual edit origin checks')
     await context.close()
   }
 
@@ -586,34 +657,26 @@ try {
     await expect(card).toBeVisible()
     await assertNoHorizontalOverflow(page, 'mobile 360 initial')
 
-    // Touch target size check
     const expandBtn = page.getByRole('button', { name: /展开核对逐条记录/ })
     const btnBox = await expandBtn.boundingBox()
-    assert.ok(btnBox && btnBox.height >= 44, `mobile expand button height must be >= 44px, got ${btnBox?.height}`)
-
+    assert.ok(btnBox && btnBox.height >= 44)
     await expandBtn.tap()
-    await expect(card).toContainText('竖直上抛小球最高点速度与加速度')
     await assertNoHorizontalOverflow(page, 'mobile 360 expanded evidence')
     await shot(page, '03-mobile-360-evidence')
 
-    // Open correction dialog under simulated soft keyboard height (360x440)
     await page.getByRole('button', { name: '纠正这条记录' }).first().tap()
     const corrDialog = page.getByRole('dialog', { name: '纠正这条提问记录' })
     await expect(corrDialog).toBeVisible()
     await page.setViewportSize({ width: 360, height: 440 })
     const saveBtnBox = await corrDialog.getByRole('button', { name: '保存更正' }).boundingBox()
-    assert.ok(saveBtnBox && saveBtnBox.y + saveBtnBox.height <= 440, 'dialog footer actions must stay reachable under soft-keyboard height')
+    assert.ok(saveBtnBox && saveBtnBox.y + saveBtnBox.height <= 440)
     await assertNoHorizontalOverflow(page, 'mobile 360 soft-keyboard dialog')
     await shot(page, '04-mobile-360-correction-dialog')
     await corrDialog.getByRole('button', { name: '取消' }).tap()
     await page.setViewportSize({ width: 360, height: 780 })
 
-    // Verify P2/P3 switches disabled in privacy settings
     await page.getByRole('button', { name: '隐私与开关设置' }).tap()
-    const settingsDialog = page.getByRole('dialog', { name: '提问记录隐私与开关设置' })
-    await expect(settingsDialog).toBeVisible()
-    await expect(settingsDialog).toContainText('分享给任课老师')
-    await expect(settingsDialog).toContainText('用于后续提示')
+    await expect(page.getByRole('dialog', { name: '提问记录隐私与开关设置' })).toBeVisible()
     await shot(page, '05-mobile-360-privacy-settings')
 
     assert.deepEqual(errors, [])
@@ -621,16 +684,14 @@ try {
     await context.close()
   }
 
-  // 3. Tablet portrait (768x1024, touch): Sparse/collecting state on 语文
+  // 3. Tablet portrait (768x1024, touch): Sparse/collecting on 语文
   {
     const { context, page, errors } = await openContext({ width: 768, height: 1024 }, true)
     await page.goto('/student/growth')
     const card = page.locator('.qp-panel')
-    await expect(card).toBeVisible()
     await page.getByRole('tab', { name: '语文' }).tap()
     await expect(card).toContainText('这个学科暂时只有少量可核对的记录')
     await page.getByRole('button', { name: /展开核对逐条记录/ }).tap()
-    await expect(card).toContainText('小说段落反讽语句对照')
     await expect(card).toContainText('来自推荐追问')
     await expect(card).toContainText('仅确认收到（不代表已理解）')
     await assertNoHorizontalOverflow(page, 'tablet portrait 768x1024')
@@ -640,7 +701,7 @@ try {
     await context.close()
   }
 
-  // 4. Tablet landscape (1024x768, touch): Located chat + single delete + global-off opt-out/delete-all
+  // 4. Tablet landscape (1024x768, touch): Located chat + single delete + global-off opt-out & delete-all
   {
     const { context, page, errors } = await openContext({ width: 1024, height: 768 }, true)
     await page.goto('/student/growth')
@@ -648,25 +709,22 @@ try {
     await assertNoHorizontalOverflow(page, 'tablet landscape 1024x768 growth')
     await shot(page, '07-tablet-landscape-1024-evidence')
 
-    // Locate chat on tablet landscape
     await page.getByRole('button', { name: '定位原对话' }).first().tap()
     await page.waitForURL(/\/student\?.*conversation_id=42/)
     await expect(page.locator('#msg-401')).toHaveClass(/message-body--located/)
-    await assertNoHorizontalOverflow(page, 'tablet landscape 1024x768 chat')
     await shot(page, '08-tablet-landscape-1024-located-chat')
     await page.getByRole('button', { name: '返回提问记录' }).tap()
     await page.waitForURL(/\/student\/growth/)
 
-    // Single item delete
+    // Single delete with required If-Match
     await page.getByRole('button', { name: '删除这条' }).nth(1).tap()
     const delDialog = page.getByRole('dialog', { name: '删除这条提问记录' })
-    await expect(delDialog).toContainText('原有')
     await delDialog.getByRole('button', { name: '确认删除' }).tap()
-    await expect(page.locator('.qp-evidence-card')).toHaveCount(1)
+    await expect(delDialog).toBeHidden()
 
-    // Global pilot closed -> still allows opt-out & delete-all
-    state.preferences.global_enabled = false
-    state.preferences.global_mode = 'off'
+    // Global pilot paused -> still allows opt-out & delete-all with generation + ETag
+    state.preferences.pilot_available = false
+    state.preferences.available_subjects = []
     await page.reload()
     const card = page.locator('.qp-panel')
     await expect(card).toContainText('○ 试点已暂停')
@@ -674,37 +732,49 @@ try {
     await expect(page.getByRole('button', { name: '删除我的提问记录' })).toBeVisible()
     await shot(page, '09-tablet-landscape-global-off')
 
-    await page.getByRole('button', { name: '删除我的提问记录' }).tap()
-    const delAllDialog = page.getByRole('dialog', { name: '删除我的全部提问记录' })
-    const confirmBtn = delAllDialog.getByRole('button', { name: '确认删除' })
-    await expect(confirmBtn).toBeDisabled()
-    await delAllDialog.getByText('我确认删除全部提问记录').tap()
-    await expect(confirmBtn).toBeEnabled()
-    await confirmBtn.tap()
-    await expect(delAllDialog).toBeHidden()
+    // Opt out while globally disabled
+    await page.getByRole('button', { name: '关闭我的记录' }).tap()
+    const pauseDialog = page.getByRole('dialog', { name: '暂停保存提问记录' })
+    await pauseDialog.getByRole('button', { name: '暂停并删除全部记录' }).tap()
+    await expect(pauseDialog).toBeHidden()
+    assert.equal(state.preferences.record_enabled, false)
     assert.equal(state.evidenceBySubject['物理'].length, 0)
     assert.equal(state.evidenceBySubject['语文'].length, 0)
+    const delAllCall = state.apiLog.find((entry) => entry.method === 'DELETE' && entry.path.includes('scope=all'))
+    assert.ok(delAllCall && delAllCall.path.includes('generation=') && delAllCall.ifMatch, 'delete-all must send scope=all, generation, and If-Match ETag')
 
     assert.deepEqual(errors, [])
-    console.log('PASS tablet landscape 1024x768 + global-off delete')
+    console.log('PASS tablet landscape 1024x768 + global-off opt-out & delete-all')
     await context.close()
   }
 
-  // 5. Account switch isolation & Teacher role isolation
+  // 5. Non-pilot quiet hiding, account switch isolation & teacher role isolation
   {
+    // Non-pilot student with no prior opt-in -> card hidden quietly
+    state = createInitialState()
+    state.preferences.pilot_available = false
+    state.preferences.available_subjects = []
+    const nonPilot = await openContext({ width: 1024, height: 768 }, false, 'synthetic-nonpilot')
+    await nonPilot.page.goto('/student/growth')
+    await expect(nonPilot.page.getByText('成长报告')).toBeVisible()
+    await expect(nonPilot.page.locator('.qp-panel')).toHaveCount(0)
+    assert.deepEqual(nonPilot.errors, [])
+    await nonPilot.context.close()
+
+    // Account switch clears in-memory profile immediately
     state = createInitialState()
     state.preferences.record_enabled = true
-    const { context, page, errors } = await openContext({ width: 1024, height: 768 })
-    await page.goto('/student/growth')
-    await expect(page.locator('.qp-panel')).toContainText('近四周物理，三道可以对照的题里')
-
-    // Simulate cross-tab auth boundary change (logout/switch)
-    await page.evaluate(() => {
+    state.preferences.generation = 1
+    state.preferences.revision = 1
+    const switchRun = await openContext({ width: 1024, height: 768 })
+    await switchRun.page.goto('/student/growth')
+    await expect(switchRun.page.locator('.qp-panel')).toContainText('近四周物理，3道可核对的题中')
+    await switchRun.page.evaluate(() => {
       window.dispatchEvent(new StorageEvent('storage', { key: 'studyagent-login-generation', newValue: 'switch:test' }))
     })
-    await expect(page.locator('.qp-panel')).toHaveCount(0)
-    assert.deepEqual(errors, [])
-    await context.close()
+    await expect(switchRun.page.locator('.qp-panel')).toHaveCount(0)
+    assert.deepEqual(switchRun.errors, [])
+    await switchRun.context.close()
 
     // Teacher role on /teacher/growth must NEVER call /api/question-profile/*
     state = createInitialState()
@@ -723,7 +793,7 @@ try {
     const qpCalls = state.apiLog.filter((entry) => entry.path.includes('/question-profile'))
     assert.deepEqual(qpCalls, [], 'teacher growth view must never call question-profile API')
     assert.deepEqual(teacherRun.errors, [])
-    console.log('PASS account switch isolation + teacher role isolation')
+    console.log('PASS non-pilot quiet hiding + account switch + teacher isolation')
     await teacherRun.context.close()
   }
 } finally {

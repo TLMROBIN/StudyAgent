@@ -20,18 +20,19 @@ import {
   canStudentEnableRecording,
   clearGrowthReturnState,
   consumeGrowthReturnState,
-  formatAbstainReason,
+  DEFAULT_PILOT_SUBJECTS,
   formatActionLabel,
   formatCampusTime,
   formatCorrectionBadge,
   formatSourceStatus,
-  formatSupportDependency,
   formatUptakeStatus,
-  isGlobalProfileEnabled,
+  isPilotAvailable,
   QUESTION_PROFILE_CORRECTION_OPTIONS,
-  resolvePilotSubjects,
+  QUESTION_PROFILE_NOTICE_VERSION,
+  resolveAvailableSubjects,
   resolveRevisionTag,
   saveGrowthReturnState,
+  shouldShowQuestionProfileCard,
   type EvidenceCorrectionCode,
   type QuestionProfileEvidenceItem,
   type QuestionProfilePreferences,
@@ -55,7 +56,6 @@ const activeSubject = ref<string>('物理')
 const summary = ref<QuestionProfileSummary | null>(null)
 const evidenceItems = ref<QuestionProfileEvidenceItem[]>([])
 const nextCursor = ref<string | null>(null)
-const hasMoreEvidence = ref(false)
 const evidenceExpanded = ref(false)
 const showAllObservations = ref(false)
 const statusAnnouncement = ref('')
@@ -71,7 +71,7 @@ const pauseProcessing = ref(false)
 // Correction dialog state (preserved on 4xx/409 so student can refresh and retry)
 const correctionDialogOpen = ref(false)
 const correctionTarget = ref<QuestionProfileEvidenceItem | null>(null)
-const selectedCorrectionCode = ref<EvidenceCorrectionCode>('from_teacher_or_template')
+const selectedCorrectionCode = ref<EvidenceCorrectionCode>('wrong_source')
 const correctionSubmitting = ref(false)
 const correctionError = ref('')
 const correctionNeedsRefresh = ref(false)
@@ -90,11 +90,15 @@ let activeController: AbortController | null = null
 let requestEpoch = 0
 
 const isStudent = computed(() => auth.user?.role === 'student')
-const pilotSubjects = computed(() => resolvePilotSubjects(preferences.value))
-const globalEnabled = computed(() => isGlobalProfileEnabled(preferences.value))
+const pilotAvailable = computed(() => isPilotAvailable(preferences.value))
+const availableSubjects = computed(() => resolveAvailableSubjects(preferences.value))
+const deletableSubjects = computed(() => (
+  availableSubjects.value.length ? availableSubjects.value : [...DEFAULT_PILOT_SUBJECTS]
+))
 const canEnableRecord = computed(() => canStudentEnableRecording(preferences.value))
 const recordEnabled = computed(() => Boolean(preferences.value?.record_enabled))
 const currentPrefTag = computed(() => resolveRevisionTag(preferences.value?.etag, preferences.value?.revision))
+const hasMoreEvidence = computed(() => Boolean(nextCursor.value))
 
 const visibleObservations = computed(() => {
   const list = summary.value?.observations || []
@@ -105,18 +109,19 @@ const hasHiddenObservations = computed(() => (summary.value?.observations?.lengt
 
 const statusBadgeText = computed(() => {
   if (!preferences.value) return '○ 未开启'
-  if (!globalEnabled.value) return '○ 试点已暂停'
+  if (!pilotAvailable.value) return '○ 试点已暂停'
   if (!recordEnabled.value) return '○ 默认关闭'
   return '● 记录已开启'
 })
 
 const summaryHeadlineCopy = computed(() => {
   if (!preferences.value) return ''
-  if (!globalEnabled.value) {
-    return '校方当前已暂停提问记录试点，不影响正常答疑。你仍可随时确认关闭或删除已有记录。'
+  if (!pilotAvailable.value) {
+    return '校方当前已暂停提问记录试点，不影响正常答疑。你仍可随时关闭保存或删除已有提问记录。'
   }
   if (!recordEnabled.value) {
-    return '默认关闭，不影响当前答疑。开启后仅记录开启后完成的物理、语文合规普通答疑，仅你自己可见。'
+    const subjectsLabel = availableSubjects.value.join('、') || '物理、语文'
+    return `默认关闭，不影响当前答疑。开启后仅记录开启后完成的${subjectsLabel}合规普通答疑，仅你自己可见。`
   }
   const st = summary.value?.status
   if (st === 'no_evidence') {
@@ -150,7 +155,6 @@ function resetAllState() {
   summary.value = null
   evidenceItems.value = []
   nextCursor.value = null
-  hasMoreEvidence.value = false
   evidenceExpanded.value = false
   showAllObservations.value = false
   settingsDialogOpen.value = false
@@ -204,15 +208,22 @@ async function loadProfile(options: { preserveReturn?: boolean } = {}) {
     const prefs = await fetchQuestionProfilePreferences(controller.signal)
     if (epoch !== requestEpoch || !isStudent.value) return
     preferences.value = prefs
-    available.value = true
+    available.value = shouldShowQuestionProfileCard(prefs)
+    if (!available.value) {
+      summary.value = null
+      evidenceItems.value = []
+      nextCursor.value = null
+      return
+    }
 
-    const subjects = resolvePilotSubjects(prefs)
+    const subjects = resolveAvailableSubjects(prefs)
+    const fallbackSubjects = subjects.length ? subjects : [...DEFAULT_PILOT_SUBJECTS]
     const querySubject = typeof route.query.subject === 'string' ? route.query.subject.trim() : ''
     const returnState = options.preserveReturn ? consumeGrowthReturnState(auth.user?.id) : null
     const preferredSubject = returnState?.subject || querySubject || activeSubject.value
-    activeSubject.value = subjects.includes(preferredSubject) ? preferredSubject : subjects[0]
+    activeSubject.value = fallbackSubjects.includes(preferredSubject) ? preferredSubject : fallbackSubjects[0]
 
-    if (prefs.record_enabled || returnState) {
+    if (prefs.pilot_available && prefs.record_enabled && subjects.includes(activeSubject.value)) {
       await loadSubjectData(activeSubject.value, { epoch, signal: controller.signal })
       if (epoch !== requestEpoch) return
       if (returnState) {
@@ -228,7 +239,6 @@ async function loadProfile(options: { preserveReturn?: boolean } = {}) {
       summary.value = null
       evidenceItems.value = []
       nextCursor.value = null
-      hasMoreEvidence.value = false
     }
   } catch (error) {
     if (epoch !== requestEpoch || controller.signal.aborted) return
@@ -256,6 +266,7 @@ async function loadSubjectData(
   loadingSubject.value = true
   subjectError.value = ''
   showAllObservations.value = false
+  nextCursor.value = null
 
   try {
     const [summaryData, evidenceData] = await Promise.all([
@@ -266,7 +277,6 @@ async function loadSubjectData(
     summary.value = summaryData
     evidenceItems.value = evidenceData.items || []
     nextCursor.value = evidenceData.next_cursor ?? null
-    hasMoreEvidence.value = Boolean(evidenceData.has_more && evidenceData.next_cursor)
   } catch (error) {
     if (epoch !== requestEpoch || opts.signal?.aborted) return
     subjectError.value = '当前学科的提问记录加载失败，请稍后重试。'
@@ -280,7 +290,9 @@ async function loadSubjectData(
 async function selectSubject(subject: string) {
   if (subject === activeSubject.value || loadingSubject.value) return
   activeSubject.value = subject
-  if (preferences.value?.record_enabled) {
+  evidenceItems.value = []
+  nextCursor.value = null
+  if (preferences.value?.pilot_available && preferences.value?.record_enabled) {
     await loadSubjectData(subject)
   }
 }
@@ -299,7 +311,6 @@ async function loadMoreEvidence() {
     const appended = (page.items || []).filter((item) => !existingIds.has(item.id))
     evidenceItems.value = [...evidenceItems.value, ...appended]
     nextCursor.value = page.next_cursor ?? null
-    hasMoreEvidence.value = Boolean(page.has_more && page.next_cursor)
   } catch (error) {
     if (epoch !== requestEpoch) return
     ElMessage.error(extractApiMessage(error, '加载更多记录失败，请稍后重试'))
@@ -320,18 +331,24 @@ async function enableRecording() {
         record_enabled: true,
         teacher_share_enabled: false,
         history_enabled: false,
-        notice_version: preferences.value.notice_version || 'p1-v1',
+        notice_version: QUESTION_PROFILE_NOTICE_VERSION,
       },
       currentPrefTag.value,
     )
     preferences.value = updated
-    statusAnnouncement.value = '已开启我的提问记录，仅记录开启后完成的物理和语文合规答疑。'
+    statusAnnouncement.value = '已开启我的提问记录，仅记录开启后完成的试点学科合规答疑。'
     ElMessage.success('已开启我的提问记录')
-    await loadSubjectData(activeSubject.value)
+    const subjects = resolveAvailableSubjects(updated)
+    if (subjects.length && !subjects.includes(activeSubject.value)) {
+      activeSubject.value = subjects[0]
+    }
+    if (subjects.includes(activeSubject.value)) {
+      await loadSubjectData(activeSubject.value)
+    }
   } catch (error) {
     const status = extractHttpStatus(error)
     if (status === 409) {
-      settingsConflictError.value = '你的设置在别处已更新，请先刷新最新状态后再操作。'
+      settingsConflictError.value = '你的设置在别处已更新或试点状态已变化，请先刷新最新状态后再操作。'
       ElMessage.warning('设置版本已更新，请刷新后再试')
     } else {
       ElMessage.error(extractApiMessage(error, '暂时无法开启提问记录，请稍后重试'))
@@ -366,6 +383,7 @@ async function confirmPauseRecording(alsoDeleteAll: boolean) {
       await deleteAllQuestionProfileEvidence(nextTag, updated.generation)
       const refreshed = await fetchQuestionProfilePreferences()
       preferences.value = refreshed
+      available.value = shouldShowQuestionProfileCard(refreshed)
       ElMessage.success('已暂停保存并删除全部提问记录（原答疑对话已保留）')
       statusAnnouncement.value = '已暂停保存并删除全部提问记录。'
     } else {
@@ -376,7 +394,6 @@ async function confirmPauseRecording(alsoDeleteAll: boolean) {
     summary.value = null
     evidenceItems.value = []
     nextCursor.value = null
-    hasMoreEvidence.value = false
     evidenceExpanded.value = false
     pauseDialogOpen.value = false
     settingsDialogOpen.value = false
@@ -424,7 +441,7 @@ function openCorrectionDialog(item: QuestionProfileEvidenceItem) {
   correctionTarget.value = item
   const currentCode = item.correction_code
   const validExisting = QUESTION_PROFILE_CORRECTION_OPTIONS.find((opt) => opt.code === currentCode)
-  selectedCorrectionCode.value = validExisting ? validExisting.code : 'from_teacher_or_template'
+  selectedCorrectionCode.value = validExisting ? validExisting.code : 'wrong_source'
   correctionError.value = ''
   correctionNeedsRefresh.value = false
   correctionDialogOpen.value = true
@@ -470,7 +487,7 @@ async function submitCorrection() {
     if (status === 409) {
       correctionError.value = '这条记录的版本已变化。你的选择仍保留在这里，请先刷新最新版本再提交。'
       correctionNeedsRefresh.value = true
-    } else if (status === 400 || status === 422) {
+    } else if (status === 400 || status === 422 || status === 428) {
       correctionError.value = `${extractApiMessage(error, '当前更正暂未生效')}。你的选择已保留，请刷新后核对。`
       correctionNeedsRefresh.value = true
     } else {
@@ -540,7 +557,7 @@ async function confirmDelete() {
       ElMessage.success('已删除该条提问记录（原答疑对话已保留）')
       statusAnnouncement.value = '已删除该条提问记录。'
       deleteDialogOpen.value = false
-      if (preferences.value?.record_enabled) {
+      if (preferences.value?.pilot_available && preferences.value?.record_enabled) {
         await loadSubjectData(activeSubject.value)
       }
     } else if (deleteMode.value === 'subject') {
@@ -559,7 +576,7 @@ async function confirmDelete() {
     }
   } catch (error) {
     const status = extractHttpStatus(error)
-    if (status === 409) {
+    if (status === 409 || status === 428) {
       deleteError.value = '记录版本已变化，请先刷新最新状态后再删除。'
     } else {
       deleteError.value = extractApiMessage(error, '删除未能完成，请稍后重试。')
@@ -622,7 +639,7 @@ onBeforeUnmount(() => {
         <p class="eyebrow">Question Self-Check</p>
         <div class="qp-title-row">
           <h2 id="qp-card-heading">我的提问记录</h2>
-          <span class="detail-chip qp-status-chip" :data-active="recordEnabled && globalEnabled">
+          <span class="detail-chip qp-status-chip" :data-active="recordEnabled && pilotAvailable">
             {{ statusBadgeText }}
           </span>
         </div>
@@ -659,9 +676,9 @@ onBeforeUnmount(() => {
 
     <template v-else-if="preferences">
       <!-- Default-off or globally paused compact view -->
-      <div v-if="!recordEnabled || !globalEnabled" class="qp-compact-body">
+      <div v-if="!recordEnabled || !pilotAvailable" class="qp-compact-body">
         <p class="panel-subcopy qp-copy">{{ summaryHeadlineCopy }}</p>
-        <div v-if="!globalEnabled" class="qp-compact-actions">
+        <div v-if="!pilotAvailable" class="qp-compact-actions">
           <button
             v-if="recordEnabled"
             type="button"
@@ -684,7 +701,7 @@ onBeforeUnmount(() => {
       <div v-else class="qp-active-body">
         <div class="qp-subject-bar" role="tablist" aria-label="试点学科切换">
           <button
-            v-for="subj in pilotSubjects"
+            v-for="subj in availableSubjects"
             :key="subj"
             type="button"
             role="tab"
@@ -717,27 +734,21 @@ onBeforeUnmount(() => {
               <div class="qp-observation-list">
                 <article
                   v-for="(obs, idx) in visibleObservations"
-                  :key="obs.id || idx"
+                  :key="`${obs.action}-${idx}`"
                   class="qp-observation-card"
                 >
-                  <p class="qp-observation-text">{{ obs.text }}</p>
+                  <p class="qp-observation-text">{{ obs.description }}</p>
                   <div class="detail-chip-group qp-meta-chips">
-                    <span v-if="typeof obs.supporting_tasks === 'number'" class="detail-chip">
-                      支持题数：{{ obs.supporting_tasks }} 道
-                    </span>
-                    <span v-if="typeof obs.source_count === 'number'" class="detail-chip">
-                      来源记录：{{ obs.source_count }} 条
-                    </span>
+                    <span class="detail-chip">{{ formatActionLabel(obs.action) }}</span>
+                    <span class="detail-chip">支持题数：{{ obs.supporting_tasks }} 道</span>
+                    <span class="detail-chip">可对照题数：{{ obs.source_count }} 道</span>
                     <span v-if="obs.after_hint === true" class="detail-chip qp-chip-hint">
-                      提示后补充（非独立理解）
-                    </span>
-                    <span v-else-if="obs.after_hint === false" class="detail-chip">
-                      提示前已表述
-                    </span>
-                    <span v-if="obs.context_label" class="detail-chip detail-chip--muted">
-                      适用情境：{{ obs.context_label }}
+                      提示后出现（非独立理解）
                     </span>
                   </div>
+                  <p v-if="obs.comparison" class="qp-footnote">
+                    分段对照：前 14 天 {{ obs.comparison.previous.supporting_tasks }} / {{ obs.comparison.previous.known_tasks }} 道，近 14 天 {{ obs.comparison.recent.supporting_tasks }} / {{ obs.comparison.recent.known_tasks }} 道（按同期实际可对照题统计）。
+                  </p>
                 </article>
               </div>
               <button
@@ -751,13 +762,10 @@ onBeforeUnmount(() => {
             </template>
 
             <p v-if="summary?.coverage_truncated" class="qp-footnote">
-              说明：近期记录较多，当前仅按最近窗口内有限样本整理。
+              说明：近期记录超出单次聚合上限，暂不生成近期总结，可展开核对逐条记录。
             </p>
-            <p v-if="summary?.partial_generation_notice" class="qp-footnote">
-              说明：部分记录未能生成，不影响你的正常答疑。
-            </p>
-            <p v-if="summary?.abstain_notice" class="qp-footnote">
-              {{ summary.abstain_notice }}
+            <p v-if="summary?.records_may_be_incomplete" class="qp-footnote">
+              说明：部分记录可能因排队或重试限制未能生成，不影响你的正常答疑。
             </p>
           </div>
 
@@ -795,12 +803,12 @@ onBeforeUnmount(() => {
               >
                 <header class="qp-evidence-head">
                   <div class="qp-evidence-title">
-                    <strong>{{ item.task_label || '当前题目记录' }}</strong>
+                    <strong>{{ item.task_label || '题目关系待确认' }}</strong>
                     <span class="qp-time">{{ formatCampusTime(item.occurred_at) }}</span>
                   </div>
                   <span class="detail-chip qp-state-chip">
                     <template v-if="item.correction_code">✓ 已更正</template>
-                    <template v-else-if="item.state === 'abstained'">△ 证据不足已留空</template>
+                    <template v-else-if="!item.actions?.length">△ 证据不足已留空</template>
                     <template v-else>● 可核对</template>
                   </span>
                 </header>
@@ -810,36 +818,14 @@ onBeforeUnmount(() => {
                     {{ formatActionLabel(act) }}
                   </span>
                 </div>
-
-                <dl class="qp-fact-list">
-                  <div v-if="item.question_summary" class="qp-fact-row">
-                    <dt>你问的是</dt>
-                    <dd>{{ item.question_summary }}</dd>
-                  </div>
-                  <div class="qp-fact-row">
-                    <dt>当时你已经说到</dt>
-                    <dd>{{ item.basis_summary || '未看到可核对的明确依据（已留空）' }}</dd>
-                  </div>
-                  <div v-if="item.after_hint_summary" class="qp-fact-row">
-                    <dt>得到提示后，你补充了</dt>
-                    <dd>
-                      {{ item.after_hint_summary }}
-                      <span class="qp-inline-note">（提示后补充，不直接计为独立理解）</span>
-                    </dd>
-                  </div>
-                </dl>
+                <p v-else-if="!item.correction_code" class="qp-abstain-note">
+                  本轮可核对动作较少或证据不足，已留空且不计入近期总结。
+                </p>
 
                 <div class="detail-chip-group qp-meta-chips">
                   <span class="detail-chip detail-chip--muted">来源：{{ formatSourceStatus(item.source_status) }}</span>
-                  <span v-if="formatSupportDependency(item.support_dependency)" class="detail-chip detail-chip--muted">
-                    {{ formatSupportDependency(item.support_dependency) }}
-                  </span>
                   <span class="detail-chip detail-chip--muted">后续利用：{{ formatUptakeStatus(item.uptake_status) }}</span>
                 </div>
-
-                <p v-if="item.state === 'abstained' || item.abstain_reason" class="qp-abstain-note">
-                  {{ formatAbstainReason(item.abstain_reason) }}
-                </p>
 
                 <p v-if="item.correction_code" class="qp-correction-note" role="status">
                   {{ formatCorrectionBadge(item.correction_code) }}
@@ -863,7 +849,7 @@ onBeforeUnmount(() => {
                     {{ item.correction_code ? '修改更正原因' : '纠正这条记录' }}
                   </button>
                   <button
-                    v-if="item.correction_code && item.can_undo_correction !== false"
+                    v-if="item.correction_code"
                     type="button"
                     class="ghost-button qp-action-btn"
                     :disabled="undoingEvidenceIds.has(item.id)"
@@ -915,8 +901,8 @@ onBeforeUnmount(() => {
           <div class="qp-setting-copy">
             <strong>保存提问记录</strong>
             <p>
-              仅记录开启后完成的物理、语文合规普通答疑，仅你自己可见。
-              <template v-if="!globalEnabled">校方试点当前已暂停，无法新开启，但你仍可关闭或删除已有记录。</template>
+              仅记录开启后完成的试点学科合规普通答疑，仅你自己可见。
+              <template v-if="!pilotAvailable">校方试点当前已暂停，无法新开启，但你仍可关闭或删除已有记录。</template>
             </p>
           </div>
           <el-switch
@@ -957,6 +943,7 @@ onBeforeUnmount(() => {
               暂停保存
             </button>
             <button
+              v-if="deletableSubjects.includes(activeSubject)"
               type="button"
               class="ghost-button ghost-button--danger qp-action-btn"
               @click="openDeleteDialog('subject')"
@@ -1245,8 +1232,7 @@ onBeforeUnmount(() => {
 
 .qp-window-meta,
 .qp-footnote,
-.qp-time,
-.qp-inline-note {
+.qp-time {
   margin: 0;
   font-size: 13px;
   color: var(--muted);
@@ -1292,30 +1278,6 @@ onBeforeUnmount(() => {
 }
 
 .qp-evidence-title strong {
-  word-break: break-word;
-}
-
-.qp-fact-list {
-  margin: 0;
-  display: grid;
-  gap: 8px;
-}
-
-.qp-fact-row {
-  display: grid;
-  gap: 2px;
-}
-
-.qp-fact-row dt {
-  font-size: 12px;
-  font-weight: 600;
-  color: var(--muted);
-}
-
-.qp-fact-row dd {
-  margin: 0;
-  line-height: 1.6;
-  color: var(--ink);
   word-break: break-word;
 }
 

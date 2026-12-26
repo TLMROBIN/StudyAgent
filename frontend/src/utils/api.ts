@@ -11,6 +11,7 @@ import {
 import {
   isValidQuestionInputOrigin,
   resolveRevisionTag,
+  serializeQuestionInputOrigin,
   type QuestionInputOrigin,
   type QuestionProfileCorrectionPayload,
   type QuestionProfileEvidenceItem,
@@ -1040,7 +1041,7 @@ function buildStreamChatFormData(payload: StreamChatRequest): FormData {
   }
 
   if (isValidQuestionInputOrigin(payload.question_input_origin)) {
-    formData.append('question_input_origin', JSON.stringify(payload.question_input_origin))
+    formData.append('question_input_origin', serializeQuestionInputOrigin(payload.question_input_origin))
   }
 
   return formData
@@ -1227,11 +1228,13 @@ export async function fetchQuestionProfileEvidence(
     headers: { 'Cache-Control': 'no-store' },
   })
   return {
-    ...data,
     items: (data.items || []).map((item) => ({
       ...item,
       etag: resolveRevisionTag(item.etag, item.revision),
     })),
+    next_cursor: typeof data.next_cursor === 'string' && data.next_cursor.trim()
+      ? data.next_cursor.trim()
+      : null,
   }
 }
 
@@ -1244,9 +1247,12 @@ export async function patchQuestionProfileEvidence(
   if (!tag) {
     throw new Error('缺少证据修订版本，请刷新后重试')
   }
+  const body = payload.action === 'correct'
+    ? { action: 'correct', reason_code: payload.reason_code }
+    : { action: 'undo_correction' }
   const response = await api.patch<QuestionProfileEvidenceItem>(
     `/question-profile/me/evidence/${evidenceId}`,
-    payload,
+    body,
     {
       headers: {
         'If-Match': tag,
@@ -1263,33 +1269,46 @@ export async function patchQuestionProfileEvidence(
 
 export async function deleteQuestionProfileEvidenceItem(
   evidenceId: number,
-  ifMatch?: string,
+  ifMatch: string,
 ): Promise<void> {
-  const headers: Record<string, string> = { 'Cache-Control': 'no-store' }
-  if (ifMatch?.trim()) headers['If-Match'] = ifMatch.trim()
-  await api.delete(`/question-profile/me/evidence/${evidenceId}`, { headers })
+  const tag = ifMatch.trim()
+  if (!tag) {
+    throw new Error('删除单条记录需要当前修订版本，请刷新后重试')
+  }
+  await api.delete(`/question-profile/me/evidence/${evidenceId}`, {
+    headers: {
+      'If-Match': tag,
+      'Cache-Control': 'no-store',
+    },
+  })
 }
 
 export async function deleteQuestionProfileSubjectEvidence(
   subject: string,
-  ifMatch?: string,
-): Promise<void> {
+  ifMatch: string,
+): Promise<string | null> {
   const trimmed = subject.trim()
   if (!trimmed) {
     throw new Error('按学科删除必须指定有效学科，不能省略学科参数')
   }
-  const headers: Record<string, string> = { 'Cache-Control': 'no-store' }
-  if (ifMatch?.trim()) headers['If-Match'] = ifMatch.trim()
-  await api.delete('/question-profile/me/evidence', {
+  const tag = ifMatch.trim()
+  if (!tag) {
+    throw new Error('按学科删除需要当前偏好修订版本，请刷新后重试')
+  }
+  const response = await api.delete('/question-profile/me/evidence', {
     params: { subject: trimmed },
-    headers,
+    headers: {
+      'If-Match': tag,
+      'Cache-Control': 'no-store',
+    },
   })
+  return readHeaderEtag(response.headers)
 }
 
 export async function deleteAllQuestionProfileEvidence(
   ifMatch: string,
   generationValue: number,
-): Promise<void> {
+): Promise<string | null> {
   const tag = ifMatch.trim()
   if (!tag) {
     throw new Error('全部删除需要当前偏好修订版本，请刷新后重试')
@@ -1297,11 +1316,12 @@ export async function deleteAllQuestionProfileEvidence(
   if (!Number.isInteger(generationValue) || generationValue < 0) {
     throw new Error('全部删除需要有效的授权世代')
   }
-  await api.delete('/question-profile/me/evidence', {
+  const response = await api.delete('/question-profile/me/evidence', {
     params: { scope: 'all', generation: generationValue },
     headers: {
       'If-Match': tag,
       'Cache-Control': 'no-store',
     },
   })
+  return readHeaderEtag(response.headers)
 }

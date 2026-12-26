@@ -2385,19 +2385,15 @@ async function sendSuggestedReply(reply: string, assistantMessageId?: number, op
   if (!message || sending.value || composerLocked.value || form.message.trim() || pendingImageFile.value) {
     return
   }
-  const origin: QuestionInputOrigin | null = authStore.user?.role === 'student'
+  const candidateOrigin: QuestionInputOrigin | null = authStore.user?.role === 'student'
     && typeof assistantMessageId === 'number'
-    && Number.isInteger(assistantMessageId)
-    && assistantMessageId > 0
     && typeof optionIndex === 'number'
-    && Number.isInteger(optionIndex)
-    && optionIndex >= 0
     ? {
-        kind: 'assistant_option',
-        source_assistant_message_id: assistantMessageId,
+        assistant_message_id: assistantMessageId,
         option_index: optionIndex,
       }
     : null
+  const origin = isValidQuestionInputOrigin(candidateOrigin) ? candidateOrigin : null
   clearActiveSuggestedReplies()
   form.message = message
   await nextTick()
@@ -2791,7 +2787,7 @@ async function runMessage(
       }
       activeReplyConflict.value = {
         requestId: error.activeRequestId,
-        resend: () => runMessage(undefined, recoveredAttachment, revision, retry),
+        resend: () => runMessage(undefined, recoveredAttachment, revision, retry, form.message.trim() === message ? resolvedOrigin : null),
       }
       Object.assign(activeReply, { content: '', assets: [], error: '', viewing: false, finished: false })
       activeReplyDialog.value = true
