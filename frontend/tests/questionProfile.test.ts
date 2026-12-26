@@ -437,6 +437,8 @@ assert.match(cardSource, /subjectReadEpoch/, 'profile card must guard against st
 assert.match(cardSource, /subjectViewEpoch/, 'profile card must track subject view epoch across subject switches and resets')
 assert.match(cardSource, /isSameSubjectContext/, 'async mutation and read handlers must verify account, subject, and view epoch')
 assert.match(cardSource, /verifySubjectVisibility/, 'empty continuation tails and end-of-lookup paths must run bounded visibility check')
+assert.match(cardSource, /clearLocalProfileView\(\)\s*\n\s*subjectError\.value =/, '503 visibility check failure must fail closed and hide stale summary/evidence/cursor')
+assert.match(cardSource, /retryLoadSubjectData[\s\S]*?verifySubjectVisibility/, 'manual read retry must re-verify visibility before reading subject details')
 assert.match(cardSource, /refreshDeleteTarget/, 'delete 409 refresh must rebind target revision')
 assert.match(cardSource, /MAX_TARGET_LOOKUP_PAGES[\s\S]*?seenCursors/, 'page-2+ 409 refresh must use bounded cursor lookup with loop guard')
 assert.match(cardSource, /reloadSubjectAfterMutation/, 'correct/undo/delete must invalidate stale summary/evidence and reload bounded range from API')

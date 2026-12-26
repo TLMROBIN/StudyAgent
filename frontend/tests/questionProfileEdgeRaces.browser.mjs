@@ -126,6 +126,7 @@ function createState() {
       deleteItem: null,
       deleteSubject: null,
       physicsPage2: null,
+      prefsGet: null,
     },
     patchCount: 0,
     deleteCount: 0,
@@ -182,6 +183,11 @@ const server = createServer(async (req, res) => {
 
     if (pathname === '/api/question-profile/me/preferences' && req.method === 'GET') {
       state.prefsGetCount += 1
+      if (state.gates.prefsGet) {
+        const g = state.gates.prefsGet
+        state.gates.prefsGet = null
+        await g.promise
+      }
       if (state.failNextPrefs503) {
         state.failNextPrefs503 = false
         return sendJson(503, { detail: '偏好服务暂时不可用' })
@@ -507,8 +513,8 @@ try {
     await context.close()
   })
 
-  // T5c: 409 refresh where page 2 returns 200 empty tail AND visibility check fails 503 -> must NOT say deleted!
-  await runCase('T5c empty tail with 503 visibility check reports refresh failure, never false deleted', async () => {
+  // T5c: 409 correction refresh where page 2 returns 200 empty tail AND visibility check fails 503 -> must NOT say deleted AND must immediately hide old summary/evidence/locate/cursor!
+  await runCase('T5c correction 409 empty tail with 503 visibility check hides old view, preserves selection, and supports read-only recovery', async () => {
     state = createState()
     const { context, page, errors } = await openContext({ width: 1024, height: 768 }, true)
     await page.goto('/student/growth')
@@ -524,10 +530,12 @@ try {
 
     const p2Gate = createGate()
     state.gates.physicsPage2 = p2Gate
+    const patchesBefore = state.patchCount
     await corrDialog.getByRole('button', { name: '刷新最新版本' }).tap()
     await page.waitForTimeout(120)
-    // Remove item 511 so page 2 returns empty tail, and make end-of-lookup prefs check return 503
-    state.evidenceBySubject['物理'] = state.evidenceBySubject['物理'].filter((i) => i.id !== 511)
+    // Disable pilot while page 2 is in flight so page 2 returns 200 empty tail, and make tail prefs check return 503
+    state.preferences.pilot_available = false
+    state.preferences.available_subjects = []
     state.failNextPrefs503 = true
     p2Gate.release()
 
@@ -535,6 +543,184 @@ try {
     await expect(corrDialog).not.toContainText('已被删除')
     await expect(corrDialog.locator('input[value="wrong_context"]')).toBeChecked()
     await expect(corrDialog.getByRole('button', { name: '保存更正' })).toBeDisabled()
+    assert.equal(state.patchCount, patchesBefore)
+    // Sensitive old summary, evidence, locate buttons, and cursor must ALREADY be hidden even before closing dialog
+    await expect(page.locator('.qp-evidence-card')).toHaveCount(0)
+    await expect(page.getByText('近四周物理，3道可核对的题中')).toHaveCount(0)
+    await expect(page.getByRole('button', { name: '定位原对话' })).toHaveCount(0)
+    await expect(page.getByRole('button', { name: '加载更多记录' })).toHaveCount(0)
+
+    await corrDialog.getByRole('button', { name: '取消' }).tap()
+    await expect(page.locator('.qp-evidence-card')).toHaveCount(0)
+    await expect(page.getByText('近四周物理，3道可核对的题中')).toHaveCount(0)
+    await expect(page.getByRole('button', { name: '重新加载' })).toBeVisible()
+    // Recovery after prefs 503 clears: now pilot is confirmed paused -> transitions to paused state with opt-out/delete
+    await page.getByRole('button', { name: '重新加载' }).tap()
+    await expect(page.locator('.qp-panel')).toContainText('○ 试点已暂停')
+    await expect(page.locator('.qp-evidence-card')).toHaveCount(0)
+    await expect(page.getByRole('button', { name: '关闭我的记录' })).toBeVisible()
+    await expect(page.getByRole('button', { name: '删除我的提问记录' })).toBeVisible()
+    assert.equal(state.patchCount, patchesBefore)
+    assert.deepEqual(errors, [])
+    await context.close()
+  })
+
+  // T5g: 409 single-delete refresh where page 2 returns 200 empty tail AND visibility check fails 503 -> hides old view immediately & recovers cleanly
+  await runCase('T5g single-delete 409 empty tail with 503 visibility check hides old view and recovers cleanly', async () => {
+    state = createState()
+    const { context, page, errors } = await openContext({ width: 360, height: 780 }, true)
+    await page.goto('/student/growth')
+    await page.getByRole('button', { name: /展开核对逐条记录/ }).tap()
+    await page.getByRole('button', { name: '加载更多记录' }).tap()
+
+    state.failNextDelete409 = true
+    await page.locator('.qp-evidence-card').filter({ hasText: '第11条物理第二页记录' }).getByRole('button', { name: '删除这条' }).tap()
+    const delDialog = page.getByRole('dialog', { name: '删除这条提问记录' })
+    await delDialog.getByRole('button', { name: '确认删除' }).tap()
+    await expect(delDialog).toContainText('记录版本已变化')
+
+    const p2Gate = createGate()
+    state.gates.physicsPage2 = p2Gate
+    const deletesBefore = state.deleteCount
+    await delDialog.getByRole('button', { name: '刷新最新状态' }).tap()
+    await page.waitForTimeout(120)
+    state.preferences.pilot_available = false
+    state.preferences.available_subjects = []
+    state.failNextPrefs503 = true
+    p2Gate.release()
+
+    await expect(delDialog).toContainText('刷新最新版本失败')
+    await expect(delDialog).not.toContainText('已被删除')
+    await expect(delDialog.getByRole('button', { name: '确认删除' })).toBeDisabled()
+    assert.equal(state.deleteCount, deletesBefore)
+    await expect(page.locator('.qp-evidence-card')).toHaveCount(0)
+    await expect(page.getByText('近四周物理，3道可核对的题中')).toHaveCount(0)
+    await expect(page.getByRole('button', { name: '定位原对话' })).toHaveCount(0)
+
+    await delDialog.getByRole('button', { name: '取消' }).tap()
+    await expect(delDialog).toBeHidden()
+    await expect(page.locator('.qp-evidence-card')).toHaveCount(0)
+    await expect(page.getByRole('button', { name: '重新加载' })).toBeVisible()
+    await page.locator('.qp-panel').scrollIntoViewIfNeeded()
+    await shot(page, 't5g-mobile-360-delete-503-hidden-retry')
+
+    // Pilot recovers as enabled -> read-only retry restores fresh records without replaying delete
+    state.preferences.pilot_available = true
+    state.preferences.available_subjects = ['物理', '语文']
+    await page.getByRole('button', { name: '重新加载' }).tap()
+    await expect(page.getByText('近四周物理，3道可核对的题中')).toBeVisible()
+    assert.equal(state.deleteCount, deletesBefore)
+    assert.deepEqual(errors, [])
+    await context.close()
+  })
+
+  // T5h: Ordinary pagination (加载更多记录) empty tail + prefs 503 -> immediately hides old summary/evidence/cursor & recovers on manual retry
+  await runCase('T5h ordinary pagination empty tail with 503 visibility check hides old view and recovers on retry', async () => {
+    state = createState()
+    const { context, page, errors } = await openContext({ width: 1024, height: 768 }, true)
+    await page.goto('/student/growth')
+    await page.getByRole('button', { name: /展开核对逐条记录/ }).tap()
+    await expect(page.locator('.qp-evidence-card')).toHaveCount(10)
+
+    const p2Gate = createGate()
+    state.gates.physicsPage2 = p2Gate
+    await page.getByRole('button', { name: '加载更多记录' }).tap()
+    await page.waitForTimeout(100)
+    state.preferences.pilot_available = false
+    state.preferences.available_subjects = []
+    state.failNextPrefs503 = true
+    p2Gate.release()
+
+    await expect(page.locator('.qp-evidence-card')).toHaveCount(0)
+    await expect(page.getByText('近四周物理，3道可核对的题中')).toHaveCount(0)
+    await expect(page.getByRole('button', { name: '定位原对话' })).toHaveCount(0)
+    await expect(page.getByRole('button', { name: '加载更多记录' })).toHaveCount(0)
+    await expect(page.getByRole('button', { name: '重新加载' })).toBeVisible()
+    await page.locator('.qp-panel').scrollIntoViewIfNeeded()
+    await shot(page, 't5h-tablet-1024-pagination-503-hidden-retry')
+
+    // Restore permissions and manually retry read -> restores view cleanly
+    state.preferences.pilot_available = true
+    state.preferences.available_subjects = ['物理', '语文']
+    await page.getByRole('button', { name: '重新加载' }).tap()
+    await expect(page.getByText('近四周物理，3道可核对的题中')).toBeVisible()
+    await page.getByRole('button', { name: /展开核对逐条记录/ }).tap()
+    await expect(page.locator('.qp-evidence-card')).toHaveCount(10)
+    assert.deepEqual(errors, [])
+    await context.close()
+  })
+
+  // T5i: Subject switch, dialog cancel, and account switch while tail prefs 503 is in flight
+  await runCase('T5i subject switch, dialog cancel, and account switch during in-flight tail 503 remain isolated and safe', async () => {
+    state = createState()
+    const { context, page, errors } = await openContext({ width: 1024, height: 768 }, true)
+    await page.goto('/student/growth')
+    await page.getByRole('button', { name: /展开核对逐条记录/ }).tap()
+    await expect(page.locator('.qp-evidence-card')).toHaveCount(10)
+
+    // Sub-check A: Physics pagination empty tail -> gate prefs 503 -> switch to Chinese -> release 503 -> Chinese must NOT be wiped!
+    const p2Gate = createGate()
+    const prefs503Gate = createGate()
+    state.gates.physicsPage2 = p2Gate
+    await page.getByRole('button', { name: '加载更多记录' }).tap()
+    await page.waitForTimeout(80)
+    state.preferences.pilot_available = false
+    state.preferences.available_subjects = []
+    state.failNextPrefs503 = true
+    state.gates.prefsGet = prefs503Gate
+    p2Gate.release()
+    await page.waitForTimeout(80)
+    // Re-enable pilot for Chinese tab load while old Physics prefs503Gate is still paused
+    state.preferences.pilot_available = true
+    state.preferences.available_subjects = ['物理', '语文']
+    await page.getByRole('tab', { name: '语文' }).tap()
+    await expect(page.getByText('语文独立记录601')).toBeVisible()
+    prefs503Gate.release()
+    await page.waitForTimeout(150)
+    await expect(page.getByText('语文独立记录601')).toBeVisible()
+    await expect(page.getByRole('button', { name: '重新加载' })).toHaveCount(0)
+
+    // Sub-check B: Switch back to Physics, correction 409 refresh -> gate tail prefs 503 -> cancel dialog -> release 503 -> old Physics view MUST still be hidden!
+    await page.getByRole('tab', { name: '物理' }).tap()
+    await page.getByRole('button', { name: '加载更多记录' }).tap()
+    state.failNextPatch409 = true
+    await page.locator('.qp-evidence-card').filter({ hasText: '第11条物理第二页记录' }).getByRole('button', { name: '纠正这条记录' }).tap()
+    const corrDialog = page.getByRole('dialog', { name: '纠正这条提问记录' })
+    await corrDialog.getByRole('button', { name: '保存更正' }).tap()
+    await expect(corrDialog).toContainText('这条记录的版本已变化')
+
+    const p2GateB = createGate()
+    const prefs503GateB = createGate()
+    state.gates.physicsPage2 = p2GateB
+    await corrDialog.getByRole('button', { name: '刷新最新版本' }).tap()
+    await page.waitForTimeout(120)
+    state.preferences.pilot_available = false
+    state.preferences.available_subjects = []
+    state.failNextPrefs503 = true
+    state.gates.prefsGet = prefs503GateB
+    p2GateB.release()
+    await page.waitForTimeout(80)
+    // User cancels dialog while tail prefs 503 is in flight
+    await corrDialog.getByRole('button', { name: '取消' }).tap()
+    prefs503GateB.release()
+    await expect(page.locator('.qp-evidence-card')).toHaveCount(0)
+    await expect(page.getByText('近四周物理，3道可核对的题中')).toHaveCount(0)
+    await expect(page.getByRole('button', { name: '重新加载' })).toBeVisible()
+
+    // Sub-check C: Account switch during in-flight retry prefs 503 leaves card completely cleared without stale error
+    const prefs503GateC = createGate()
+    state.failNextPrefs503 = true
+    state.gates.prefsGet = prefs503GateC
+    await page.getByRole('button', { name: '重新加载' }).tap()
+    await page.waitForTimeout(50)
+    await page.evaluate(() => {
+      localStorage.removeItem('studyagent-access-token')
+      localStorage.setItem('studyagent-auth-generation', String(Date.now()))
+      window.dispatchEvent(new CustomEvent('studyagent:auth-boundary'))
+    })
+    prefs503GateC.release()
+    await page.waitForTimeout(150)
+    await expect(page.locator('.qp-panel')).toHaveCount(0)
     assert.deepEqual(errors, [])
     await context.close()
   })

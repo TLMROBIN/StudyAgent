@@ -405,6 +405,11 @@ async function verifySubjectVisibility(
       clearLocalProfileView()
       return { status: 'disabled', reason: 'pilot_disabled' }
     }
+    // Fail closed on unknown permission status (e.g. 503): hide stale summary/evidence/cursor until re-verified.
+    clearLocalProfileView()
+    subjectError.value = postMutationNotice.value
+      ? `${postMutationNotice.value}，但当前暂时无法确认提问记录权限，已先隐藏旧结论。请稍后重试读取（不会重复提交刚才的操作）。`
+      : '暂时无法确认当前提问记录权限，已先隐藏旧摘要与记录。请稍后重试读取。'
     return { status: 'failed' }
   }
 }
@@ -592,7 +597,29 @@ async function loadSubjectData(
 }
 
 async function retryLoadSubjectData() {
-  await loadSubjectData(activeSubject.value, {
+  if (loadingSubject.value) return
+  const opEpoch = requestEpoch
+  const opGen = generation()
+  const opUserId = auth.user?.id
+  const subject = activeSubject.value
+  const viewEpoch = subjectViewEpoch
+  loadingSubject.value = true
+  let vis: VisibilityCheckResult
+  try {
+    vis = await verifySubjectVisibility(subject, {
+      opEpoch,
+      opGen,
+      opUserId,
+      viewEpoch,
+    })
+  } finally {
+    if (opEpoch === requestEpoch && subjectViewEpoch === viewEpoch) {
+      loadingSubject.value = false
+    }
+  }
+  if (vis.status !== 'visible') return
+  await loadSubjectData(subject, {
+    epoch: opEpoch,
     minLoadedCount: lastReloadTargetCount.value,
     postMutationLabel: postMutationNotice.value || undefined,
   })
@@ -681,7 +708,7 @@ async function loadMoreEvidence() {
         return
       }
       if (vis.status === 'failed') {
-        ElMessage.error('暂时无法确认后续记录状态，请稍后重试')
+        ElMessage.error('暂时无法确认当前提问记录权限，已隐藏旧摘要与记录，请稍后重试')
         return
       }
       nextCursor.value = null
@@ -938,9 +965,8 @@ async function findLatestEvidenceItemById(
     opGen: ctx.opGen,
     opUserId: ctx.opUserId,
     viewEpoch: ctx.viewEpoch,
-    stillActive: ctx.stillOpen,
   })
-  if (initialVis.status === 'aborted') return { status: 'aborted' }
+  if (initialVis.status === 'aborted' || !ctx.stillOpen()) return { status: 'aborted' }
   if (initialVis.status === 'disabled') return { status: 'disabled', reason: initialVis.reason }
   if (initialVis.status === 'failed') return { status: 'refresh_failed' }
 
@@ -961,21 +987,21 @@ async function findLatestEvidenceItemById(
   if (page1Hit) {
     return { status: 'found', item: page1Hit }
   }
+  const subEpoch = subjectReadEpoch
   if (!nextCursor.value) {
     const endVis = await verifySubjectVisibility(subject, {
       opEpoch: ctx.opEpoch,
       opGen: ctx.opGen,
       opUserId: ctx.opUserId,
       viewEpoch: ctx.viewEpoch,
-      stillActive: ctx.stillOpen,
+      stillActive: () => subEpoch === subjectReadEpoch,
     })
-    if (endVis.status === 'aborted') return { status: 'aborted' }
+    if (endVis.status === 'aborted' || !ctx.stillOpen()) return { status: 'aborted' }
     if (endVis.status === 'disabled') return { status: 'disabled', reason: endVis.reason }
     if (endVis.status === 'failed') return { status: 'refresh_failed' }
     return { status: 'deleted' }
   }
 
-  const subEpoch = subjectReadEpoch
   const seenCursors = new Set<string>()
   paginationController?.abort()
   const controller = new AbortController()
@@ -998,7 +1024,6 @@ async function findLatestEvidenceItemById(
         || subEpoch !== subjectReadEpoch
         || !preferences.value?.pilot_available
         || !preferences.value?.record_enabled
-        || !ctx.stillOpen()
       ) {
         return { status: 'aborted' }
       }
@@ -1013,26 +1038,30 @@ async function findLatestEvidenceItemById(
       const hit = evidenceItems.value.find((item) => item.id === targetId)
       if (hit) {
         nextCursor.value = nextPageCursor
-        return { status: 'found', item: hit }
+        return ctx.stillOpen() ? { status: 'found', item: hit } : { status: 'aborted' }
       }
 
       if (!nextPageCursor) {
         // Re-verify visibility before concluding record deletion so mid-pagination pilot disable (200 empty tail)
-        // or transient 503 is never misreported as deleted and stale page-1 evidence is wiped immediately.
+        // or transient 503 is never misreported as deleted and stale page-1 evidence is wiped immediately,
+        // even if the student closed the dialog while the visibility check was in flight.
         const endVis = await verifySubjectVisibility(subject, {
           opEpoch: ctx.opEpoch,
           opGen: ctx.opGen,
           opUserId: ctx.opUserId,
           viewEpoch: ctx.viewEpoch,
-          stillActive: () => subEpoch === subjectReadEpoch && ctx.stillOpen(),
+          stillActive: () => subEpoch === subjectReadEpoch,
         })
-        if (endVis.status === 'aborted') return { status: 'aborted' }
+        if (endVis.status === 'aborted' || !ctx.stillOpen()) return { status: 'aborted' }
         if (endVis.status === 'disabled') return { status: 'disabled', reason: endVis.reason }
         if (endVis.status === 'failed') return { status: 'refresh_failed' }
         nextCursor.value = null
         return { status: 'deleted' }
       }
 
+      if (!ctx.stillOpen()) {
+        return { status: 'aborted' }
+      }
       cursor = nextPageCursor
       nextCursor.value = cursor
     }
@@ -1085,7 +1114,7 @@ async function refreshCorrectionTarget() {
       return
     }
     if (result.status === 'refresh_failed') {
-      correctionError.value = '刷新最新版本失败，你的选择仍保留在这里，请稍后重试刷新。'
+      correctionError.value = '刷新最新版本失败，暂时无法确认当前权限，已先隐藏旧摘要与记录；你的选择仍保留在这里，请稍后重试刷新。'
       correctionNeedsRefresh.value = true
       return
     }
@@ -1258,7 +1287,7 @@ async function refreshDeleteTarget() {
         return
       }
       if (result.status === 'refresh_failed') {
-        deleteError.value = '刷新最新版本失败，请稍后重试刷新。'
+        deleteError.value = '刷新最新版本失败，暂时无法确认当前权限，已先隐藏旧摘要与记录，请稍后重试刷新。'
         deleteNeedsRefresh.value = true
         return
       }
