@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { ElMessage } from 'element-plus'
 
 import QuestionProfileCard from '../components/QuestionProfileCard.vue'
@@ -13,6 +13,7 @@ import {
   type IncentiveReport,
   type IncentiveSummary,
 } from '../utils/api'
+import { AUTH_BOUNDARY_EVENT, SESSION_EXPIRED_EVENT } from '../utils/authSession'
 
 const auth = useAuthStore()
 const isStudent = computed(() => auth.user?.role === 'student')
@@ -106,7 +107,16 @@ watch(
   },
 )
 
-onMounted(load)
+onMounted(() => {
+  window.addEventListener(AUTH_BOUNDARY_EVENT, resetGrowthState)
+  window.addEventListener(SESSION_EXPIRED_EVENT, resetGrowthState)
+  void load()
+})
+
+onBeforeUnmount(() => {
+  window.removeEventListener(AUTH_BOUNDARY_EVENT, resetGrowthState)
+  window.removeEventListener(SESSION_EXPIRED_EVENT, resetGrowthState)
+})
 </script>
 
 <template>

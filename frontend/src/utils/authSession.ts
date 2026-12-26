@@ -6,6 +6,7 @@ export const ID_TOKEN_HINT_STORAGE_KEY = 'studyagent-id-token-hint'
 export const SSO_SESSION_STORAGE_KEY = 'studyagent-sso-session'
 export const CAMPUS_SSO_SESSION_STORAGE_KEY = 'studyagent-campus-sso-session'
 export const SESSION_EXPIRED_EVENT = 'studyagent:session-expired'
+export const AUTH_BOUNDARY_EVENT = 'studyagent:auth-boundary'
 
 function buildSsoLogoutUrl(idTokenHint = ''): string {
   const origin = window.location.origin
@@ -122,6 +123,9 @@ function advanceAuthBoundary() {
   const seq = String(authBoundarySeq() + 1)
   window.localStorage.setItem(AUTH_BOUNDARY_KEY, seq)
   clearNavigation(seq)
+  if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function' && typeof CustomEvent === 'function') {
+    window.dispatchEvent(new CustomEvent(AUTH_BOUNDARY_EVENT, { detail: { seq } }))
+  }
 }
 
 const NAV_OWNER = 'studyagent-nav-owner'
