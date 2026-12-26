@@ -4,15 +4,17 @@ import {
   newGeneration,
   requireGeneration,
   clearStoredAuthTokens,
+  confirmNavigationOwner,
   storeAuthTokens,
   getStoredAccessToken,
   CAMPUS_SSO_SESSION_STORAGE_KEY,
   SSO_SESSION_STORAGE_KEY,
 } from './authSession'
-import { frames, saveFrames, idPattern, newId, withNavigation } from './navigation'
+import { frames, saveFrames, idPattern, newId, withNavigation, leaveChat, planChatLanding } from './navigation'
 
 const api = import.meta.env.BASE_URL + 'api'
 const root = '/studyagent/student'
+const returnPath = /^\/(?:physics\/app(?:[?#]|$)|edusimu\/animations\/[1-9]\d*(?:#|$))/
 const opaque = /^[a-zA-Z0-9_-]{42}[AEIMQUYcgkosw048]$/
 export const returnLink = ref('')
 export const contextETag = ref('')
@@ -20,6 +22,7 @@ export let initialChat = 0
 let anchor = ''
 let scroll = 0
 let parent: string | null = null
+let returnNav: string | null = null
 let expectedContext = ''
 let locked = false
 let captured = false
@@ -94,7 +97,7 @@ function directPath(path: string) {
   return Number(match[1])
 }
 
-async function verifyNav(nav: string, target: string, back: boolean) {
+async function verifyNav(nav: string, target: string, back: boolean, source: string | null = nav) {
   const { data, headers } = await link('navigation/' + nav)
   if (back) {
     if (target !== data.return_to) throw new Error('Wrong page')
@@ -109,8 +112,7 @@ async function verifyNav(nav: string, target: string, back: boolean) {
     anchor = target.split('#')[1] || ''
     if (parent) await verifyNav(parent, target, false)
   } else {
-    if (!/^\/(?:physics\/app(?:[?#]|$)|edusimu\/animations\/[1-9]\d*(?:#|$))/.test(data.return_to))
-      throw new Error('Invalid return')
+    if (!returnPath.test(data.return_to)) throw new Error('Invalid return')
     const incoming = await exchange('/chat/history/' + directPath(target))
     if (incoming.data.subject !== '物理' || incoming.data.is_archived) throw new Error('Invalid chat')
     if (incoming.data.has_integration_context) {
@@ -118,9 +120,24 @@ async function verifyNav(nav: string, target: string, back: boolean) {
       if (confirmed.headers.get('ETag') !== '"' + nav + '"') throw new Error('Stale context')
       expectedContext = '"' + nav + '"'
     }
-    parent = nav
-    returnLink.value = withNavigation(data.return_to, 'back_id', nav)
+    // On a loop the fresh context belongs to nav, but the surviving return
+    // frame can be older. Never use a storage path as a navigation authority.
+    parent = source ? nav : null
+    returnNav = source
+    returnLink.value = ''
+    if (source) {
+      if (!idPattern.test(source)) throw new Error('Invalid navigation')
+      const prior = source === nav ? data : (await link('navigation/' + source)).data
+      if (!returnPath.test(prior.return_to)) throw new Error('Invalid return')
+      returnLink.value = withNavigation(prior.return_to, 'back_id', source)
+    }
   }
+}
+
+async function confirmStudent() {
+  const { data } = await exchange('/auth/me')
+  if (data.role !== 'student' || !Number.isSafeInteger(data.id)) throw new Error('Invalid profile')
+  confirmNavigationOwner(data.id)
 }
 
 export async function captureEntry() {
@@ -153,6 +170,7 @@ export async function captureEntry() {
   if (!captured) return true
   mask(true)
   let target = root
+  let landing: ReturnType<typeof planChatLanding> | undefined
   try {
     if (url.pathname !== root || url.href.length > 4096) throw new Error()
     if (ticket) {
@@ -182,13 +200,9 @@ export async function captureEntry() {
         storeAuthTokens(data.session.access_token, data.session.refresh_token)
       }
       target = data.path
-      const list = frames()
-      const loop = list.findIndex((f) => f.source_app === 'studyagent' && f.path.split('#')[0] === target)
-      if (loop >= 0) {
-        saveFrames(list.slice(0, loop))
-        parent = list[loop - 1]?.nav_id || null
-        if (parent) await verifyNav(parent, target, false)
-      } else await verifyNav(nav, target, false)
+      await confirmStudent()
+      landing = planChatLanding(directPath(target), nav, path)
+      await verifyNav(nav, target, false, landing.source)
     } else {
       target = root + '?c=' + q.get('c') + url.hash
       directPath(target)
@@ -201,21 +215,27 @@ export async function captureEntry() {
           withNavigation(target, key, id) !== url.pathname + url.search + url.hash
         )
           throw new Error()
-        await verifyNav(id, target, Boolean(back))
-      } else if (url.pathname + url.search + url.hash !== target) throw new Error()
+        await confirmStudent()
+        const source = !back && history.state?.campusNav === id ? history.state.campusReturn : id
+        await verifyNav(id, target, Boolean(back), source)
+      } else {
+        if (url.pathname + url.search + url.hash !== target) throw new Error()
+        await confirmStudent()
+      }
     }
-    const profile = await exchange('/auth/me')
-    if (profile.data.role !== 'student') throw new Error()
     initialChat = directPath(target)
     await exchange('/chat/history/' + initialChat)
-    history.replaceState(null, '', withNavigation(target, 'nav_id', parent))
+    const state = parent && parent !== returnNav ? { campusNav: parent, campusReturn: returnNav } : null
+    history.replaceState(state, '', withNavigation(target, 'nav_id', parent))
+    // Keep the original loop marker until all fallible entry checks have passed.
+    if (landing) saveFrames(landing.items)
     mask(false)
     return true
   } catch (err: any) {
     try {
       if (err.data?.resume && ['login_required', 'identity_mismatch'].includes(err.data.error)) {
         if (err.status === 409 && err.data.error === 'identity_mismatch') {
-          newGeneration()
+          newGeneration('switch')
           clearStoredAuthTokens()
           localStorage.removeItem(SSO_SESSION_STORAGE_KEY)
         }
@@ -256,6 +276,7 @@ export function leaveEntry() {
   expectedContext = ''
   initialChat = 0
   parent = null
+  returnNav = null
   returnLink.value = ''
   contextETag.value = ''
 }
@@ -289,7 +310,7 @@ export function installIsolation() {
       return
     }
     try {
-      if (captured && parent) await verifyNav(parent, root + '?c=' + initialChat, false)
+      if (captured && parent) await verifyNav(parent, root + '?c=' + initialChat, false, returnNav)
       else if (getStoredAccessToken()) await exchange('/auth/me')
       requireGeneration(original)
       mask(false)
@@ -330,27 +351,16 @@ export async function openResource(
       !idPattern.test(data.nav_id)
     )
       throw new Error('Invalid target')
-    const list = frames().filter((f) => f.nav_id !== data.nav_id)
-    const previous = list.findIndex(
-      (f) =>
-        f.path.split('#')[0] ===
-        dest.pathname + (target.app === 'hsp' ? '?start_question=' + target.question_id : ''),
-    )
-    if (previous >= 0) saveFrames(list.slice(0, previous))
-    else
-      saveFrames([
-        ...list,
-        {
-          nav_id: data.nav_id,
-          source_app: 'studyagent',
-          path: return_to,
-          title: '返回答疑',
-          filters: {},
-          scroll_y: Math.min(1e7, Math.max(0, Math.round(scroll_y))),
-          anchor: 'msg-' + message_id,
-          created_at: Date.now(),
-        },
-      ])
+    leaveChat(conversation_id, {
+      nav_id: data.nav_id,
+      source_app: 'studyagent',
+      path: return_to,
+      title: '返回答疑',
+      filters: {},
+      scroll_y: Math.min(1e7, Math.max(0, Math.round(scroll_y))),
+      anchor: 'msg-' + message_id,
+      created_at: Date.now(),
+    })
     location.replace(data.url)
   } catch (err: any) {
     if (err.status && err.status < 500 && err.status !== 429) openIds.delete(key)

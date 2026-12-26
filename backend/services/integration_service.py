@@ -3,6 +3,7 @@
 import base64
 import hmac
 import io
+import logging
 import re
 from urllib.parse import quote
 from uuid import uuid4
@@ -44,6 +45,7 @@ from backend.services.integration_protocol import (
 EPOCH = "campus_handoff_epoch"
 FLOW = "campus_flow_studyagent"
 PREFIX = "campus_handoff_proof_"
+logger = logging.getLogger(__name__)
 
 
 def cookies(request):
@@ -556,6 +558,79 @@ def _validate_consumption(db, h, body):
     return row, check_frozen(db, row)
 
 
+def _cleanup_family(db, family):
+    row = one(
+        db, "SELECT * FROM integration_family_cleanup WHERE family_id=:f AND store_scope=:scope",
+        f=family, scope=auth_service.family_store_scope(),
+    )
+    if not row:
+        return
+    db.commit()
+    # Idempotent, including after a lost Redis response. No SQLite writer is
+    # held across store calls and no ticket, proof or token is needed to retry.
+    auth_service.revoke_family(row["user_id"], family, access_jti=row["access_jti"])
+    with immediate(db):
+        execute(db, "DELETE FROM integration_family_cleanup WHERE family_id=:f", f=family)
+
+
+def retry_family_cleanup(db):
+    due = execute(
+        db, """SELECT family_id FROM integration_family_cleanup
+        WHERE store_scope=:scope AND due_ms<=:t ORDER BY due_ms LIMIT 16""",
+        scope=auth_service.family_store_scope(), t=now(),
+    ).scalars().all()
+    db.commit()
+    for family in due:
+        try:
+            _cleanup_family(db, family)
+        except Exception:
+            db.rollback()
+            logger.warning("Handoff family cleanup deferred")
+            break
+
+
+def _issue_delivery(db, user, external_id):
+    family = str(uuid4())
+    pending = dict(f=family, u=user.id, scope=auth_service.family_store_scope())
+
+    def prepare(access_jti):
+        # If the process dies during issuance, the regular sweep reclaims the
+        # family after this reservation expires. Store writes start after commit.
+        pending["j"] = access_jti
+        with immediate(db):
+            execute(
+                db, "INSERT INTO integration_family_cleanup VALUES(:f,:u,:j,:scope,:due)",
+                **pending, due=now() + 120000,
+            )
+
+    try:
+        tokens = auth_service.issue_token_pair(
+            user, family_id=family, prepare_delivery=prepare, **login_claims("campus", external_id)
+        )
+        delivery = validate("Delivery", dict(app=APP, **tokens))
+        with immediate(db):
+            released = execute(
+                db, "DELETE FROM integration_family_cleanup WHERE family_id=:f AND due_ms>:t", f=family, t=now()
+            )
+            require(released.rowcount == 1, "login_required")
+        return delivery
+    except Exception:
+        db.rollback()
+        if "j" in pending:
+            try:
+                # Re-register even if the lease expired during a delayed write.
+                with immediate(db):
+                    execute(
+                        db, """INSERT INTO integration_family_cleanup VALUES(:f,:u,:j,:scope,0)
+                        ON CONFLICT(family_id) DO UPDATE SET due_ms=0""", **pending,
+                    )
+                _cleanup_family(db, family)
+            except Exception:
+                db.rollback()
+                logger.warning("Handoff family cleanup deferred")
+        raise
+
+
 async def consume(db, request, response, uid, claims, token, body):
     h = sha(validate("Opaque", token))
     row, user = _validate_consumption(db, h, body)
@@ -623,16 +698,11 @@ async def consume(db, request, response, uid, claims, token, body):
         require(cas.rowcount == 1, "handoff_expired")
     cookie(response, PREFIX + row["nav_id"])
     if not same:
-        family = str(uuid4())
         try:
             if uid:
                 auth_service.revoke_family(uid, claims["family_id"])
-            tokens = auth_service.issue_token_pair(
-                user, family_id=family, **login_claims("campus", create["identity"]["campus_external_id"])
-            )
-            result["session"] = validate("Delivery", dict(app=APP, **tokens))
+            result["session"] = _issue_delivery(db, user, create["identity"]["campus_external_id"])
         except Exception:
-            auth_service.revoke_family(user.id, family)
             raise Fault("login_required") from None
     return result
 

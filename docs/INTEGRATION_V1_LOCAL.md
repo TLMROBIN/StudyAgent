@@ -13,11 +13,11 @@ bash scripts/start_integration_v1_local.sh
 curl -fsS http://127.0.0.1:18002/health
 ```
 
-每次启动在本仓被忽略的 `data/wave4.XXXXXXXX` 创建合成 SQLite、Chroma、附件和任务目录。脚本为每次运行生成独立 JWT 密钥、管理员口令、Redis 前缀及本地 PRF 密钥。重复运行会建立全新环境，无需接入原有数据库。默认 Redis 为回环 19876 端口，无服务时原项目回退到单进程内存。需要独立 Redis 时可在第一终端运行下面两行，第二终端运行第三行。
+每次启动在 `${TMPDIR:-/tmp}/studyagent-wave4.XXXXXXXX` 创建合成 SQLite、Chroma、附件、任务和话题审计目录。脚本默认将 `TOPIC_DECISION_AUDIT_DIR` 指向该次运行的 `topic-decisions/`。未使用脚本且未设置此变量时仍写入 `data/topic-decisions/`。脚本为每次运行生成独立 JWT 密钥、管理员口令、Redis 前缀及本地 PRF 密钥。重复运行会建立全新环境，无需接入原有数据库。默认 Redis 为回环 19876 端口，无服务时原项目回退到单进程内存。需要独立 Redis 时可在第一终端运行下面两行，第二终端运行第三行。
 
 ```bash
-mkdir -p "$PWD/data"
-redis-server --bind 127.0.0.1 --port 19877 --dir "$(mktemp -d "$PWD/data/wave4-redis.XXXXXXXX")" --save ''
+redis_run="$(mktemp -d "${TMPDIR:-/tmp}/wave4-redis.XXXXXXXX")"
+redis-server --bind 127.0.0.1 --port 19877 --dir "$redis_run" --save ''
 REDIS_URL=redis://127.0.0.1:19877/0 bash scripts/start_integration_v1_local.sh
 ```
 
@@ -38,11 +38,13 @@ REDIS_URL=redis://127.0.0.1:19877/0 bash scripts/start_integration_v1_local.sh
 
 ## 存储与回归
 
-先确认实际数据库指向合成路径。以下独立脚本只负责 A、A2、D、E 的 13 张表，父表由原启动流程负责。代次重放、同名异构回滚、存量行保留和并发消费见 `tests/test_integration_v1.py`。
+先确认实际数据库指向合成路径。以下独立脚本负责 A、A2、D、E 的 14 张表，父表由原启动流程负责。代次重放、同名异构回滚、存量行保留和并发消费见 `tests/test_integration_v1.py`。
+
+单次免登在写入会话存储前登记 `integration_family_cleanup`。登记未解除时，访问和刷新凭据均不可用。回执循环每 15 秒按存储类型和前缀重试失败清理，回执开关关闭时仍会运行。进程中断留下的登记在 120 秒后可回收。清理只撤销指定 family，不重签票据。设置 `STUDYAGENT_TEST_REDIS_URL` 指向独立测试实例可同时核验内存和 Redis 的原子操作。
 
 ```bash
-mkdir -p data
-sandbox="$(mktemp -d "$PWD/data/sa-migrate.XXXXXXXX")"
+sandbox="$(mktemp -d "${TMPDIR:-/tmp}/sa-migrate.XXXXXXXX")"
+export TOPIC_DECISION_AUDIT_DIR="$sandbox/topic-decisions"
 for pass in 1 2; do
   SQLITE_PATH="$sandbox/test.db" DATABASE_URL="sqlite:///$sandbox/test.db" PYTHONPATH=. /Users/binyu/Projects/StudyAgent/.venv/bin/python scripts/migrate_integration_v1.py
 done

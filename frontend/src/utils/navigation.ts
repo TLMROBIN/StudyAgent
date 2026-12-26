@@ -44,6 +44,38 @@ export function saveFrames(items: Frame[]) {
   try { sessionStorage.setItem(navKey, JSON.stringify({ v: 1, frames: items.slice(-5) })) } catch { /* Server has the last hop. */ }
 }
 
+function chatIndex(list: Frame[], conversationId: number) {
+  return list.findIndex((f) => {
+    if (f.source_app !== 'studyagent' || !f.path.startsWith('/studyagent/student?')) return false
+    const query = new URLSearchParams(f.path.split('#')[0].split('?')[1])
+    return (query.get('c') || query.get('conversation_id')) === String(conversationId)
+  })
+}
+
+export function leaveChat(conversationId: number, current: Frame) {
+  const list = frames()
+  const index = chatIndex(list, conversationId)
+  saveFrames([...(index < 0 ? list : list.slice(0, index)), current])
+}
+
+export function planChatLanding(conversationId: number, nav: string, path: string) {
+  const list = frames()
+  const index = chatIndex(list, conversationId)
+  if (index >= 0) {
+    return { items: list.slice(0, index), source: list[index - 1]?.nav_id || null }
+  }
+  const top = list[list.length - 1]
+  if (top?.nav_id !== nav || top.path !== path) {
+    const practice = path.startsWith('/physics/')
+    list.push({
+      nav_id: nav, source_app: practice ? 'hsp' : 'edusimu', path,
+      title: practice ? '返回练习' : '返回动画', filters: {}, scroll_y: 0,
+      anchor: path.split('#')[1] || '', created_at: Date.now(),
+    })
+  }
+  return { items: list.slice(-5), source: nav }
+}
+
 export function withNavigation(path: string, key: 'nav_id'|'back_id', id: string | null) {
   if (!id) return path
   if (!idPattern.test(id)) throw new Error('Invalid navigation')

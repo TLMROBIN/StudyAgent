@@ -19,7 +19,7 @@ from uuid import uuid4
 from scripts.topic_model.topic_model_common import format_input
 
 logger = logging.getLogger(__name__)
-AUDIT_DIRECTORY = Path("data/topic-decisions")
+AUDIT_DIRECTORY = Path(os.environ.get("TOPIC_DECISION_AUDIT_DIR") or "data/topic-decisions")
 RETENTION_DAYS = 35
 _prepared_day: str | None = None
 _review_context: ContextVar[dict | None] = ContextVar("topic_review_context", default=None)

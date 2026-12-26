@@ -20,7 +20,7 @@ from backend.services.integration_protocol import (
     require,
     validate,
 )
-from backend.services.integration_service import conversation
+from backend.services.integration_service import conversation, retry_family_cleanup
 
 logger = logging.getLogger(__name__)
 ZONE = ZoneInfo("Asia/Shanghai")
@@ -229,7 +229,13 @@ def cleanup(db):
             execute(db, f"DELETE FROM integration_{table} WHERE issued_ms<=:t", t=t - 86400000)
 
 
+def _retry_families():
+    with SessionLocal() as db:
+        retry_family_cleanup(db)
+
+
 async def deliver():
+    await asyncio.to_thread(_retry_families)
     with SessionLocal() as db:
         cleanup(db)
         if not enabled() or not flag("RECEIPTS_ENABLED"):

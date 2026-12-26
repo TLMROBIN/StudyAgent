@@ -71,6 +71,15 @@ class BaseStore(ABC):
     def delete(self, key: str) -> None: ...
 
     @abstractmethod
+    def delete_if_equal(self, key: str, expected: str) -> None: ...
+
+    @abstractmethod
+    def publish_family(
+        self, current: str, members: str, refresh: str, access: str, previous_refresh: str,
+        previous: str | None, family: str, ttl: int,
+    ) -> bool: ...
+
+    @abstractmethod
     def sadd(self, key: str, value: str) -> None: ...
 
     @abstractmethod
@@ -147,6 +156,29 @@ class MemoryStore(BaseStore):
     def delete(self, key: str) -> None:
         with self._lock:
             self._values.pop(key, None)
+
+    def delete_if_equal(self, key: str, expected: str) -> None:
+        with self._lock:
+            if key in self._values and self._values[key].value == expected:
+                del self._values[key]
+
+    def publish_family(
+        self, current: str, members: str, refresh: str, access: str, previous_refresh: str,
+        previous: str | None, family: str, ttl: int,
+    ) -> bool:
+        with self._lock:
+            for key in (current, refresh, access):
+                self._cleanup_if_expired(key)
+            active = self._values.get(current)
+            if (active.value if active else None) != previous:
+                return False
+            if refresh not in self._values or access not in self._values or family not in self._sets.get(members, ()):
+                return False
+            if previous and previous != family:
+                self._values.pop(previous_refresh, None)
+                self._sets[members].discard(previous)
+            self._values[current] = StoredValue(family, datetime.now(UTC) + timedelta(seconds=ttl))
+            return True
 
     def sadd(self, key: str, value: str) -> None:
         with self._lock:
@@ -295,6 +327,25 @@ class MemoryStore(BaseStore):
 class RedisStore(BaseStore):
     backend_name = "redis"
     is_distributed = True
+    _DELETE_IF_EQUAL = """
+    if redis.call('GET', KEYS[1]) == ARGV[1] then
+      return redis.call('DEL', KEYS[1])
+    end
+    return 0
+    """
+    _PUBLISH_FAMILY = """
+    if (redis.call('GET', KEYS[1]) or '') ~= ARGV[1]
+      or redis.call('EXISTS', KEYS[3], KEYS[4]) ~= 2
+      or redis.call('SISMEMBER', KEYS[2], ARGV[2]) ~= 1 then
+      return 0
+    end
+    if ARGV[1] ~= '' and ARGV[1] ~= ARGV[2] then
+      redis.call('DEL', KEYS[5])
+      redis.call('SREM', KEYS[2], ARGV[1])
+    end
+    redis.call('SET', KEYS[1], ARGV[2], 'EX', ARGV[3])
+    return 1
+    """
     _RATE_LIMIT_SCRIPT = """
     local key = KEYS[1]
     local now_ms = tonumber(ARGV[1])
@@ -389,6 +440,8 @@ class RedisStore(BaseStore):
         self._rate_limit_script = self.client.register_script(self._RATE_LIMIT_SCRIPT)
         self._reserve_quota_script = self.client.register_script(self._RESERVE_QUOTA_SCRIPT)
         self._finish_quota_script = self.client.register_script(self._FINISH_QUOTA_SCRIPT)
+        self._delete_if_equal = self.client.register_script(self._DELETE_IF_EQUAL)
+        self._publish_family = self.client.register_script(self._PUBLISH_FAMILY)
 
     def ping(self) -> None:
         self.client.ping()
@@ -409,6 +462,16 @@ class RedisStore(BaseStore):
 
     def delete(self, key: str) -> None:
         self.client.delete(self._key(key))
+
+    def delete_if_equal(self, key: str, expected: str) -> None:
+        self._delete_if_equal(keys=[self._key(key)], args=[expected])
+
+    def publish_family(
+        self, current: str, members: str, refresh: str, access: str, previous_refresh: str,
+        previous: str | None, family: str, ttl: int,
+    ) -> bool:
+        keys = [self._key(k) for k in (current, members, refresh, access, previous_refresh)]
+        return bool(self._publish_family(keys=keys, args=[previous or "", family, ttl]))
 
     def sadd(self, key: str, value: str) -> None:
         self.client.sadd(self._key(key), value)

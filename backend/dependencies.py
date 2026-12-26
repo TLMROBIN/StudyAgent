@@ -27,7 +27,7 @@ def get_current_user(db: DbSession, token: Annotated[str, Depends(oauth2_scheme)
 
     with db_pool_scope("request_auth"):
         user = auth_service.get_user_by_subject(db, payload.get("sub", ""))
-    if user and not auth_service.is_current_family(user.id, payload.get("family_id", "")):
+    if user and not auth_service.is_active_session(db, user.id, payload):
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Session superseded by another login")
     if not user or not user.is_active or payload.get("local_user_id", user.id) != user.id:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="User unavailable")

@@ -60,7 +60,7 @@ import {
   MAX_CHAT_IMAGE_LONG_EDGE,
   prepareChatImageUpload,
 } from '../utils/chatImageUpload'
-import { collectInlineAssetIds, renderRichText, type InlineRichTextAsset } from '../utils/richText'
+import { collectInlineAssetIds, renderMaterialText, renderRichText, type InlineRichTextAsset } from '../utils/richText'
 import { OPEN_QUICK_GUIDE_KEY } from '../utils/quickGuide'
 
 interface ConversationSummary {
@@ -2975,9 +2975,9 @@ onMounted(async () => {
         <section v-else-if="material" class="campus-material">
           <template v-if="material.kind === 'question'">
             <h2>原题</h2>
-            <div v-html="renderRichText(material.stem_md)"></div>
+            <div v-html="renderMaterialText(material.stem_md, material.images)"></div>
             <img v-for="(url,i) in pictures" :key="url" :src="url" :alt="'题图 ' + (i+1)">
-            <div v-if="material.child_md" v-html="renderRichText(material.child_md)"></div>
+            <div v-if="material.child_md" v-html="renderMaterialText(material.child_md, material.images)"></div>
             <div v-for="o in material.options" :key="o.key" v-html="renderRichText(o.key + '．' + o.markdown)"></div>
             <p v-if="material.attempt?.answer">我的作答　{{ material.attempt.answer }}</p>
           </template>

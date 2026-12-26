@@ -143,7 +143,6 @@ def campus_complete(request: Request, db: DbSession, confirmation: Annotated[str
             f'<script nonce="{nonce}">'
             f'localStorage.setItem("studyagent-access-token", {json.dumps(tokens["access_token"])});'
             f'localStorage.setItem("studyagent-refresh-token", {json.dumps(tokens["refresh_token"])});'
-            'try { sessionStorage.removeItem("campus_learning_nav_stack"); } catch (e) {}'
             'localStorage.setItem("studyagent-login-generation", String(Date.now()));'
             'localStorage.removeItem("studyagent-id-token-hint");'
             'localStorage.removeItem("studyagent-sso-session");'

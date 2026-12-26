@@ -69,6 +69,12 @@ class Boundary:
                 or request.headers.getlist("x-studyagent-entry") not in (["gateway"], ["direct"])
             ):
                 return await failure(request, Fault("origin_denied"))(scope, receive, send)
+        if browser:
+            # Only a verified proxy may label its entry. Never infer the peer from XFF.
+            entry = request.headers.get("x-studyagent-entry")
+            scope["studyagent.trusted_read"] = entry == "gateway" or (
+                entry is None and peer is not None and peer.is_loopback
+            )
         if internal:
             local = scope.get("server")
             allowed = scope["scheme"] == "https"
@@ -187,12 +193,15 @@ def same_origin(request):
     entry = request.headers.get("x-studyagent-entry")
     trusted = env("DIRECT_ORIGIN") if entry == "direct" else env("PUBLIC_ORIGIN")
     origins = request.headers.getlist("origin")
-    # Same-origin GET in WebView may omit Origin. Fetch metadata is browser-controlled.
-    require(
-        (request.method == "GET" and not origins and request.headers.get("sec-fetch-site") == "same-origin")
-        or (trusted and origins == [wire.origin(trusted)]),
-        "origin_denied",
-    )
+    sites = request.headers.getlist("sec-fetch-site")
+    if request.method == "GET":
+        require(sites in ([], ["same-origin"]), "origin_denied")
+        # Plain HTTP can omit both browser headers. The fixed application header
+        # above and mandatory bearer/owner checks below still apply to every GET.
+        if not origins and not sites:
+            require(request.scope.get("studyagent.trusted_read"), "origin_denied")
+    if request.method != "GET" or origins:
+        require(trusted and origins == [wire.origin(trusted)], "origin_denied")
     if entry == "direct":
         require(trusted and trusted != env("PUBLIC_ORIGIN"), "origin_denied")
     link.cookies(request)
@@ -215,7 +224,7 @@ async def browser(request: Request, db: DbSession):
         same_origin(request)
         params = request.path_params
         op = request.url.path.split("/")[-1]
-        uid, claims = auth(request, db, op in ("consume", "resume"))
+        uid, claims = auth(request, db, request.method == "POST" and op in ("consume", "resume"))
         u = user_key(uid)
         if request.method == "GET":
             require(not await request.body(), "invalid_request")

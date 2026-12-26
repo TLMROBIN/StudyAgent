@@ -113,6 +113,9 @@ def alembic_ctx(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     # ini 里 script_location 是相对 cwd 的相对路径，这里改成绝对路径，
     # 使测试不依赖 pytest 的启动目录。
     cfg.set_main_option("script_location", str(SCRIPT_LOCATION))
+    # The INI is loaded above. Keep Alembic's CLI fileConfig from disabling
+    # the application's loggers for later tests in this pytest process.
+    cfg.config_file_name = None
 
     yield cfg, db_path
 

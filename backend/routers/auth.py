@@ -165,7 +165,6 @@ def oidc_callback(code: str = "", state: str = "", request: Request = None, db: 
 localStorage.setItem("studyagent-access-token", {tokens["access_token"]!r});
 localStorage.setItem("studyagent-refresh-token", {tokens["refresh_token"]!r});
 localStorage.setItem("studyagent-id-token-hint", {id_token_hint!r});
-try {{ sessionStorage.removeItem("campus_learning_nav_stack"); }} catch(e) {{}}
 localStorage.setItem("studyagent-login-generation", String(Date.now()));
 localStorage.setItem("studyagent-sso-session", "1");
 localStorage.removeItem("studyagent-campus-sso-session");

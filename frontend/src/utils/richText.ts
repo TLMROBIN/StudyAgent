@@ -560,6 +560,13 @@ function renderMarkdownBlocks(text: string, mathHtml: string[], options: RenderR
   return blocks.join('')
 }
 
+// The material panel already displays these authenticated images as blob URLs.
+export function renderMaterialText(content: string, images: { asset_id: string }[] = []): string {
+  const displayed = new Set(images.map(image => image.asset_id))
+  return renderRichText(content.replace(/!\[[^\]\n]*\]\(asset:([A-Za-z0-9_-]+)\)/g,
+    (reference, id) => displayed.has(id) ? '' : reference))
+}
+
 export function renderRichText(content: string, options: RenderRichTextOptions = {}): string {
   const normalized = collapseSoftLineBreaks(normalizeCompactTables(content.replace(/\r\n?/g, '\n')))
   return splitCodeSegments(normalized)

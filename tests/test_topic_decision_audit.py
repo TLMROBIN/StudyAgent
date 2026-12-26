@@ -1,5 +1,7 @@
 import asyncio
 import json
+import runpy
+from pathlib import Path
 from time import perf_counter
 
 import httpx
@@ -9,6 +11,17 @@ from backend.services.first_refusal_audit import trace_first_question
 from backend.services.intent_classify_service import IntentClassifyService
 from backend.services.store_service import MemoryStore
 from backend.services.topic_model_service import TopicModelService
+
+
+def test_audit_directory_isolated_by_environment(tmp_path, monkeypatch):
+    monkeypatch.delenv("TOPIC_DECISION_AUDIT_DIR", raising=False)
+    assert runpy.run_path(audit.__file__)["AUDIT_DIRECTORY"] == Path("data/topic-decisions")
+    directory = tmp_path / "isolated"
+    monkeypatch.setenv("TOPIC_DECISION_AUDIT_DIR", str(directory))
+    isolated = runpy.run_path(audit.__file__)
+    isolated["start_topic_audit"](user_id=1, request_id="synthetic")
+    assert (directory / ".correlation-key").is_file()
+    assert len(list(directory.glob("*.jsonl"))) == 1
 
 
 def test_local_accept_and_cached_rejection_keep_distinct_provenance(tmp_path, monkeypatch):

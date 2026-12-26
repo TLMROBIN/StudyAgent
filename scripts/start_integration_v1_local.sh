@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Single-process Wave 4 harness. All data is generated in this worktree.
+# Single-process Wave 4 harness. Keep generated state outside the checkout.
 set -euo pipefail
 umask 077
 cd "$(dirname "$0")/.."
@@ -7,8 +7,8 @@ py=/Users/binyu/Projects/StudyAgent/.venv/bin/python
 export PYTHONPATH=. PYTHONDONTWRITEBYTECODE=1 HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 ANONYMIZED_TELEMETRY=False
 export APP_ENV=development PDF_PARSER_BACKEND=legacy CHAT_IMAGE_OCR_TIMEOUT_SECONDS=0
 export EMBEDDING_BACKEND="${EMBEDDING_BACKEND:-hash}" CHROMADB_MODE=persistent
-mkdir -p data
-run="$(mktemp -d "$PWD/data/wave4.XXXXXXXX")"
+run="$(mktemp -d "${TMPDIR:-/tmp}/studyagent-wave4.XXXXXXXX")"
+export TOPIC_DECISION_AUDIT_DIR="${TOPIC_DECISION_AUDIT_DIR:-$run/topic-decisions}"
 mkdir -p "$run/redis"
 export SQLITE_PATH="$run/synthetic.db" DATABASE_URL="sqlite:///$run/synthetic.db"
 export CHROMADB_PATH="$run/chroma" UPLOAD_PATH="$run/uploads" DOCUMENT_BACKUP_PATH="$run/documents"

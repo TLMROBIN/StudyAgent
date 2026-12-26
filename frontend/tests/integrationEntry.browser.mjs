@@ -59,8 +59,20 @@ await ctx.route('**/*', async (r) => {
     json = { id: 1, username: 'student', full_name: '示例', role: 'student', must_change_password: false }
   } else if (p.includes('navigation/')) json = { return_to: source, expires_at: Date.now() + 720000 }
   else if (p.endsWith('/context')) {
-    json = fixtures[21][1]
+    json = { context: {
+      ...fixtures[21][1].context, stem_md: '合成题面![题图](asset:car)',
+      child_md: '观察 $v_0$。![题图](asset:car)', images: [{ asset_id: 'car', mime: 'image/png' }],
+    } }
     headers.ETag = '"' + nav + '"'
+  } else if (p.endsWith('/images/car')) {
+    const request = r.request().headers()
+    assert.equal(request.authorization, 'Bearer synthetic-access')
+    assert.equal(request['x-campus-request'], '1')
+    assert.equal(request['if-match'], '"' + nav + '"')
+    return r.fulfill({
+      contentType: 'image/png', headers: { ETag: '"' + nav + '"' },
+      body: Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVQIW2P4//8/AwAI/AL+KDvJFAAAAABJRU5ErkJggg==', 'base64'),
+    })
   } else if (p === 'chat/history/1')
     json = {
       id: 1,
@@ -98,6 +110,10 @@ await ctx.route('**/*', async (r) => {
 try {
   await page.goto(start)
   await page.getByText('合成题面', { exact: true }).first().waitFor()
+  await page.waitForFunction(() => document.querySelector('.campus-material img')?.naturalWidth > 0)
+  assert.equal(await page.locator('.campus-material img[src^="blob:"]').count(), 1)
+  assert.doesNotMatch(await page.locator('.campus-material').innerText(), /asset:|!\[题图\]/)
+  assert.equal(await page.locator('.campus-material .katex').count(), 1)
   assert.equal(calls[0], 'integration/v1/handoffs/' + ticket + '/consume')
   assert.equal(await page.evaluate(() => localStorage.getItem('studyagent-id-token-hint')), null)
   assert.equal(page.url(), root + '?c=1&nav_id=' + nav)

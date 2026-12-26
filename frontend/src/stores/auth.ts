@@ -3,6 +3,7 @@ import { defineStore } from 'pinia'
 import { api } from '../utils/api'
 import {
   clearStoredAuthTokens,
+  confirmNavigationOwner,
   generation,
   newGeneration,
   requireGeneration,
@@ -83,6 +84,7 @@ export const useAuthStore = defineStore('auth', {
         skipAuthRedirect: options.skipAuthRedirect,
       })
       requireGeneration(gen)
+      confirmNavigationOwner(data.id)
       this.user = data
     },
     async changePassword(currentPassword: string, newPassword: string) {
@@ -100,7 +102,7 @@ export const useAuthStore = defineStore('auth', {
     },
     async logout(): Promise<boolean> {
       const idTokenHint = getStoredIdTokenHint()
-      const gen = newGeneration()
+      const gen = newGeneration('logout')
       try {
         const accessToken = getStoredAccessToken()
         const refreshToken = getStoredRefreshToken()

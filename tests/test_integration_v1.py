@@ -5,6 +5,7 @@ import base64
 import io
 import json
 import math
+import os
 from copy import deepcopy
 from datetime import datetime
 from pathlib import Path
@@ -30,6 +31,7 @@ from backend.models.user import CampusIdentity, User, UserRole
 from backend.routers import auth, chat
 from backend.routers import integration as router
 from backend.security import decode_token
+from backend.services import auth_service as auth_module
 from backend.services import integration_protocol as w
 from backend.services import integration_receipts as receipts
 from backend.services import integration_search as search
@@ -41,7 +43,7 @@ from backend.services.integration_identity import (
     resolve,
 )
 from backend.services.socratic_service import socratic_service
-from backend.services.store_service import MemoryStore
+from backend.services.store_service import MemoryStore, RedisStore
 
 FIX = Path(__file__).parent / "fixtures"
 CASES = json.loads((FIX / "integration_v1.json").read_bytes())
@@ -166,7 +168,7 @@ def test_migration(tmp_path, prior):
             conn.exec_driver_sql("INSERT INTO sentinel VALUES(7)")
     before = None
     for i in range(2):
-        assert migrate(engine) == {"tables": 13, "foreign_key_check": [], "integrity_check": "ok"}
+        assert migrate(engine) == {"tables": 14, "foreign_key_check": [], "integrity_check": "ok"}
         with engine.connect() as conn:
             schema = conn.exec_driver_sql("SELECT name,sql FROM sqlite_master ORDER BY name").all()
             if i:
@@ -394,6 +396,44 @@ def test_exchange_replay_public_and_recheck(lab, es, monkeypatch):
     assert consume(c, a, created).status_code == 401
 
 
+def test_plain_http_reads_require_trusted_entry_fixed_header_and_owner(lab):
+    c, Session, _ = lab
+    a, _, result = exchange(lab)
+    headers = {"X-Campus-Request": "1", "Authorization": "Bearer " + result["session"]["access_token"]}
+    gateway = {**headers, "X-StudyAgent-Entry": "gateway"}
+    config = V1 + "/config"
+    nav = V1 + "/navigation/" + a["nav_id"]
+    context = V1 + "/conversations/1/context"
+    for path in (config, nav, context, router.HINT + "/clock"):
+        assert c.get(path, headers=headers).status_code == 200
+        assert c.get(path, headers=gateway).status_code == 200
+        assert c.get(path, headers={"X-Campus-Request": "1"}).status_code == 401
+        for bad in (
+            {"Authorization": headers["Authorization"]},
+            {**gateway, "X-StudyAgent-Entry": "direct"},
+            {**gateway, "Origin": "https://wrong.test", "Sec-Fetch-Site": "same-origin"},
+            {**gateway, "Origin": ORIGIN, "Sec-Fetch-Site": "cross-site"},
+            {**gateway, "Sec-Fetch-Site": "same-site"},
+            [*gateway.items(), ("Sec-Fetch-Site", "same-origin"), ("Sec-Fetch-Site", "cross-site")],
+        ):
+            denied = c.get(path, headers=bad)
+            assert denied.status_code == 403 and denied.json()["error"] == "origin_denied"
+    assert c.get(config, headers={**gateway, "Sec-Fetch-Site": "same-origin"}).status_code == 200
+    with TestClient(c.app, client=("172.18.0.2", 8000), base_url=ORIGIN) as proxy:
+        assert proxy.get(config, headers=headers).status_code == 403
+        assert proxy.get(config, headers=gateway).status_code == 200
+    with TestClient(c.app, client=("192.0.2.1", 8000), base_url=ORIGIN) as outside:
+        for h in (headers, gateway):
+            assert outside.get(config, headers=h).status_code == 403
+    for method, path in (("PUT", V1 + "/preference"), ("POST", V1 + "/open")):
+        for h in (gateway, {**gateway, "Sec-Fetch-Site": "same-origin"}):
+            assert c.request(method, path, headers=h, json={}).json()["error"] == "origin_denied"
+    with Session() as db:
+        other = auth_service.issue_token_pair(db.get(User, 2), **login_claims("campus", "ext2"))
+    for path in (nav, context):
+        assert c.get(path, headers=dict(gateway, Authorization="Bearer " + other["access_token"])).status_code == 404
+
+
 def test_expiry_and_failure_after_commit(lab, monkeypatch):
     c, Session, _ = lab
     a = create()
@@ -412,6 +452,155 @@ def test_expiry_and_failure_after_commit(lab, monkeypatch):
     assert len(calls) == 1
     with Session() as db:
         assert db.query(Conversation).count() == 1
+
+
+@pytest.fixture(params=[MemoryStore] + ([RedisStore] if os.environ.get("STUDYAGENT_TEST_REDIS_URL") else []))
+def delivery_store(request):
+    instances = []
+
+    def create_store(cls):
+        if issubclass(cls, RedisStore):
+            store = cls(os.environ["STUDYAGENT_TEST_REDIS_URL"], f"qa-family-{uuid4().hex}")
+        else:
+            store = cls()
+        instances.append(store)
+        return store
+
+    yield request.param, create_store
+    for store in instances:
+        if isinstance(store, RedisStore):
+            keys = list(store.client.scan_iter(match=store._key("*")))
+            if keys:
+                store.client.delete(*keys)
+            store.client.close()
+
+
+@pytest.mark.parametrize("step", ["refresh", "members", "access", "publish", "lost_ack"])
+def test_failed_delivery_quarantines_family_and_retries_only_cleanup(lab, monkeypatch, step, delivery_store):
+    c, Session, _ = lab
+    a = create()
+    created = send(c, a).json()
+    staged = []
+    signed = {}
+
+    def capture(kind, sign):
+        def remember(*args, **kwargs):
+            token, jti = sign(*args, **kwargs)
+            signed[kind] = token
+            return token, jti
+
+        return remember
+
+    for kind in ("access", "refresh"):
+        name = f"create_{kind}_token"
+        monkeypatch.setattr(auth_module, name, capture(kind, getattr(auth_module, name)))
+
+    backend, make_store = delivery_store
+
+    class UnreliableStore(backend):
+        failing = True
+
+        def checkpoint(self, operation):
+            if not self.failing:
+                return
+            with Session() as db:
+                row = one(db, "SELECT * FROM integration_family_cleanup")
+                assert row and row["user_id"] == 1
+                staged.append(row)
+                assert one(db, "SELECT consumed_ms FROM integration_handoff")["consumed_ms"]
+            if operation != "lost_ack":
+                assert not auth_service.is_current_family(1, row["family_id"])
+            if operation == step:
+                raise OSError("store unavailable")
+
+        def set(self, key, value, ttl_seconds=None):
+            super().set(key, value, ttl_seconds)
+            self.checkpoint("refresh" if key.startswith("refresh:") else "access")
+
+        def sadd(self, key, value):
+            super().sadd(key, value)
+            self.checkpoint("members")
+
+        def publish_family(self, *args):
+            self.checkpoint("publish")
+            published = super().publish_family(*args)
+            self.checkpoint("lost_ack")
+            return published
+
+        def delete_if_equal(self, key, expected):
+            if self.failing:
+                raise OSError("cleanup unavailable")
+            super().delete_if_equal(key, expected)
+
+    store = make_store(UnreliableStore)
+    monkeypatch.setattr("backend.services.auth_service.store", store)
+    assert consume(c, a, created).status_code == 401
+    assert len(staged) == ["refresh", "members", "access", "publish", "lost_ack"].index(step) + 1
+    failure = staged[0]
+    family = failure["family_id"]
+    if store.is_distributed:
+        with monkeypatch.context() as fallback:
+            fallback.setattr(auth_module, "store", MemoryStore())
+            asyncio.run(receipts.deliver())
+    denied = c.get(V1 + "/config", headers=dict(BROWSER, Authorization="Bearer " + signed["access"]))
+    assert denied.status_code == 401
+    assert c.post("/api/auth/refresh", json={"refresh_token": signed["refresh"]}).status_code == 401
+    with Session() as db:
+        assert one(db, "SELECT due_ms FROM integration_family_cleanup")["due_ms"] == 0
+        assert auth_service.is_current_family(1, family) == (step == "lost_ack")
+        assert not auth_service.is_active_session(db, 1, decode_token(signed["access"]))
+        ticket = one(db, "SELECT * FROM integration_handoff")
+        assert ticket["consumed_ms"] and json.loads(ticket["result_json"])["session"] is None
+        assert all(ticket[k] is None for k in ("proof_hash", "epoch_hash", "proof_expires_ms", "payload_json"))
+        store.failing = False
+        newer = auth_service.issue_token_pair(db.get(User, 1), **login_claims("campus", "ext1"))
+    assert consume(c, a, created).status_code == 401
+    asyncio.run(receipts.deliver())
+    with Session() as db:
+        assert not one(db, "SELECT * FROM integration_family_cleanup")
+        assert db.query(Conversation).count() == 1
+    assert store.get(auth_service._refresh_key(1, family)) is None
+    assert store.get(auth_service._access_subject_key(failure["access_jti"])) is None
+    assert store.smembers(auth_service._user_families_key(1)) == {decode_token(newer["access_token"])["family_id"]}
+    headers = dict(BROWSER, Authorization="Bearer " + newer["access_token"])
+    assert c.get(V1 + "/config", headers=headers).status_code == 200
+    assert c.post("/api/auth/refresh", json={"refresh_token": newer["refresh_token"]}).status_code == 200
+
+
+def test_new_login_during_staging_wins_and_expired_reservation_is_reclaimed(lab, monkeypatch, delivery_store):
+    c, Session, _ = lab
+    a = create()
+    created = send(c, a).json()
+    backend, make_store = delivery_store
+    store = make_store(backend)
+    monkeypatch.setattr("backend.services.auth_service.store", store)
+    original = store.publish_family
+    newer = {}
+
+    def interleave(*args):
+        monkeypatch.setattr(store, "publish_family", original)
+        with Session() as db:
+            newer.update(auth_service.issue_token_pair(db.get(User, 1)))
+        return original(*args)
+
+    monkeypatch.setattr(store, "publish_family", interleave)
+    assert consume(c, a, created).status_code == 401
+    winner = decode_token(newer["access_token"])["family_id"]
+    assert auth_service.is_current_family(1, winner)
+    assert store.smembers(auth_service._user_families_key(1)) == {winner}
+    with Session.begin() as db:
+        assert not one(db, "SELECT * FROM integration_family_cleanup")
+        execute(
+            db, "INSERT INTO integration_family_cleanup VALUES('abandoned',1,'unused',:scope,:d)",
+            scope=auth_service.family_store_scope(), d=w.now() + 120000,
+        )
+    store.set(auth_service._refresh_key(1, "abandoned"), "old")
+    asyncio.run(receipts.deliver())
+    assert store.get(auth_service._refresh_key(1, "abandoned")) == "old"
+    monkeypatch.setattr(service, "now", lambda: w.now() + 121000)
+    asyncio.run(receipts.deliver())
+    assert store.get(auth_service._refresh_key(1, "abandoned")) is None
+    assert auth_service.is_current_family(1, winner)
 
 
 @pytest.mark.parametrize("age,status", [(119999, 200), (120000, 401), (299999, 401), (300000, 410)])
@@ -448,23 +637,28 @@ def test_binding_and_filename(lab, tmp_path, monkeypatch):
             resolve(db, dict(i, expected_user_key=str(uuid4())))
 
 
-def test_image_projection_and_auth(lab):
+@pytest.mark.parametrize("with_origin", [True, False])
+def test_image_projection_and_auth(lab, with_origin):
     c, Session, checks = lab
     a = create()
     stream = io.BytesIO()
     Image.new("RGB", (4, 3)).save(stream, "PNG")
     raw = stream.getvalue()
     image = dict(asset_id="img1", mime="image/png", sha256=w.sha(raw), data_b64=base64.b64encode(raw).decode())
-    a["context"].update(stem_md="题图 asset:img1", images=[image])
+    a["context"].update(stem_md="![题图](asset:img1)", images=[image])
     created = send(c, a)
     assert created.status_code == 200, created.text
     result = consume(c, a, created.json()).json()
     headers = dict(BROWSER, Authorization="Bearer " + result["session"]["access_token"])
+    if not with_origin:
+        del headers["Origin"]
     prefix = V1 + "/conversations/1"
     assert c.get(prefix + "/context", headers=headers).json()["context"]["images"] == [
         dict(asset_id="img1", mime="image/png")
     ]
-    assert c.get(prefix + "/images/img1", headers=BROWSER).status_code == 401
+    assert c.get(prefix + "/images/img1", headers={"X-Campus-Request": "1"}).status_code == 401
+    headers["If-Match"] = '"' + a["nav_id"] + '"'
+    assert c.get(prefix + "/images/img1", headers={**headers, "Sec-Fetch-Site": "cross-site"}).status_code == 403
     assert c.get(prefix + "/images/img1", headers=headers).content.startswith(b"\x89PNG")
     image["sha256"] = "0" * 64
     with pytest.raises(w.Fault):

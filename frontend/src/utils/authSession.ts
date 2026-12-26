@@ -105,11 +105,27 @@ export const GENERATION_KEY = 'studyagent-login-generation'
 export function generation() {
   try { return window.localStorage.getItem(GENERATION_KEY) || '' } catch { return '' }
 }
-export function newGeneration() {
+const NAV_OWNER = 'studyagent-nav-owner'
+
+// Only an authenticated profile establishes the owner of this tab's stack.
+export function confirmNavigationOwner(userId: number) {
+  try {
+    const previous = sessionStorage.getItem(NAV_OWNER)
+    if (previous && previous !== String(userId)) sessionStorage.removeItem('campus_learning_nav_stack')
+    sessionStorage.setItem(NAV_OWNER, String(userId))
+  } catch { /* Optional. */ }
+}
+
+export function newGeneration(reason: 'login' | 'switch' | 'logout' = 'login') {
   const bytes = crypto.getRandomValues(new Uint8Array(16))
   const id = Array.from(bytes, b => b.toString(16).padStart(2, '0')).join('')
   localStorage.setItem(GENERATION_KEY, id)
-  try { sessionStorage.removeItem('campus_learning_nav_stack') } catch { /* Optional. */ }
+  if (reason !== 'login') {
+    try {
+      sessionStorage.removeItem('campus_learning_nav_stack')
+      sessionStorage.removeItem(NAV_OWNER)
+    } catch { /* Optional. */ }
+  }
   for (const key of Object.keys(localStorage)) {
     if (key.startsWith('studyagent:pending-chat:') || key.startsWith('studyagent:last-conversation:')) localStorage.removeItem(key)
   }
