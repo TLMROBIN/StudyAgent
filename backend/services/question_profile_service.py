@@ -41,6 +41,13 @@ def retry_cutoff(now: datetime) -> datetime:
     return now - RETRY_RETENTION
 
 
+def expired_retry_job(now: datetime):
+    return and_(
+        or_(Evidence.state == "failed", and_(Evidence.state.in_(JOB_STATES), Evidence.attempts > 0)),
+        Evidence.created_at <= retry_cutoff(now),
+    )
+
+
 def iso_utc(value: datetime | None) -> str | None:
     return naive_utc(value).replace(tzinfo=UTC).isoformat() if value else None
 
@@ -242,7 +249,8 @@ def summary(db: Session, pref: Preference | None, user: User, config: PilotConfi
     }
     if not pref or not pref.record_enabled or not eligible_user(user, config, subject):
         return result
-    rows = db.scalars(visible_query(pref, subject, now).where(Evidence.state.not_in(DELETION_STATES))
+    rows = db.scalars(visible_query(pref, subject, now)
+                      .where(Evidence.state.not_in(DELETION_STATES), ~expired_retry_job(now))
                       .order_by(Evidence.source_at.desc(), Evidence.id.desc()).limit(MAX_SUMMARY_ROWS + 1)).all()
     result.update(status="no_evidence", records_may_be_incomplete=True)
     if not rows:
@@ -315,10 +323,7 @@ def purge_expired(db: Session, now: datetime) -> None:
     ).correlate(Evidence).exists()
     stale_rows = select(Evidence.id).where(or_(
         Evidence.expires_at <= now,
-        and_(
-            or_(Evidence.state == "failed", and_(Evidence.state.in_(JOB_STATES), Evidence.attempts > 0)),
-            Evidence.created_at <= retry_cutoff(now),
-        ),
+        expired_retry_job(now),
         missing_owner,
         ~source_exists(),
         and_(Evidence.prior_hint_message_id.is_not(None), ~dependency_exists(uncorrected=False)),

@@ -502,6 +502,75 @@ def test_retry_retention_is_enforced_without_waiting_for_purge(local, monkeypatc
     check_reads()
 
 
+def test_summary_stops_showing_retry_metadata_at_cutoff_before_cleanup(local, monkeypatch):
+    factory, client = local
+    _enable_history_fixture(local)
+    cutoff = profiles.now_utc()
+    clock = [cutoff - profiles.RETRY_RETENTION]
+    monkeypatch.setattr(profiles, "now_utc", lambda: clock[0])
+    pointer = _seed(factory)
+    assert worker.register(factory, pointer)
+    job = worker.claim(factory)
+    assert job is not None
+    assert worker.finish(factory, job, None) == "retry"
+
+    clock[0] = cutoff - timedelta(microseconds=1)
+    with factory.begin() as db:
+        profiles.purge_expired(db, clock[0])
+    before = client.get(BASE_URL, params={"subject": "物理"}).json()
+    assert before["status"] == "collecting" and before["updated_at"] is not None
+
+    clock[0] = cutoff
+    with factory() as db:
+        assert db.get(Evidence, job.evidence_id) is not None
+    assert client.get(BASE_URL + "/evidence", params={"subject": "物理"}).json()["items"] == []
+    expired = client.get(BASE_URL, params={"subject": "物理"}).json()
+    assert expired["status"] == "no_evidence" and expired["updated_at"] is None
+    with factory.begin() as db:
+        profiles.purge_expired(db, clock[0])
+        assert db.get(Evidence, job.evidence_id) is None
+        assert db.get(Message, pointer.user_message_id).delivery_status == "completed"
+        assert db.get(Message, pointer.assistant_message_id).delivery_status == "completed"
+    assert client.get(BASE_URL, params={"subject": "物理"}).json() == expired
+
+
+def test_summary_excludes_multiple_expired_states_before_ordering_and_limit(local, monkeypatch):
+    factory, client = local
+    _enable_history_fixture(local)
+    timestamp = profiles.now_utc()
+    normal = _record_at_source(factory, _seed(factory, offset=8, stem="8"), monkeypatch)
+    clock = [timestamp - profiles.RETRY_RETENTION]
+    monkeypatch.setattr(profiles, "now_utc", lambda: clock[0])
+    monkeypatch.setattr(profiles, "MAX_SUMMARY_ROWS", 2)
+    for state in ("pending", "running", "failed"):
+        pointer = _seed(factory)
+        assert worker.register(factory, pointer)
+        with factory.begin() as db:
+            row = db.scalar(select(Evidence).where(Evidence.user_message_id == pointer.user_message_id))
+            row.state = state
+            row.attempts = 1
+            row.updated_at = timestamp + timedelta(seconds=1)
+
+    clock[0] += timedelta(days=1)
+    active = _seed(factory)
+    assert worker.register(factory, active)
+    with factory.begin() as db:
+        row = db.scalar(select(Evidence).where(Evidence.user_message_id == active.user_message_id))
+        row.attempts = 1
+        db.get(Evidence, normal).updated_at = clock[0] - timedelta(days=2)
+        row.updated_at = clock[0]
+    active_updated = profiles.iso_utc(clock[0])
+
+    clock[0] = timestamp
+    result = client.get(BASE_URL, params={"subject": "物理"}).json()
+    assert result["status"] == "collecting"
+    assert result["updated_at"] == active_updated
+    assert result["coverage_truncated"] is False
+    assert result["distinct_tasks"] == 1
+    listed = client.get(BASE_URL + "/evidence", params={"subject": "物理"}).json()["items"]
+    assert [row["id"] for row in listed] == [normal]
+
+
 def test_retry_source_receipt_requires_scope_and_preserves_no_old_generation(local, monkeypatch):
     from backend.routers import question_profile as profile_routes
 
