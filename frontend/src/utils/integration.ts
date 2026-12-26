@@ -1,6 +1,9 @@
 import { ref } from 'vue'
 import {
   generation,
+  GENERATION_KEY,
+  ACCESS_TOKEN_STORAGE_KEY,
+  navigationOwner,
   newGeneration,
   requireGeneration,
   clearStoredAuthTokens,
@@ -21,7 +24,7 @@ export const contextETag = ref('')
 export let initialChat = 0
 let anchor = ''
 let scroll = 0
-let parent: string | null = null
+let contextNav: string | null = null
 let returnNav: string | null = null
 let expectedContext = ''
 let locked = false
@@ -102,7 +105,34 @@ async function verifyNav(nav: string, target: string, back: boolean, source: str
   if (back) {
     if (target !== data.return_to) throw new Error('Wrong page')
     const match = /\/navigation\/([0-9a-f-]+)>; rel="up"/.exec(headers.get('Link') || '')
-    parent = match && idPattern.test(match[1]) ? match[1] : null
+    source = match && idPattern.test(match[1]) ? match[1] : null
+  } else if (!returnPath.test(data.return_to)) throw new Error('Invalid return')
+
+  const cid = directPath(target)
+  const incoming = await exchange('/chat/history/' + cid)
+  if (incoming.data.id !== cid || incoming.data.subject !== '物理' || incoming.data.is_archived)
+    throw new Error('Invalid chat')
+  // An outbound frame authenticates the destination, not the current material.
+  // On return, pin the context ETag of that owned conversation independently.
+  let context = back ? null : nav
+  if (incoming.data.has_integration_context) {
+    const confirmed = await link('conversations/' + cid + '/context')
+    const tag = confirmed.headers.get('ETag') || ''
+    const id = tag.slice(1, -1)
+    if (!idPattern.test(id) || tag !== '"' + id + '"' || (context && context !== id))
+      throw new Error('Stale context')
+    context = id
+    expectedContext = tag
+  }
+
+  let href = ''
+  if (source) {
+    if (!idPattern.test(source)) throw new Error('Invalid navigation')
+    const prior = source === nav ? data : (await link('navigation/' + source)).data
+    if (!returnPath.test(prior.return_to)) throw new Error('Invalid return')
+    href = withNavigation(prior.return_to, 'back_id', source)
+  }
+  if (back) {
     const list = frames()
     const pos = list.findIndex((f) => f.nav_id === nav && f.path === target)
     if (pos >= 0) {
@@ -110,28 +140,10 @@ async function verifyNav(nav: string, target: string, back: boolean, source: str
       saveFrames(list.slice(0, pos))
     }
     anchor = target.split('#')[1] || ''
-    if (parent) await verifyNav(parent, target, false)
-  } else {
-    if (!returnPath.test(data.return_to)) throw new Error('Invalid return')
-    const incoming = await exchange('/chat/history/' + directPath(target))
-    if (incoming.data.subject !== '物理' || incoming.data.is_archived) throw new Error('Invalid chat')
-    if (incoming.data.has_integration_context) {
-      const confirmed = await link('conversations/' + incoming.data.id + '/context')
-      if (confirmed.headers.get('ETag') !== '"' + nav + '"') throw new Error('Stale context')
-      expectedContext = '"' + nav + '"'
-    }
-    // On a loop the fresh context belongs to nav, but the surviving return
-    // frame can be older. Never use a storage path as a navigation authority.
-    parent = source ? nav : null
-    returnNav = source
-    returnLink.value = ''
-    if (source) {
-      if (!idPattern.test(source)) throw new Error('Invalid navigation')
-      const prior = source === nav ? data : (await link('navigation/' + source)).data
-      if (!returnPath.test(prior.return_to)) throw new Error('Invalid return')
-      returnLink.value = withNavigation(prior.return_to, 'back_id', source)
-    }
   }
+  contextNav = context
+  returnNav = source
+  returnLink.value = href
 }
 
 async function confirmStudent() {
@@ -194,10 +206,10 @@ export async function captureEntry() {
       if (data.session) {
         if (data.session.app !== 'studyagent') throw new Error()
         clearStoredAuthTokens()
-        newGeneration()
         localStorage.removeItem(SSO_SESSION_STORAGE_KEY)
         localStorage.setItem(CAMPUS_SSO_SESSION_STORAGE_KEY, '1')
         storeAuthTokens(data.session.access_token, data.session.refresh_token)
+        newGeneration()
       }
       target = data.path
       await confirmStudent()
@@ -216,7 +228,14 @@ export async function captureEntry() {
         )
           throw new Error()
         await confirmStudent()
-        const source = !back && history.state?.campusNav === id ? history.state.campusReturn : id
+        let source = id
+        if (!back) {
+          const stack = frames()
+          const top = stack[stack.length - 1]
+          if (history.state?.campusNav === id) source = history.state.campusReturn
+          else if (top && !stack.some(f => f.nav_id === id) && ['hsp', 'edusimu'].includes(top.source_app))
+            source = top.nav_id // A surviving loop parent still needs a server lookup.
+        }
         await verifyNav(id, target, Boolean(back), source)
       } else {
         if (url.pathname + url.search + url.hash !== target) throw new Error()
@@ -225,8 +244,12 @@ export async function captureEntry() {
     }
     initialChat = directPath(target)
     await exchange('/chat/history/' + initialChat)
-    const state = parent && parent !== returnNav ? { campusNav: parent, campusReturn: returnNav } : null
-    history.replaceState(state, '', withNavigation(target, 'nav_id', parent))
+    // Keep back_id on a returned page so even a new document with no
+    // history.state can recover the verified parent from Link rel="up".
+    const state = contextNav && contextNav !== returnNav ? { campusNav: contextNav, campusReturn: returnNav } : null
+    const address = back ? withNavigation(target, 'back_id', back)
+      : withNavigation(target, 'nav_id', returnNav ? contextNav : null)
+    history.replaceState(state, '', address)
     // Keep the original loop marker until all fallible entry checks have passed.
     if (landing) saveFrames(landing.items)
     mask(false)
@@ -275,50 +298,70 @@ export function leaveEntry() {
   captured = false
   expectedContext = ''
   initialChat = 0
-  parent = null
+  contextNav = null
   returnNav = null
   returnLink.value = ''
   contextETag.value = ''
 }
 
 export function installIsolation() {
-  const original = generation()
+  let original = generation()
+  let revision = 0
+  let isolated = false
   const stop = () => {
     mask(true)
     window.dispatchEvent(new Event('studyagent:freeze'))
   }
   const reset = () => {
-    stop()
+    isolated = true
     saveFrames([])
     location.replace(import.meta.env.BASE_URL + 'login')
   }
-  window.addEventListener('storage', (e) => {
-    if (e.key === 'studyagent-login-generation' || !e.key) reset()
-  })
-  window.addEventListener('pagehide', stop)
-  window.addEventListener('pageshow', (e) => {
-    if (generation() !== original) reset()
-    else if (e.persisted) location.reload()
-  })
-  document.addEventListener('visibilitychange', async () => {
-    if (document.visibilityState !== 'visible') {
-      mask(true)
-      return
-    }
-    if (generation() !== original) {
-      reset()
-      return
-    }
+  const resume = async (changed: boolean) => {
+    if (isolated) return
+    const check = ++revision
+    const gen = generation()
+    if (changed) stop()
     try {
-      if (captured && parent) await verifyNav(parent, root + '?c=' + initialChat, false, returnNav)
-      else if (getStoredAccessToken()) await exchange('/auth/me')
-      requireGeneration(original)
-      mask(false)
-      window.dispatchEvent(new Event('studyagent:visible'))
+      if (changed) {
+        const owner = navigationOwner()
+        if (!owner || !gen || /^(logout|switch):/.test(gen) || !getStoredAccessToken()
+          || localStorage.getItem('studyagent-logout-pending') === gen) return reset()
+        const { data } = await exchange('/auth/me')
+        if (check !== revision) return
+        if (data.role !== 'student' || !Number.isSafeInteger(data.id) || String(data.id) !== owner)
+          return reset()
+      } else if (captured && contextNav) {
+        await verifyNav(contextNav, root + '?c=' + initialChat, false, returnNav)
+      } else if (getStoredAccessToken()) {
+        await exchange('/auth/me')
+      }
+      if (check !== revision) return
+      requireGeneration(gen)
+      original = gen
+      if (document.visibilityState !== 'hidden') {
+        mask(false)
+        window.dispatchEvent(new Event('studyagent:visible'))
+      }
     } catch {
+      if (check !== revision || gen !== generation()) return
+      if (changed) return reset()
       stop()
       location.reload()
     }
+  }
+  window.addEventListener('storage', (e) => {
+    if (e.key === GENERATION_KEY || !e.key || (e.key === ACCESS_TOKEN_STORAGE_KEY && e.newValue === null))
+      void resume(true)
+  })
+  window.addEventListener('pagehide', stop)
+  window.addEventListener('pageshow', (e) => {
+    if (generation() !== original) void resume(true)
+    else if (e.persisted) location.reload()
+  })
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState !== 'visible') mask(true)
+    else void resume(generation() !== original)
   })
 }
 
@@ -334,11 +377,11 @@ export async function openResource(
   opening = true
   const source = { kind: 'chat', conversation_id, message_id }
   const return_to = root + '?c=' + conversation_id + '#msg-' + message_id
-  const key = JSON.stringify([source, target, parent])
+  const key = JSON.stringify([source, target, returnNav])
   const request_id = openIds.get(key) || newId()
   openIds.set(key, request_id)
   try {
-    const { data, headers } = await link('open', { source, target, request_id, return_to, parent_id: parent })
+    const { data, headers } = await link('open', { source, target, request_id, return_to, parent_id: returnNav })
     const dest = new URL(data.url)
     const canonical = headers.get('Content-Location') || location.origin + root
     if (

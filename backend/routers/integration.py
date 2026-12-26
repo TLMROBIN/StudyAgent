@@ -2,6 +2,7 @@
 
 import ipaddress
 import re
+from urllib.parse import urlsplit
 
 from fastapi import APIRouter, HTTPException, Request, Response
 from fastapi.responses import JSONResponse
@@ -38,6 +39,13 @@ def failure(request, exc):
     return JSONResponse(exc.data, status_code=exc.status, headers=SECURE)
 
 
+def valid_source_headers(request):
+    return (
+        len(request.headers.getlist("origin")) <= 1
+        and request.headers.getlist("sec-fetch-site") in ([], ["same-origin"])
+    )
+
+
 class Boundary:
     def __init__(self, app):
         self.app = app
@@ -55,6 +63,8 @@ class Boundary:
         if not (internal or browser or logout or p.startswith(("/api/auth/oidc", "/sso"))):
             return await self.app(scope, receive, send)
         request = Request(scope)
+        if browser and not valid_source_headers(request):
+            return await failure(request, Fault("origin_denied"))(scope, receive, send)
         bad_path = (
             scope.get("raw_path", p.encode()) != p.encode() or p.endswith("/") or bool(scope["query_string"])
         )
@@ -189,21 +199,25 @@ def auth(request, db, optional):
 
 
 def same_origin(request):
-    require(request.headers.getlist("x-campus-request") == ["1"], "origin_denied")
+    require(valid_source_headers(request) and request.headers.getlist("x-campus-request") == ["1"], "origin_denied")
     entry = request.headers.get("x-studyagent-entry")
-    trusted = env("DIRECT_ORIGIN") if entry == "direct" else env("PUBLIC_ORIGIN")
+    public = env("PUBLIC_ORIGIN")
     origins = request.headers.getlist("origin")
-    sites = request.headers.getlist("sec-fetch-site")
-    if request.method == "GET":
-        require(sites in ([], ["same-origin"]), "origin_denied")
-        # Plain HTTP can omit both browser headers. The fixed application header
-        # above and mandatory bearer/owner checks below still apply to every GET.
-        if not origins and not sites:
-            require(request.scope.get("studyagent.trusted_read"), "origin_denied")
-    if request.method != "GET" or origins:
+    if request.method != "GET":
+        require(entry != "direct" and public and origins == [wire.origin(public)], "origin_denied")
+    elif not origins and "sec-fetch-site" not in request.headers:
+        # Plain HTTP may omit both browser signals. Pin the authority as well
+        # as the socket entry. Authentication and ownership checks still follow.
+        require(
+            request.scope.get("studyagent.trusted_read") and public
+            and request.headers.getlist("host") == [urlsplit(wire.origin(public)).netloc],
+            "origin_denied",
+        )
+    elif origins:
+        trusted = env("DIRECT_ORIGIN") if entry == "direct" else public
         require(trusted and origins == [wire.origin(trusted)], "origin_denied")
     if entry == "direct":
-        require(trusted and trusted != env("PUBLIC_ORIGIN"), "origin_denied")
+        require(env("DIRECT_ORIGIN") and env("DIRECT_ORIGIN") != public, "origin_denied")
     link.cookies(request)
 
 
@@ -249,7 +263,7 @@ async def browser(request: Request, db: DbSession):
             link.conversation(db, uid, int(wire.path(where)[1]["c"]))
             data = dict(return_to=where if out else row["return_path"], expires_at=expires)
             if out and row["parent_id"]:
-                # Parent is only a navigation hint. It must itself pass GET navigation.
+                link.check_parent(db, row["parent_id"], u, where, allowlist=False)
                 response.headers["Link"] = "<" + V1 + "/navigation/" + row["parent_id"] + '>; rel="up"'
         elif "conversation_id" in params:
             raw_id = params["conversation_id"]

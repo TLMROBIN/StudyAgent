@@ -226,7 +226,7 @@ def login_claims(channel, sub):
 def refresh_claims(db, user, claims):
     extra = {
         k: claims[k]
-        for k in ("local_user_id", "integration_auth", "integration_sub", "integration_authority")
+        for k in ("local_user_id", "integration_auth", "integration_sub", "integration_authority", "handoff_delivery")
         if k in claims
     }
     if "integration_auth" in extra and user.role == UserRole.STUDENT and env("SCHOOL_ID"):

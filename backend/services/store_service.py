@@ -76,8 +76,17 @@ class BaseStore(ABC):
     @abstractmethod
     def publish_family(
         self, current: str, members: str, refresh: str, access: str, previous_refresh: str,
-        previous: str | None, family: str, ttl: int,
+        previous: str | None, family: str, ttl: int, due_ms: int | None = None,
     ) -> bool: ...
+
+    @staticmethod
+    def delivery_tombstone(family: str) -> str:
+        return f"handoff_revoked:{family}"
+
+    @abstractmethod
+    def revoke_delivery(
+        self, current: str, members: str, refresh: str, access: str, family: str, ttl: int,
+    ) -> None: ...
 
     @abstractmethod
     def sadd(self, key: str, value: str) -> None: ...
@@ -164,9 +173,14 @@ class MemoryStore(BaseStore):
 
     def publish_family(
         self, current: str, members: str, refresh: str, access: str, previous_refresh: str,
-        previous: str | None, family: str, ttl: int,
+        previous: str | None, family: str, ttl: int, due_ms: int | None = None,
     ) -> bool:
         with self._lock:
+            if due_ms is not None:
+                marker = self.delivery_tombstone(family)
+                self._cleanup_if_expired(marker)
+                if int(time() * 1000) >= due_ms or marker in self._values:
+                    return False
             for key in (current, refresh, access):
                 self._cleanup_if_expired(key)
             active = self._values.get(current)
@@ -179,6 +193,18 @@ class MemoryStore(BaseStore):
                 self._sets[members].discard(previous)
             self._values[current] = StoredValue(family, datetime.now(UTC) + timedelta(seconds=ttl))
             return True
+
+    def revoke_delivery(
+        self, current: str, members: str, refresh: str, access: str, family: str, ttl: int,
+    ) -> None:
+        with self._lock:
+            self._values[self.delivery_tombstone(family)] = StoredValue("1", datetime.now(UTC) + timedelta(seconds=ttl))
+            if current in self._values and self._values[current].value == family:
+                del self._values[current]
+            self._values.pop(refresh, None)
+            self._values.pop(access, None)
+            if members in self._sets:
+                self._sets[members].discard(family)
 
     def sadd(self, key: str, value: str) -> None:
         with self._lock:
@@ -333,7 +359,23 @@ class RedisStore(BaseStore):
     end
     return 0
     """
+    _REVOKE_DELIVERY = """
+    redis.call('SET', KEYS[5], '1', 'EX', ARGV[2])
+    if redis.call('GET', KEYS[1]) == ARGV[1] then
+      redis.call('DEL', KEYS[1])
+    end
+    redis.call('DEL', KEYS[3], KEYS[4])
+    redis.call('SREM', KEYS[2], ARGV[1])
+    return 1
+    """
     _PUBLISH_FAMILY = """
+    if ARGV[4] ~= '' then
+      local clock = redis.call('TIME')
+      local ms = tonumber(clock[1]) * 1000 + math.floor(tonumber(clock[2]) / 1000)
+      if ms >= tonumber(ARGV[4]) or redis.call('EXISTS', KEYS[6]) == 1 then
+        return 0
+      end
+    end
     if (redis.call('GET', KEYS[1]) or '') ~= ARGV[1]
       or redis.call('EXISTS', KEYS[3], KEYS[4]) ~= 2
       or redis.call('SISMEMBER', KEYS[2], ARGV[2]) ~= 1 then
@@ -442,6 +484,7 @@ class RedisStore(BaseStore):
         self._finish_quota_script = self.client.register_script(self._FINISH_QUOTA_SCRIPT)
         self._delete_if_equal = self.client.register_script(self._DELETE_IF_EQUAL)
         self._publish_family = self.client.register_script(self._PUBLISH_FAMILY)
+        self._revoke_delivery = self.client.register_script(self._REVOKE_DELIVERY)
 
     def ping(self) -> None:
         self.client.ping()
@@ -468,10 +511,18 @@ class RedisStore(BaseStore):
 
     def publish_family(
         self, current: str, members: str, refresh: str, access: str, previous_refresh: str,
-        previous: str | None, family: str, ttl: int,
+        previous: str | None, family: str, ttl: int, due_ms: int | None = None,
     ) -> bool:
         keys = [self._key(k) for k in (current, members, refresh, access, previous_refresh)]
-        return bool(self._publish_family(keys=keys, args=[previous or "", family, ttl]))
+        if due_ms is not None:
+            keys.append(self._key(self.delivery_tombstone(family)))
+        return bool(self._publish_family(keys=keys, args=[previous or "", family, ttl, due_ms if due_ms is not None else ""]))
+
+    def revoke_delivery(
+        self, current: str, members: str, refresh: str, access: str, family: str, ttl: int,
+    ) -> None:
+        keys = [self._key(k) for k in (current, members, refresh, access, self.delivery_tombstone(family))]
+        self._revoke_delivery(keys=keys, args=[family, ttl])
 
     def sadd(self, key: str, value: str) -> None:
         self.client.sadd(self._key(key), value)

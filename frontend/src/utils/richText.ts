@@ -25,6 +25,7 @@ export interface InlineRichTextAsset {
 export interface RenderRichTextOptions {
   inlineAssets?: InlineRichTextAsset[]
   scrollTables?: boolean
+  displayedMaterialIds?: ReadonlySet<string>
 }
 
 function escapeHtml(value: string): string {
@@ -248,6 +249,13 @@ function protectInlineTokens(
     const index = inlineHtml.push(`<code>${escapeHtml(code)}</code>`) - 1
     return createInlinePlaceholder(index)
   })
+
+  // Fenced code, math and inline code have already been protected.
+  const displayed = options.displayedMaterialIds
+  if (displayed?.size) {
+    content = content.replace(/!\[[^\]\n]*\]\(asset:([A-Za-z0-9_-]+)\)/g,
+      (reference, id) => displayed.has(id) ? '' : reference)
+  }
 
   content = content.replace(/\[([^\]]+)\]\(([^)\s]+)\)/g, (match: string, label: string, href: string) => {
     const safeHref = sanitizeHref(href)
@@ -562,9 +570,7 @@ function renderMarkdownBlocks(text: string, mathHtml: string[], options: RenderR
 
 // The material panel already displays these authenticated images as blob URLs.
 export function renderMaterialText(content: string, images: { asset_id: string }[] = []): string {
-  const displayed = new Set(images.map(image => image.asset_id))
-  return renderRichText(content.replace(/!\[[^\]\n]*\]\(asset:([A-Za-z0-9_-]+)\)/g,
-    (reference, id) => displayed.has(id) ? '' : reference))
+  return renderRichText(content, { displayedMaterialIds: new Set(images.map(image => image.asset_id)) })
 }
 
 export function renderRichText(content: string, options: RenderRichTextOptions = {}): string {

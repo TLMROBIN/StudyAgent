@@ -107,6 +107,10 @@ export function generation() {
 }
 const NAV_OWNER = 'studyagent-nav-owner'
 
+export function navigationOwner(): string | null {
+  try { return sessionStorage.getItem(NAV_OWNER) } catch { return null }
+}
+
 // Only an authenticated profile establishes the owner of this tab's stack.
 export function confirmNavigationOwner(userId: number) {
   try {
@@ -118,7 +122,9 @@ export function confirmNavigationOwner(userId: number) {
 
 export function newGeneration(reason: 'login' | 'switch' | 'logout' = 'login') {
   const bytes = crypto.getRandomValues(new Uint8Array(16))
-  const id = Array.from(bytes, b => b.toString(16).padStart(2, '0')).join('')
+  // Other tabs must not authenticate a logout with the still-valid old
+  // bearer while the logout request is in flight.
+  const id = (reason === 'login' ? '' : reason + ':') + Array.from(bytes, b => b.toString(16).padStart(2, '0')).join('')
   localStorage.setItem(GENERATION_KEY, id)
   if (reason !== 'login') {
     try {

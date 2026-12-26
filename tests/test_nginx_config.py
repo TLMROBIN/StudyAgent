@@ -22,3 +22,12 @@ def test_nginx_limits_stream_connections_per_real_client_behind_school_gateway()
         "limit_conn_zone $binary_remote_addr zone=perip:10m;",
     )
     assert "limit_conn perip 2;" in config
+
+
+def test_integration_proxy_preserves_public_authority_including_port() -> None:
+    config = Path("nginx/nginx.conf").read_text(encoding="utf-8")
+    mapping = config.split("map $uri $studyagent_api_host {", 1)[1].split("}", 1)[0]
+    assert "default $host;" in mapping
+    assert "~^/api/(integration/v1|chat/hints)/ $http_host;" in mapping
+    api = config.split("location /api/ {", 1)[1].split("}", 1)[0]
+    assert "proxy_set_header Host $studyagent_api_host;" in api

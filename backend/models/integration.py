@@ -30,6 +30,15 @@ def migrate(engine):
                     "SELECT sql FROM sqlite_master WHERE type=? AND name=?", (kind.lower(), name)
                 ).scalar()
                 expected = stmt.replace(" IF NOT EXISTS", "")
+                if name == "integration_family_cleanup" and actual:
+                    # Only the exact pre-state-machine schema is upgradable. Existing
+                    # reservations stay pending, including those awaiting a retry.
+                    previous, column = re.split(r",\s+(?=state TEXT )", expected[:-1], maxsplit=1)
+                    if " ".join(actual.split()) == " ".join((previous + ")").split()):
+                        sql("ALTER TABLE integration_family_cleanup ADD COLUMN " + column)
+                        actual = sql(
+                            "SELECT sql FROM sqlite_master WHERE type='table' AND name=?", (name,)
+                        ).scalar()
                 if not actual or " ".join(actual.split()) != " ".join(expected.split()):
                     raise RuntimeError(f"Incompatible integration schema: {name}")
                 count += kind == "TABLE"

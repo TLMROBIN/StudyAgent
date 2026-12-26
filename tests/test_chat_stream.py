@@ -2915,8 +2915,11 @@ def test_physics_practice_request_streams_question_bank_assets(monkeypatch):
         assert assistant is not None
         assert assistant.assets[0]["asset_id"] == "image-force-001"
 
-        conversation = chat_router.get_conversation(assistant.conversation_id, session, current_user)
-        assert conversation.messages[-1].assets[0].asset_id == "image-force-001"
+        # History is a separate request. The streaming Session can still hold
+        # the conversation's pre-reply messages when expire_on_commit is off.
+        with session_factory() as history_session:
+            conversation = chat_router.get_conversation(assistant.conversation_id, history_session, current_user)
+            assert conversation.messages[-1].assets[0].asset_id == "image-force-001"
     finally:
         session.close()
 

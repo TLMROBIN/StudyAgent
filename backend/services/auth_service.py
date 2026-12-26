@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
+from time import time
 from uuid import uuid4
 
 from sqlalchemy import select
@@ -86,7 +87,7 @@ class AuthService:
     def issue_token_pair(
         self, user: User, *, family_id: str | None = None, integration_auth=None,
         integration_sub=None, integration_authority=None,
-        prepare_delivery: Callable[[str], None] | None = None,
+        prepare_delivery: Callable[[str], int] | None = None,
     ) -> dict[str, str | int | bool]:
         family_id = family_id or str(uuid4())
         current = self._current_family_key(user.id)
@@ -99,21 +100,24 @@ class AuthService:
         access_token, access_jti = create_access_token(user.username, user.role.value, family_id, bindings=bindings)
         refresh_token, refresh_jti = create_refresh_token(user.username, user.role.value, family_id, bindings=bindings)
 
-        refresh_ttl = self.settings.refresh_token_expire_days * 24 * 60 * 60
+        refresh_ttl = self.refresh_ttl
         refresh = self._refresh_key(user.id, family_id)
         access = self._access_subject_key(access_jti)
         members = self._user_families_key(user.id)
-        if prepare_delivery:
-            prepare_delivery(access_jti)
+        due_ms = prepare_delivery(access_jti) if prepare_delivery else None
         try:
             # Only the final CAS makes these staged records current. A login
             # completed during staging wins over this stale publisher.
             store.set(refresh, refresh_jti, ttl_seconds=refresh_ttl)
             store.sadd(members, family_id)
             store.set(access, user.username, ttl_seconds=self.settings.access_token_expire_minutes * 60)
+            if prepare_delivery and (
+                not due_ms or int(time() * 1000) >= due_ms or store.get(store.delivery_tombstone(family_id)) is not None
+            ):
+                raise RuntimeError("Handoff reservation expired or revoked")
             if not store.publish_family(
                 current, members, refresh, access, self._refresh_key(user.id, previous or ""),
-                previous, family_id, refresh_ttl,
+                previous, family_id, refresh_ttl, due_ms,
             ):
                 raise RuntimeError("Login superseded or incomplete")
         except Exception:
@@ -159,7 +163,7 @@ class AuthService:
             return None, None
         next_access_token, next_access_jti = create_access_token(user.username, user.role.value, family_id, bindings=bindings)
         next_refresh_token, next_refresh_jti = create_refresh_token(user.username, user.role.value, family_id, bindings=bindings)
-        refresh_ttl = self.settings.refresh_token_expire_days * 24 * 60 * 60
+        refresh_ttl = self.refresh_ttl
         store.set(self._refresh_key(user.id, family_id), next_refresh_jti, ttl_seconds=refresh_ttl)
         store.set(self._access_subject_key(next_access_jti), user.username, ttl_seconds=self.settings.access_token_expire_minutes * 60)
         return user, {
@@ -168,6 +172,17 @@ class AuthService:
             "expires_in_seconds": self.settings.access_token_expire_minutes * 60,
             "must_change_password": user.must_change_password,
         }
+
+    @property
+    def refresh_ttl(self) -> int:
+        return self.settings.refresh_token_expire_days * 24 * 60 * 60
+
+    def revoke_delivery(self, user_id: int, family: str, access_jti: str) -> None:
+        store.revoke_delivery(
+            self._current_family_key(user_id), self._user_families_key(user_id),
+            self._refresh_key(user_id, family), self._access_subject_key(access_jti),
+            family, self.refresh_ttl,
+        )
 
     def revoke_family(self, user_id: int, family_id: str, *, access_jti: str | None = None) -> None:
         store.delete_if_equal(self._current_family_key(user_id), family_id)
@@ -192,13 +207,23 @@ class AuthService:
 
     def is_active_session(self, db: Session, user_id: int, payload: dict) -> bool:
         family = payload.get("family_id", "")
-        # A Redis publish may have succeeded even if its acknowledgement was
-        # lost. Neither token is usable until SQLite confirms delivery readiness.
-        if payload.get("handoff_delivery") and one(
-            db, "SELECT 1 FROM integration_family_cleanup WHERE family_id=:f", f=family,
-        ):
+        if "handoff_delivery" not in payload:
+            return self.is_current_family(user_id, family)
+        # Absence (including a swept or lost row) is never proof of delivery.
+        try:
+            return bool(
+                payload["handoff_delivery"] is True
+                and one(
+                    db, """SELECT 1 FROM integration_family_cleanup
+                    WHERE family_id=:f AND user_id=:u AND store_scope=:scope AND state='confirmed'""",
+                    f=family, u=user_id, scope=self.family_store_scope(),
+                )
+                and store.get(store.delivery_tombstone(family)) is None
+                and self.is_current_family(user_id, family)
+            )
+        except Exception:
+            # Neither a store outage nor an unavailable database authorizes a token.
             return False
-        return self.is_current_family(user_id, family)
 
     def revoke_access_token(self, access_jti: str, ttl_seconds: int) -> None:
         store.set(self._blacklist_key(access_jti), "1", ttl_seconds=ttl_seconds)

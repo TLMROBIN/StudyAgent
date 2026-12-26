@@ -390,6 +390,14 @@ def frame(db, n):
     return b, parse(b["result_json"])["path"], b["nav_expires_ms"], False
 
 
+def check_parent(db, parent, owner, target, *, allowlist=True):
+    # A previous consumption may have landed on this same conversation. It
+    # remains a return frame even when a later ticket replaced its context.
+    item, where, _, outbound = frame(db, parent)
+    require(not outbound and item["user_key"] == owner and where == target.split("#")[0], "not_found")
+    check_frozen(db, item, allowlist=allowlist)
+
+
 def new_flow(db, request, response, target_path, *, row=None, back_id=None, nav_id=None, expiry=None):
     target, _, _ = path(target_path)
     require(target == STUDENT, "invalid_field")
@@ -558,31 +566,42 @@ def _validate_consumption(db, h, body):
     return row, check_frozen(db, row)
 
 
-def _cleanup_family(db, family):
-    row = one(
-        db, "SELECT * FROM integration_family_cleanup WHERE family_id=:f AND store_scope=:scope",
-        f=family, scope=auth_service.family_store_scope(),
-    )
-    if not row:
-        return
-    db.commit()
-    # Idempotent, including after a lost Redis response. No SQLite writer is
-    # held across store calls and no ticket, proof or token is needed to retry.
-    auth_service.revoke_family(row["user_id"], family, access_jti=row["access_jti"])
+def _revoke_delivery(db, family, uid, access_jti, scope):
+    # Use the reservation we already have. In particular, never require another
+    # SQLite read or write before attempting compensation after a failed commit.
+    try:
+        auth_service.revoke_delivery(uid, family, access_jti)
+    except Exception:
+        with immediate(db):
+            execute(
+                db, """UPDATE integration_family_cleanup SET due_ms=0
+                WHERE family_id=:f AND store_scope=:scope AND state='pending'""",
+                f=family, scope=scope,
+            )
+        raise
     with immediate(db):
-        execute(db, "DELETE FROM integration_family_cleanup WHERE family_id=:f", f=family)
+        execute(
+            db, """UPDATE integration_family_cleanup SET state='revoked', due_ms=:until
+            WHERE family_id=:f AND store_scope=:scope""",
+            f=family, scope=scope, until=now() + auth_service.refresh_ttl * 1000,
+        )
 
 
 def retry_family_cleanup(db):
-    due = execute(
-        db, """SELECT family_id FROM integration_family_cleanup
-        WHERE store_scope=:scope AND due_ms<=:t ORDER BY due_ms LIMIT 16""",
-        scope=auth_service.family_store_scope(), t=now(),
-    ).scalars().all()
-    db.commit()
-    for family in due:
+    scope = auth_service.family_store_scope()
+    # Claim expired rows against the same deadline as confirmation. Never hold
+    # a SQLite write lock across a store call. A crash leaves a retryable row.
+    with immediate(db):
+        due = execute(
+            db, """UPDATE integration_family_cleanup SET due_ms=0 WHERE family_id IN (
+            SELECT family_id FROM integration_family_cleanup
+            WHERE store_scope=:scope AND state='pending' AND due_ms<=:t ORDER BY due_ms LIMIT 16)
+            RETURNING family_id,user_id,access_jti""",
+            scope=scope, t=now(),
+        ).all()
+    for family, uid, access_jti in due:
         try:
-            _cleanup_family(db, family)
+            _revoke_delivery(db, family, uid, access_jti, scope)
         except Exception:
             db.rollback()
             logger.warning("Handoff family cleanup deferred")
@@ -591,17 +610,20 @@ def retry_family_cleanup(db):
 
 def _issue_delivery(db, user, external_id):
     family = str(uuid4())
-    pending = dict(f=family, u=user.id, scope=auth_service.family_store_scope())
+    uid, scope = user.id, auth_service.family_store_scope()
+    access_jti = None
 
-    def prepare(access_jti):
-        # If the process dies during issuance, the regular sweep reclaims the
-        # family after this reservation expires. Store writes start after commit.
-        pending["j"] = access_jti
+    def prepare(jti):
+        nonlocal access_jti
+        access_jti = jti
+        due = now() + 120000
         with immediate(db):
             execute(
-                db, "INSERT INTO integration_family_cleanup VALUES(:f,:u,:j,:scope,:due)",
-                **pending, due=now() + 120000,
+                db, """INSERT INTO integration_family_cleanup
+                (family_id,user_id,access_jti,store_scope,due_ms) VALUES(:f,:u,:j,:scope,:due)""",
+                f=family, u=uid, j=jti, scope=scope, due=due,
             )
+        return due
 
     try:
         tokens = auth_service.issue_token_pair(
@@ -609,22 +631,18 @@ def _issue_delivery(db, user, external_id):
         )
         delivery = validate("Delivery", dict(app=APP, **tokens))
         with immediate(db):
-            released = execute(
-                db, "DELETE FROM integration_family_cleanup WHERE family_id=:f AND due_ms>:t", f=family, t=now()
+            t = now()
+            confirmed = execute(
+                db, """UPDATE integration_family_cleanup SET state='confirmed', due_ms=:until
+                WHERE family_id=:f AND store_scope=:scope AND state='pending' AND due_ms>:t""",
+                f=family, scope=scope, t=t, until=t + auth_service.refresh_ttl * 1000,
             )
-            require(released.rowcount == 1, "login_required")
+            require(confirmed.rowcount == 1, "login_required")
         return delivery
     except Exception:
-        db.rollback()
-        if "j" in pending:
+        if access_jti:
             try:
-                # Re-register even if the lease expired during a delayed write.
-                with immediate(db):
-                    execute(
-                        db, """INSERT INTO integration_family_cleanup VALUES(:f,:u,:j,:scope,0)
-                        ON CONFLICT(family_id) DO UPDATE SET due_ms=0""", **pending,
-                    )
-                _cleanup_family(db, family)
+                _revoke_delivery(db, family, uid, access_jti, scope)
             except Exception:
                 db.rollback()
                 logger.warning("Handoff family cleanup deferred")
@@ -669,7 +687,7 @@ async def consume(db, request, response, uid, claims, token, body):
     await wire.call(row["source_app"], "contexts/check", check_data(create), "Checked")
     # Family state can use Redis. Never wait for that store under SQLite’s write lock.
     if same:
-        require(auth_service.is_current_family(uid, claims["family_id"]), "login_required")
+        require(auth_service.is_active_session(db, uid, claims), "login_required")
     with immediate(db):
         locked, user = _validate_consumption(db, h, body)
         require(locked["consumed_ms"] is None and locked["body_hash"] == row["body_hash"], "handoff_used")
@@ -733,13 +751,16 @@ async def open_link(db, request, response, uid, claims, body):
     c = cookies(request)
     epoch = c.get(EPOCH)
     can_prove = bool(epoch and bridge(request) and identity["integration_auth"] == "campus")
-    require(auth_service.is_current_family(uid, claims["family_id"]), "login_required")
+    require(auth_service.is_active_session(db, uid, claims), "login_required")
     with immediate(db):
         require(source(db, uid, ref)[0], "subject_denied")
         require(
             identity == session_identity(db, uid, claims),
             "identity_mismatch",
         )
+        parent = body.get("parent_id")
+        if parent:
+            check_parent(db, parent, u, body["return_to"])
         old = one(db, query, u=u, rid=rid)
         if old:
             require(old["input_hash"] == digest, "idempotency_conflict")
@@ -751,13 +772,6 @@ async def open_link(db, request, response, uid, claims, body):
                 "identity_mismatch",
             )
         else:
-            parent = body.get("parent_id")
-            if parent:
-                item, where, _, out = frame(db, parent)
-                require(
-                    not out and item["user_key"] == u and where == body["return_to"].split("#")[0], "not_found"
-                )
-                check_frozen(db, item)
             t = now()
             nav = str(uuid4())
             proof_hash = epoch_hash = expires = None

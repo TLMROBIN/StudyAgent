@@ -34,10 +34,12 @@ CREATE TABLE IF NOT EXISTS integration_flow(
  expires_ms BIGINT NOT NULL, used_ms BIGINT, UNIQUE(browser_hash,target_hash));
 CREATE INDEX IF NOT EXISTS idx_flow_expiry ON integration_flow(expires_ms);
 CREATE INDEX IF NOT EXISTS idx_ticket_expiry ON integration_handoff(expires_ms);
--- Outlives ticket retention if the session store is unavailable.
+-- Pending due_ms is the publication deadline. Terminal due_ms is the earliest
+-- deletion time, after the entire refresh lifetime. Missing rows never authorize.
 CREATE TABLE IF NOT EXISTS integration_family_cleanup(
  family_id TEXT PRIMARY KEY NOT NULL, user_id INTEGER NOT NULL,
- access_jti TEXT NOT NULL, store_scope TEXT NOT NULL, due_ms BIGINT NOT NULL);
+ access_jti TEXT NOT NULL, store_scope TEXT NOT NULL, due_ms BIGINT NOT NULL,
+ state TEXT NOT NULL DEFAULT 'pending' CHECK(state IN ('pending','confirmed','revoked')));
 CREATE INDEX IF NOT EXISTS idx_family_cleanup_due ON integration_family_cleanup(store_scope,due_ms);
 -- A2
 CREATE TABLE IF NOT EXISTS integration_oidc_binding(

@@ -2978,7 +2978,7 @@ onMounted(async () => {
             <div v-html="renderMaterialText(material.stem_md, material.images)"></div>
             <img v-for="(url,i) in pictures" :key="url" :src="url" :alt="'题图 ' + (i+1)">
             <div v-if="material.child_md" v-html="renderMaterialText(material.child_md, material.images)"></div>
-            <div v-for="o in material.options" :key="o.key" v-html="renderRichText(o.key + '．' + o.markdown)"></div>
+            <div v-for="o in material.options" :key="o.key" v-html="renderMaterialText(o.key + '．' + o.markdown, material.images)"></div>
             <p v-if="material.attempt?.answer">我的作答　{{ material.attempt.answer }}</p>
           </template>
           <template v-else>

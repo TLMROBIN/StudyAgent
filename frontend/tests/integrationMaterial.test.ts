@@ -9,3 +9,13 @@ assert.equal(renderMaterialText(child, images), renderRichText('（1）比较 $F
 assert.match(renderMaterialText(child, images), /class="katex/)
 assert.equal(renderMaterialText(stem, []), renderRichText(stem))
 assert.equal(renderMaterialText('![其他](asset:car-10)', images), renderRichText('![其他](asset:car-10)'))
+
+const car = [{ asset_id: 'car' }]
+const ref = '![题图](asset:car)'
+assert.equal(renderMaterialText('A．' + ref, car), renderRichText('A．'))
+for (const literal of ['`' + ref + '`', '```md\n' + ref + '\n```', '$' + ref + '$']) {
+  assert.equal(renderMaterialText(literal + '\nB．' + ref, car), renderRichText(literal + '\nB．'))
+}
+const unsafe = 'C．<img src=x onerror=alert(1)>![其他](asset:car2)'
+assert.equal(renderMaterialText(unsafe + ref, car), renderRichText(unsafe))
+assert.doesNotMatch(renderMaterialText(unsafe + ref, car), /<img|href="asset:/)

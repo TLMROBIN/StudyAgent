@@ -179,6 +179,22 @@ def test_migration(tmp_path, prior):
     engine.dispose()
 
 
+def test_delivery_migration_preserves_existing_pending_rows(tmp_path):
+    engine = create_engine("sqlite:///" + str(tmp_path / "prior.db"))
+    with engine.begin() as conn:
+        conn.exec_driver_sql("""CREATE TABLE integration_family_cleanup(
+            family_id TEXT PRIMARY KEY NOT NULL, user_id INTEGER NOT NULL,
+            access_jti TEXT NOT NULL, store_scope TEXT NOT NULL, due_ms BIGINT NOT NULL)""")
+        conn.exec_driver_sql("INSERT INTO integration_family_cleanup VALUES('f',1,'j','memory:',7)")
+    for _ in range(2):
+        migrate(engine)
+        with engine.connect() as conn:
+            assert conn.exec_driver_sql("SELECT * FROM integration_family_cleanup").one() == (
+                "f", 1, "j", "memory:", 7, "pending",
+            )
+    engine.dispose()
+
+
 def test_migration_aborts_on_drift(tmp_path):
     e = create_engine("sqlite:///" + str(tmp_path / "bad.db"))
     with e.begin() as c:
@@ -381,6 +397,8 @@ def test_exchange_replay_public_and_recheck(lab, es, monkeypatch):
     refreshed = c.post("/api/auth/refresh", json={"refresh_token": tokens["refresh_token"]})
     assert refreshed.status_code == 200
     assert decode_token(refreshed.json()["access_token"])["integration_sub"] == "ext1"
+    for kind in ("access_token", "refresh_token"):
+        assert decode_token(refreshed.json()[kind])["handoff_delivery"] is True
     with Session() as db:
         assert db.query(Conversation).count() == 1
         row = one(db, "SELECT * FROM integration_handoff")
@@ -432,6 +450,55 @@ def test_plain_http_reads_require_trusted_entry_fixed_header_and_owner(lab):
         other = auth_service.issue_token_pair(db.get(User, 2), **login_claims("campus", "ext2"))
     for path in (nav, context):
         assert c.get(path, headers=dict(gateway, Authorization="Bearer " + other["access_token"])).status_code == 404
+
+    with Session() as db:
+        auth_service.issue_token_pair(db.get(User, 1))
+    for path in (config, nav, context):
+        assert c.get(path, headers=gateway).status_code == 401
+
+
+@pytest.mark.parametrize("method,op", [("GET", "config"), ("POST", "open"), ("PUT", "preference")])
+def test_browser_origin_matrix(lab, monkeypatch, method, op):
+    c, _, _ = lab
+    token = exchange(lab)[2]["session"]["access_token"]
+    app = [("X-Campus-Request", "1"), ("X-StudyAgent-Entry", "gateway"), ("Authorization", "Bearer " + token)]
+    origin = ("Origin", ORIGIN)
+    site = ("Sec-Fetch-Site", "same-origin")
+
+    async def opened(*args):
+        return {"ok": True}
+
+    monkeypatch.setattr(service, "open_link", opened)
+    payload = {"open": dict(CASES)["Open"], "preference": {"auto_expand": True}}.get(op)
+
+    def check(headers, allowed=False):
+        result = c.request(method, V1 + "/" + op, headers=headers, json=payload)
+        if allowed:
+            assert result.status_code == 200, result.text
+        else:
+            assert (result.status_code, result.json()["error"]) == (403, "origin_denied")
+
+    check(app, method == "GET")
+    check([*app, site], method == "GET")
+    check([*app, origin], True)
+    check([*app, origin, site], True)
+    check([*app, ("Origin", "https://other.invalid")])
+    check([*app, origin, origin])
+    check([*app, origin, site, site])
+    check([*app, origin, app[0]])
+    check([*app[1:], origin])
+    for value in ("cross-site", "same-site", "none", "", "same-origin, same-origin"):
+        conflict = ("Sec-Fetch-Site", value)
+        check([*app, conflict])
+        check([*app, origin, conflict])
+        check([*app, origin, site, conflict])
+    if method == "GET":
+        for host in ("other.invalid:18080", "127.0.0.1", "127.0.0.1:18081"):
+            check([*app, ("Host", host)])
+    else:
+        direct = "http://127.0.0.1:18081"
+        monkeypatch.setenv("INTEGRATION_DIRECT_ORIGIN", direct)
+        check([app[0], app[2], ("X-StudyAgent-Entry", "direct"), ("Origin", direct)])
 
 
 def test_expiry_and_failure_after_commit(lab, monkeypatch):
@@ -527,10 +594,10 @@ def test_failed_delivery_quarantines_family_and_retries_only_cleanup(lab, monkey
             self.checkpoint("lost_ack")
             return published
 
-        def delete_if_equal(self, key, expected):
+        def revoke_delivery(self, *args):
             if self.failing:
                 raise OSError("cleanup unavailable")
-            super().delete_if_equal(key, expected)
+            super().revoke_delivery(*args)
 
     store = make_store(UnreliableStore)
     monkeypatch.setattr("backend.services.auth_service.store", store)
@@ -557,7 +624,7 @@ def test_failed_delivery_quarantines_family_and_retries_only_cleanup(lab, monkey
     assert consume(c, a, created).status_code == 401
     asyncio.run(receipts.deliver())
     with Session() as db:
-        assert not one(db, "SELECT * FROM integration_family_cleanup")
+        assert one(db, "SELECT state FROM integration_family_cleanup")["state"] == "revoked"
         assert db.query(Conversation).count() == 1
     assert store.get(auth_service._refresh_key(1, family)) is None
     assert store.get(auth_service._access_subject_key(failure["access_jti"])) is None
@@ -589,9 +656,9 @@ def test_new_login_during_staging_wins_and_expired_reservation_is_reclaimed(lab,
     assert auth_service.is_current_family(1, winner)
     assert store.smembers(auth_service._user_families_key(1)) == {winner}
     with Session.begin() as db:
-        assert not one(db, "SELECT * FROM integration_family_cleanup")
+        assert one(db, "SELECT state FROM integration_family_cleanup")["state"] == "revoked"
         execute(
-            db, "INSERT INTO integration_family_cleanup VALUES('abandoned',1,'unused',:scope,:d)",
+            db, "INSERT INTO integration_family_cleanup VALUES('abandoned',1,'unused',:scope,:d,'pending')",
             scope=auth_service.family_store_scope(), d=w.now() + 120000,
         )
     store.set(auth_service._refresh_key(1, "abandoned"), "old")
@@ -601,6 +668,167 @@ def test_new_login_during_staging_wins_and_expired_reservation_is_reclaimed(lab,
     asyncio.run(receipts.deliver())
     assert store.get(auth_service._refresh_key(1, "abandoned")) is None
     assert auth_service.is_current_family(1, winner)
+
+
+@pytest.mark.parametrize("outage", ["none", "db", "both"])
+def test_sweep_before_first_write_fences_late_publisher(lab, monkeypatch, delivery_store, outage):
+    c, Session, _ = lab
+    backend, make_store = delivery_store
+    store = make_store(backend)
+    monkeypatch.setattr(auth_module, "store", store)
+    ticket = create()
+    created = send(c, ticket).json()
+    reserved = {}
+    original_set = store.set
+    original_publish = store.publish_family
+    published = []
+
+    def record(*args):
+        result = original_publish(*args)
+        published.append(result)
+        return result
+
+    def pause(key, value, ttl_seconds=None):
+        if not reserved:
+            with Session() as other:
+                row = one(other, "SELECT * FROM integration_family_cleanup")
+                reserved.update(row)
+                assert row["state"] == "pending" and key == auth_service._refresh_key(1, row["family_id"])
+                monkeypatch.setattr(service, "now", lambda: w.now() + 121000)
+                service.retry_family_cleanup(other)
+                assert one(other, "SELECT state FROM integration_family_cleanup")["state"] == "revoked"
+                assert store.get(store.delivery_tombstone(row["family_id"])) == "1"
+            # Even if the late publisher can no longer reach SQLite or perform
+            # compensation, the sweep already fenced its family in the store.
+            if outage != "none":
+                def unavailable(*args, **kwargs):
+                    raise OSError("offline")
+
+                patch.setattr(service, "immediate", unavailable)
+                if outage == "both":
+                    patch.setattr(store, "revoke_delivery", unavailable)
+        original_set(key, value, ttl_seconds)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(store, "set", pause)
+        patch.setattr(store, "publish_family", record)
+        assert consume(c, ticket, created).status_code == 401
+    family = reserved["family_id"]
+    asyncio.run(receipts.deliver())
+    assert not any(published)
+    assert not auth_service.is_current_family(1, family)
+    with Session() as db:
+        assert not auth_service.is_active_session(db, 1, {"family_id": family, "handoff_delivery": True})
+        assert one(db, "SELECT state FROM integration_family_cleanup")["state"] == "revoked"
+        assert one(db, "SELECT proof_hash,epoch_hash,payload_json FROM integration_handoff") == {
+            "proof_hash": None, "epoch_hash": None, "payload_json": None,
+        }
+
+
+@pytest.mark.parametrize("store_down", [False, True])
+def test_db_unavailable_after_publish_never_authorizes_pending_tokens(lab, monkeypatch, delivery_store, store_down):
+    c, Session, _ = lab
+    backend, make_store = delivery_store
+    store = make_store(backend)
+    monkeypatch.setattr(auth_module, "store", store)
+    ticket = create()
+    created = send(c, ticket).json()
+    original_publish = store.publish_family
+    published = []
+    attempts = []
+    original_revoke = store.revoke_delivery
+
+    def unavailable(*args, **kwargs):
+        raise OSError("no SQLite writer")
+
+    def revoke(*args):
+        attempts.append(args)
+        if store_down:
+            raise OSError("store also unavailable")
+        original_revoke(*args)
+
+    def publish(*args):
+        assert original_publish(*args)
+        with Session() as other:
+            row = one(other, "SELECT * FROM integration_family_cleanup")
+            family = row["family_id"]
+            assert auth_service.is_current_family(1, family)
+            assert not auth_service.is_active_session(other, 1, {"family_id": family, "handoff_delivery": True})
+            published.append(row)
+        patch.setattr(service, "immediate", unavailable)
+        return True
+
+    with monkeypatch.context() as patch:
+        patch.setattr(store, "publish_family", publish)
+        patch.setattr(store, "revoke_delivery", revoke)
+        assert consume(c, ticket, created).status_code == 401
+    assert len(attempts) == len(published) == 1
+    family = published[0]["family_id"]
+    assert auth_service.is_current_family(1, family) == store_down
+    assert bool(store.get(store.delivery_tombstone(family))) != store_down
+    with Session() as db:
+        assert not auth_service.is_active_session(db, 1, {"family_id": family, "handoff_delivery": True})
+        assert one(db, "SELECT state FROM integration_family_cleanup")["state"] == "pending"
+        newer = auth_service.issue_token_pair(db.get(User, 1))
+    monkeypatch.setattr(service, "now", lambda: w.now() + 121000)
+    asyncio.run(receipts.deliver())
+    with Session() as db:
+        assert one(db, "SELECT state FROM integration_family_cleanup")["state"] == "revoked"
+        assert auth_service.is_active_session(db, 1, decode_token(newer["access_token"]))
+        assert not auth_service.is_active_session(db, 1, {"family_id": family, "handoff_delivery": True})
+    assert store.get(store.delivery_tombstone(family)) == "1"
+    assert consume(c, ticket, created).status_code == 401
+
+
+def test_delivery_store_checks_deadline_and_tombstone_inside_cas(delivery_store):
+    backend, make_store = delivery_store
+    store = make_store(backend)
+    family = str(uuid4())
+    current, members, refresh, access = "current", "members", "refresh", "access"
+    args = (current, members, refresh, access, "old-refresh", None, family, 60)
+
+    def stage():
+        store.set(refresh, "jti")
+        store.set(access, "user")
+        store.sadd(members, family)
+
+    stage()
+    assert not store.publish_family(*args, w.now() - 1000)
+    assert store.get(current) is None
+    store.revoke_delivery(current, members, refresh, access, family, auth_service.refresh_ttl)
+    assert store.get(refresh) is store.get(access) is None
+    assert not store.smembers(members)
+    marker = store.delivery_tombstone(family)
+    if store.is_distributed:
+        remaining = store.client.ttl(store._key(marker))
+    else:
+        expiry = store._values[marker].expires_at
+        remaining = expiry.timestamp() - w.now() / 1000
+    assert remaining >= auth_service.refresh_ttl - 2
+    stage()
+    assert not store.publish_family(*args, w.now() + 120000)
+    assert store.get(current) is None
+
+
+@pytest.mark.parametrize("failure", ["missing", "revoked", "tombstone"])
+def test_delivery_access_and_refresh_need_positive_confirmation(lab, monkeypatch, delivery_store, failure):
+    c, Session, _ = lab
+    backend, make_store = delivery_store
+    store = make_store(backend)
+    monkeypatch.setattr(auth_module, "store", store)
+    tokens = exchange(lab)[2]["session"]
+    claims = decode_token(tokens["access_token"])
+    with Session.begin() as db:
+        assert auth_service.is_active_session(db, 1, claims)
+        if failure == "missing":
+            execute(db, "DELETE FROM integration_family_cleanup")
+        elif failure == "revoked":
+            execute(db, "UPDATE integration_family_cleanup SET state='revoked'")
+        else:
+            store.set(store.delivery_tombstone(claims["family_id"]), "1")
+    assert auth_service.is_current_family(1, claims["family_id"])
+    assert c.get("/api/auth/me", headers={"Authorization": "Bearer " + tokens["access_token"]}).status_code == 401
+    assert c.post("/api/auth/refresh", json={"refresh_token": tokens["refresh_token"]}).status_code == 401
 
 
 @pytest.mark.parametrize("age,status", [(119999, 200), (120000, 401), (299999, 401), (300000, 410)])
@@ -981,6 +1209,72 @@ def test_real_chroma_two_collections(tmp_path, monkeypatch):
         page["next_after"] = 2
         search.apply_page(kind, page, 1)
         assert search.candidates(*query) == []
+
+
+def test_reused_chat_returns_to_its_consumed_parent_not_latest_context(lab, monkeypatch):
+    client, Session, _ = lab
+    with Session.begin() as db:
+        db.add(Conversation(id=6, subject="物理", student_id=1))
+    w1 = create()
+    w1["source"].update(kind="wrong", wrong_id="w1")
+    w1["return_to"] = "/physics/app?practice=w1"
+    landing = consume(client, w1, send(client, w1).json()).json()
+    assert landing["path"] == w.STUDENT + "?c=7"
+    token = landing["session"]["access_token"]
+    headers = dict(BROWSER, Authorization="Bearer " + token)
+    with Session.begin() as db:
+        for role, message in [(MessageRole.USER, "如何分析加速度？"), (MessageRole.ASSISTANT, "先选哪个物体？")]:
+            db.add(Message(role=role, content=message, turn_index=1, conversation_id=7))
+
+    target = CASES[2][1]["target"]
+    remote_check = w.call
+
+    async def remote(peer, op, body, result):
+        if op == "contexts/check":
+            return await remote_check(peer, op, body, result)
+        return dict(handoff_id=PROOF, expires_at=json.loads(body)["issued_ms"] + 300000)
+
+    async def recommend(*args):
+        return dict(questions=dict(CASES)["Cards"]["questions"], animations=[target])
+
+    monkeypatch.setattr(w, "call", remote)
+    monkeypatch.setattr(search, "recommend", recommend)
+
+    def visit(parent, destination=target):
+        return client.post(V1 + "/open", headers=headers, json=dict(
+            request_id=str(uuid4()), source=dict(kind="chat", conversation_id=7, message_id=2),
+            return_to=w.STUDENT + "?c=7#msg-2", target=destination, parent_id=parent,
+        ))
+
+    n1 = w1["nav_id"]
+    n2 = visit(n1, CASES[1][1]["target"]).json()["nav_id"]
+    t2 = create()
+    t2["source"].update(kind="trial", trial_id="t2")
+    t2["return_to"] = "/physics/app?trial=t2"
+    assert consume(client, t2, send(client, t2).json(), token=token).json()["path"] == landing["path"]
+    ctx = client.get(V1 + "/conversations/7/context", headers=headers)
+    assert ctx.headers["etag"] == '"' + t2["nav_id"] + '"'
+    for parent in (n1, None):
+        result = visit(parent)
+        assert result.status_code == 200, result.text
+        back = client.get(V1 + "/navigation/" + result.json()["nav_id"], headers=headers)
+        assert back.json()["return_to"] == landing["path"] + "#msg-2"
+        if parent:
+            assert back.headers["Link"] == "<" + V1 + "/navigation/" + n1 + '>; rel="up"'
+            assert client.get(V1 + "/navigation/" + n1, headers=headers).json()["return_to"] == w1["return_to"]
+        else:
+            assert "Link" not in back.headers
+    assert visit(n2).status_code == 404  # Outbound, not consumed.
+    unconsumed = create()
+    assert send(client, unconsumed).status_code == 200
+    assert visit(unconsumed["nav_id"]).status_code == 404
+    with Session.begin() as db:
+        execute(db, "UPDATE integration_handoff SET user_key='other' WHERE nav_id=:n", n=n1)
+    assert visit(n1).status_code == 404
+    with Session.begin() as db:
+        execute(db, "UPDATE integration_handoff SET user_key=:u,nav_expires_ms=0 WHERE nav_id=:n",
+                u=service.user_key(1), n=n1)
+    assert visit(n1).json()["error"] == "flow_expired"
 
 
 def test_reuse_and_stale_generation(lab, monkeypatch):

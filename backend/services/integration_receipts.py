@@ -202,6 +202,10 @@ def correct(db, event, revision, *, sample_id):
 def cleanup(db):
     t = now()
     with immediate(db):
+        execute(
+            db, "DELETE FROM integration_family_cleanup WHERE state IN ('confirmed','revoked') AND due_ms<=:t",
+            t=t,
+        )
         for table in ("nonce", "flow"):
             execute(db, f"DELETE FROM integration_{table} WHERE expires_ms<=:t", t=t)
         execute(db, "DELETE FROM integration_clock WHERE server_ms<=:t", t=t - 86400000)

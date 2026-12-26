@@ -130,3 +130,111 @@ test('first login and same-owner renewal retain navigation, account changes and 
   auth.newGeneration('logout')
   assert.deepEqual(frames(), [])
 })
+
+for (const retained of [true, false]) {
+  test('reused chat → ES9 → back recovers ' + (retained ? 'w1' : 'no parent') + ' without history.state', async () => {
+    setup(false)
+    const w1 = frame(1, 'hsp', '/physics/app?practice=w1')
+    const t2 = frame(3, 'hsp', '/physics/app?trial=t2')
+    const prefix = retained ? [w1] : []
+    const expected = retained ? w1.nav_id : null
+    const button = retained ? w1.path + '&back_id=' + w1.nav_id : ''
+    const dest = chat + '#msg-8'
+    saveFrames([...prefix, frame(2, 'studyagent', dest), t2])
+    location.href = origin + '/studyagent/student?handoff_id=' + 'A'.repeat(43) + '&nav_id=' + t2.nav_id
+      + '&return_to=' + encodeURIComponent(t2.path)
+    let opened: any
+    const request = globalThis.fetch
+    Object.assign(globalThis, {
+      history: { state: null, replaceState(_state: unknown, _title: string, url: string) { location.href = origin + url } },
+      fetch: async (url: string, init: RequestInit) => {
+        if (url.endsWith('/consume')) return Response.json({ nav_id: t2.nav_id, path: chat, return_to: t2.path })
+        if (url.endsWith('/navigation/' + t2.nav_id)) return Response.json({ return_to: t2.path })
+        if (url.endsWith('/navigation/' + w1.nav_id)) return Response.json({ return_to: w1.path })
+        if (url.endsWith('/context')) {
+          const tag = new Headers(init.headers).get('If-Match')
+          assert.ok(!tag || tag === '"' + t2.nav_id + '"')
+          return Response.json({}, { headers: { ETag: '"' + t2.nav_id + '"' } })
+        }
+        if (url.endsWith('/open')) {
+          opened = JSON.parse(String(init.body))
+          return Response.json({ nav_id: id(4), url: origin + es9 + '?nav_id=' + id(4)
+            + '&return_to=' + encodeURIComponent(opened.return_to) })
+        }
+        if (url.endsWith('/navigation/' + id(4))) {
+          const headers = new Headers()
+          if (opened.parent_id) headers.set('Link', '</api/integration/v1/navigation/' + opened.parent_id + '>; rel="up"')
+          return Response.json({ return_to: opened.return_to }, { headers })
+        }
+        return request(url, init)
+      },
+    })
+    assert.equal(await entry.captureEntry(), true)
+    assert.deepEqual(frames(), prefix)
+    assert.equal(entry.returnLink.value, button)
+    const reloaded = await server.ssrLoadModule('/src/utils/integration.ts?landed=' + retained)
+    assert.equal(await reloaded.captureEntry(), true)
+    assert.equal(reloaded.returnLink.value, button)
+    await reloaded.openResource(7, 8, { app: 'edusimu', animation_id: 9 }, 42)
+    assert.equal(opened.parent_id, expected)
+    assert.equal(opened.return_to, dest)
+    assert.equal(frames().at(-1).nav_id, id(4))
+    location.href = origin + chat + '&back_id=' + id(4) + '#msg-8'
+    for (let reload = 0; reload < 2; reload++) {
+      const fresh = await server.ssrLoadModule('/src/utils/integration.ts?fresh=' + retained + '-' + reload)
+      assert.equal(history.state, null)
+      assert.equal(await fresh.captureEntry(), true)
+      assert.equal(fresh.returnLink.value, button)
+      assert.deepEqual(frames(), prefix)
+      assert.equal(location.href, origin + chat + '&back_id=' + id(4) + '#msg-8')
+    }
+  })
+}
+
+for (const who of ['same', 'other', 'logout', 'unavailable', 'unknown', 'nonstudent', 'cleared']) {
+  test('cross-tab generation freezes before verifying ' + who, async () => {
+    setup(false)
+    saveFrames([es])
+    const events = new EventTarget()
+    const doc = new EventTarget()
+    const activity: string[] = []
+    for (const name of ['freeze', 'visible']) {
+      events.addEventListener('studyagent:' + name, () => activity.push(name))
+    }
+    let resolve!: (value: Response) => void
+    const response = new Promise<Response>(done => { resolve = done })
+    Object.assign(globalThis, {
+      window: Object.assign(events, { localStorage, sessionStorage }),
+      document: Object.assign(doc, { ...document, visibilityState: 'visible' }),
+      fetch: (url: string, init: RequestInit) => {
+        assert.ok(url.endsWith('/auth/me'))
+        assert.equal(new Headers(init.headers).get('Authorization'), 'Bearer new')
+        return response.then(value => value.clone())
+      },
+    })
+    if (who === 'unknown') sessionStorage.removeItem('studyagent-nav-owner')
+    entry.installIsolation()
+    auth.storeAuthTokens('new', 'next')
+    localStorage.setItem(auth.GENERATION_KEY, who === 'logout' ? 'logout:next' : 'next')
+    if (who === 'cleared') auth.clearStoredAuthTokens()
+    events.dispatchEvent(Object.assign(new Event('storage'), { key: auth.GENERATION_KEY }))
+    assert.equal(entry.isMasked(), true)
+    assert.deepEqual(activity, ['freeze'])
+    if (who === 'same') assert.deepEqual(frames(), [es])
+    resolve(Response.json({ role: who === 'nonstudent' ? 'teacher' : 'student', id: who === 'other' ? 2 : 1 },
+      { status: who === 'unavailable' ? 503 : 200 }))
+    await new Promise(done => setImmediate(done))
+    if (who === 'same') {
+      assert.equal(entry.isMasked(), false)
+      assert.deepEqual(activity, ['freeze', 'visible'])
+      doc.dispatchEvent(new Event('visibilitychange'))
+      await new Promise(done => setImmediate(done))
+      assert.deepEqual(frames(), [es])
+      assert.equal(entry.isMasked(), false)
+    } else {
+      assert.equal(entry.isMasked(), true)
+      assert.deepEqual(frames(), [])
+      assert.equal(location.href, '/studyagent/login')
+    }
+  })
+}
