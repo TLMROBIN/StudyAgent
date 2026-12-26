@@ -100,3 +100,22 @@ export function notifySessionExpired(message = '登录已过期，请重新登�
     detail: { message, idTokenHint },
   }))
 }
+
+export const GENERATION_KEY = 'studyagent-login-generation'
+export function generation() {
+  try { return window.localStorage.getItem(GENERATION_KEY) || '' } catch { return '' }
+}
+export function newGeneration() {
+  const bytes = crypto.getRandomValues(new Uint8Array(16))
+  const id = Array.from(bytes, b => b.toString(16).padStart(2, '0')).join('')
+  localStorage.setItem(GENERATION_KEY, id)
+  try { sessionStorage.removeItem('campus_learning_nav_stack') } catch { /* Optional. */ }
+  for (const key of Object.keys(localStorage)) {
+    if (key.startsWith('studyagent:pending-chat:') || key.startsWith('studyagent:last-conversation:')) localStorage.removeItem(key)
+  }
+  return id
+}
+
+export function requireGeneration(id: string) {
+  if (generation() !== id) throw new DOMException('Session changed', 'AbortError')
+}

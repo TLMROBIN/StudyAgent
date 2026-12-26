@@ -15,6 +15,9 @@ from backend.models import agent_config, agent_role, audit_log, conversation, fe
 from backend.observability import setup_logging
 from backend.routers import admin, agent_config as agent_config_router, agent_role as agent_role_router, auth, campus_sso, chat, feedback as feedback_router, incentive as incentive_router, knowledge as knowledge_router, llm_provider as llm_provider_router, llm_usage as llm_usage_router, notifications as notifications_router, release_notes as release_notes_router, stats
 from backend.services.auth_service import auth_service
+from backend.models.integration import migrate
+from backend.routers import integration
+from backend.services import integration_receipts
 from backend.services.chat_image_understanding_service import stop_paddleocr_worker, warmup_paddleocr_worker
 from backend.services.gpu_runtime import log_gpu_runtime_status
 from backend.services.intent_classify_service import intent_classify_service
@@ -73,6 +76,8 @@ def warmup_chat_image_ocr_worker() -> None:
 async def lifespan(_: FastAPI):
     Base.metadata.create_all(bind=engine)
     apply_runtime_schema_updates()
+    if engine.dialect.name == "sqlite":
+        migrate(engine)
     from backend.secret_storage import encrypt_legacy_provider_keys
     with engine.begin() as connection:
         encrypt_legacy_provider_keys(connection)
@@ -87,9 +92,15 @@ async def lifespan(_: FastAPI):
         log_gpu_runtime_status("backend", requested_device=settings.mineru_device, python_bin=settings.mineru_python_bin)
     warmup_task = asyncio.create_task(asyncio.to_thread(warmup_embedding_model))
     ocr_warmup_task = asyncio.create_task(asyncio.to_thread(warmup_chat_image_ocr_worker))
+    if integration.wire.flag() and not integration.wire.enabled():
+        logging.getLogger(__name__).warning("StudyAgent integration is disabled by configuration")
+    integration_jobs = integration_receipts.start() if engine.dialect.name == "sqlite" else []
     try:
         yield
     finally:
+        for task in integration_jobs:
+            task.cancel()
+        await asyncio.gather(*integration_jobs, return_exceptions=True)
         warmup_task.cancel()
         ocr_warmup_task.cancel()
         from backend.services.background_chat_service import background_chat_service
@@ -118,6 +129,9 @@ app.add_middleware(
 # 最后注册 = 最外层：限流、审计等下游拿到的 request.client 都是真实客户端 IP
 app.add_middleware(TrustedRealIPMiddleware, trusted_cidrs=settings.trusted_proxy_cidr_list)
 
+app.add_middleware(integration.Boundary)
+app.add_exception_handler(integration.Fault, integration.failure)
+app.include_router(integration.router)
 app.include_router(auth.router)
 app.include_router(campus_sso.router)
 app.include_router(chat.router)

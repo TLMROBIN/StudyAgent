@@ -41,6 +41,7 @@ declare module 'vue' {
     FormulaEditor: typeof import('./src/components/FormulaEditor.vue')['default']
     GitHubRepoText: typeof import('./src/components/GitHubRepoText.vue')['default']
     MetricTile: typeof import('./src/components/MetricTile.vue')['default']
+    PhysicsLinks: typeof import('./src/components/PhysicsLinks.vue')['default']
     QuickGuideModal: typeof import('./src/components/QuickGuideModal.vue')['default']
     RouterLink: typeof import('vue-router')['RouterLink']
     RouterView: typeof import('vue-router')['RouterView']

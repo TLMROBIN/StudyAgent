@@ -110,6 +110,9 @@ from backend.services.background_chat_service import background_chat_service
 from backend.services.physics_error_profile_service import physics_error_profile_service
 from backend.services.physics_guidance_service import physics_guidance_service
 from backend.services.socratic_service import socratic_service
+from backend.services import integration_service as link, integration_receipts
+from backend.models.integration import execute as integration_sql
+from backend.services.integration_protocol import Fault as IntegrationFault
 from backend.services.subject_guidance_service import SUBJECT_STRATEGY_RULES, SubjectTeachingMode, subject_guidance_service
 from backend.services.intent_classify_service import intent_classify_service
 from backend.services.incentive_service import QualitySignalFilter, incentive_service
@@ -1048,6 +1051,15 @@ def _resolve_recommendation_query(
     return seed
 
 
+def _physics_resources(subject, question, history, imported):
+    if subject != "物理" or not link.enabled():
+        return False
+    from backend.services.integration_search import route
+    material = json.loads(imported["public_json"]) if imported else {}
+    seed = material.get("stem_md") or material.get("title") or next((q for role,q in reversed(history) if role == "user" and route(q)[0]), "")
+    return bool(route(question, seed, material.get("codes", []))[0])
+
+
 def _instant_stream(
     *,
     conversation_id: int | None,
@@ -1056,6 +1068,7 @@ def _instant_stream(
     request: Request,
     user_message_id: int | None = None,
     unsettled: bool = False,
+    hint_id: str | None = None,
     context_chunks: int = 0,
     assets: list[dict[str, Any]] | None = None,
     suggested_replies: list[str] | None = None,
@@ -1079,8 +1092,11 @@ def _instant_stream(
                     **(role_snapshot or ResolvedRoleSnapshot.none()).meta_payload(),
                 },
             )
+            if hint_id:
+                yield _sse_event("chunk", {"content": content, "hint_id": hint_id})
             if unsettled:
-                yield _sse_event("chunk", {"content": content})
+                if not hint_id:
+                    yield _sse_event("chunk", {"content": content})
                 yield _sse_event("error", {"code": QUOTA_SETTLEMENT_CODE, "message": QUOTA_SETTLEMENT_MESSAGE})
                 return
             yield _sse_event(
@@ -2072,7 +2088,26 @@ def get_conversation(conversation_id: int, db: DbSession, current_user: CurrentU
     )
     if not conversation:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Conversation not found")
-    return _student_conversation_read(conversation)
+    result = _student_conversation_read(conversation)
+    if conversation.subject == "物理" and current_user.role == UserRole.STUDENT:
+        ctx = link.context_row(db, conversation_id)
+        if ctx and not conversation.is_archived:
+            link.context_owner(db, current_user.id, ctx)
+            result.has_integration_context = True
+            hints = dict(integration_sql(db, "SELECT message_id,hint_id FROM integration_hint WHERE conversation_id=:c AND user_key=:u AND message_id IS NOT NULL", c=conversation_id, u=ctx["user_key"]).all())
+            for item in result.messages:
+                item.hint_id = hints.get(item.id)
+        if link.enabled() and not conversation.is_archived:
+            from backend.services.integration_search import route
+            questions = {m.turn_index:m.content for m in result.messages if m.role == MessageRole.USER and m.delivery_status == "completed"}
+            seed = ""
+            for item in result.messages:
+                if item.role == MessageRole.ASSISTANT and item.delivery_status == "completed":
+                    q = questions.get(item.turn_index, "")
+                    item.physics_resources = bool(route(q, seed)[0])
+                    if route(q)[0]:
+                        seed = q
+    return result
 
 
 @router.get("/attachments/{attachment_id}")
@@ -2273,6 +2308,7 @@ def _replay_persisted_chat(
         conversation_id=conversation.id,
         user_message_id=user_message.id,
         unsettled=unsettled,
+        hint_id=integration_sql(db, "SELECT hint_id FROM integration_hint WHERE message_id=:m AND conversation_id=:c", m=assistant.id, c=conversation.id).scalar() if link.context_row(db,conversation.id) else None,
         guidance_stage=assistant.guidance_stage.value,
         content=assistant.content,
         assets=list(assistant.assets or []),
@@ -2368,11 +2404,29 @@ def check_chat_retry(request_id: str, draft: ChatRetryCheck, db: DbSession, curr
     return {"user_message_id": parent.user_message_id}
 
 
+async def _verified_import(db, user, cid, request):
+    if not link.context_row(db, cid):
+        return None
+    try:
+        from backend.security import decode_token
+        claims = decode_token(request.headers.get("authorization", "").partition(" ")[2])
+        link.session_identity(db, user.id, claims)
+        generation = request.headers.get("if-match", "").strip('"')
+        return await link.checked_context(db, user.id, cid, generation=generation, asking=True)
+    except IntegrationFault as exc:
+        raise HTTPException(exc.status, exc.data) from None
+    except ValueError:
+        raise HTTPException(401, "请重新登录") from None
+
+
 @router.post("/stream")
 @router.post("/stream/retry")
 async def stream_chat_endpoint(request: Request, db: DbSession, current_user: CurrentUser):
     ensure_chat_allowed(current_user)
     payload, image_upload = await _parse_stream_request_payload(request)
+    imported = None
+    if payload.request_id:
+        imported = await _verified_import(db, current_user, payload.conversation_id, request)
     if request.scope.get("path", "").endswith("/stream/retry") and not payload.retry_of:
         raise HTTPException(422, "重试需要原请求 ID。")
     if payload.retry_of and (
@@ -2395,6 +2449,8 @@ async def stream_chat_endpoint(request: Request, db: DbSession, current_user: Cu
     elif implicit_retry_image:
         excluded.add("retry_image_message_id")
     serialized = payload.model_dump_json(exclude=excluded)
+    if imported:
+        serialized += imported["nav_id"]
     fingerprint = sha256((serialized + (sha256(image_bytes).hexdigest() if image_bytes is not None else "")).encode()).hexdigest()
     bind = db.get_bind()
     user_id = current_user.id
@@ -2541,6 +2597,11 @@ class _BackgroundRequest(Request):
 @router.get("/stream/{request_id}")
 async def resume_chat_request(request_id: str, request: Request, db: DbSession, current_user: CurrentUser):
     ensure_chat_allowed(current_user)
+    attempt = _chat_attempt(db, current_user.id, request_id)
+    if attempt and attempt.user_message_id:
+        message = db.get(Message, attempt.user_message_id)
+        if message:
+            await _verified_import(db, current_user, message.conversation_id, request)
     try:
         job = background_chat_service.get(current_user.id, request_id)
     except HTTPException as exc:
@@ -2559,6 +2620,7 @@ async def resume_chat_request(request_id: str, request: Request, db: DbSession, 
         )) if replay and replay.status == "completed" else None
         if conversation is None:
             raise exc
+        await _verified_import(db, current_user, conversation.id, request)
         return StreamingResponse(_instant_stream(
             conversation_id=conversation.id,
             guidance_stage=replay.guidance_stage or conversation.guidance_stage.value,
@@ -2635,6 +2697,9 @@ async def _stream_chat(
     if not is_valid_subject(payload.subject):
         raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail="Unsupported subject")
     ensure_chat_allowed(current_user)
+    imported = await _verified_import(db, current_user, payload.conversation_id, request)
+    if imported and (image_upload or payload.subject != "物理"):
+        raise HTTPException(409, "带题会话请用文字追问，其他问题请开启新会话。")
     started = perf_counter()
     chat_request_total.inc()
     has_image_turn = image_upload is not None
@@ -3035,10 +3100,16 @@ async def _stream_chat(
         )
 
     practice_review_turn = bool(
-        conversation is not None
+        not imported
+        and conversation is not None
         and conversation.active_practice
         and _looks_like_answer_submission(payload.message)
     )
+    if imported and not filter_service.is_question_blocked(filter_question, "物理") and (
+        filter_service.is_contextual_followup(filter_question) or socratic_service.HELP_REQUEST.fullmatch(filter_question)
+        or re.fullmatch(r"[A-Fa-f]{1,6}|为什么[？?]?", filter_question.strip())
+    ):
+        filter_question = "高中物理题的已知条件和研究对象：" + filter_question
     contextual_gate = get_settings().topic_contextual_followup_enabled
     latest_topic_turn = (
         _latest_topic_turn(conversation.messages, before_turn=user_turn_index)
@@ -3252,7 +3323,7 @@ async def _stream_chat(
     if followup_context:
         retrieval_query = followup_context["retrieval_query"]
 
-    practice_push_enabled = get_settings().chat_practice_push_enabled
+    practice_push_enabled = not imported and get_settings().chat_practice_push_enabled
     math_practice_requested = (
         practice_push_enabled
         and subject == "数学"
@@ -3373,7 +3444,7 @@ async def _stream_chat(
                 incentive_params=incentive_params,
                 followup_answered=followup_context is not None,
             )
-        if subject == "物理" and physics_error_profile_service.is_record_request(prompt_question):
+        if not imported and subject == "物理" and physics_error_profile_service.is_record_request(prompt_question):
             user_message = _user_message_for_turn(db, conversation.id, user_turn_index)
             event = physics_error_profile_service.record_event(
                 db,
@@ -3707,7 +3778,7 @@ async def _stream_chat(
             ),
             media_type="text/event-stream",
         )
-    if subject == "物理" and physics_error_profile_service.is_record_request(prompt_question):
+    if not imported and subject == "物理" and physics_error_profile_service.is_record_request(prompt_question):
         user_message = _user_message_for_turn(db, conversation.id, user_turn_index)
         event = physics_error_profile_service.record_event(
             db,
@@ -3811,9 +3882,11 @@ async def _stream_chat(
         understanding=image_understanding if has_image_turn else None,
     )
     safe_rewrite = prompt.fallback_text if history_pairs and not has_image_turn else None
+    if imported:
+        socratic_service.attach_integration(prompt, imported)
     cache_lookup = QuestionCacheLookup(cache_key=None, answer=None)
     # Legacy cached answers may have been produced by another model on the fallback route.
-    if not payload.explicit_model and not payload.deep_reasoning and not practice_review_turn and question_cache_service.is_cacheable(
+    if not imported and not payload.explicit_model and not payload.deep_reasoning and not practice_review_turn and question_cache_service.is_cacheable(
         history_pairs=history_pairs,
         question=retrieval_query,
         has_image_turn=has_image_turn,
@@ -3966,7 +4039,8 @@ async def _stream_chat(
         first_token_observed = False
         should_send_done = True
         math_followup = subject == "数学" and bool(history_pairs) and not practice_review_turn and not has_image_turn
-        hold_for_validation = False
+        hold_for_validation = bool(imported)
+        hint_id = None
         stop_streaming = False
         provider_stream_started = False
         actual_model_key = None
@@ -4106,6 +4180,8 @@ async def _stream_chat(
                     break
 
                 if provider_event.type == "reasoning_progress":
+                    if imported:
+                        continue
                     yield _sse_event("reasoning_progress", {"summary": provider_event.content, "elapsed_seconds": int(perf_counter() - reasoning_started)})
                     continue
                 if provider_event.type == "usage":
@@ -4132,7 +4208,7 @@ async def _stream_chat(
                 if summary_parser is not None:
                     summary, provider_chunk = summary_parser.feed(provider_chunk)
                     if (
-                        summary
+                        not imported and summary
                         and not re.search(r"(?:答案|结果|选项)(?:就)?[是为:：]", re.sub(r"\s+", "", summary))
                         and filter_service.validate_answer(summary, subject=subject).allowed
                         and filter_service.validate_answer(re.sub(r"\s+", "", summary), subject=subject).allowed
@@ -4226,6 +4302,21 @@ async def _stream_chat(
             if summary_parser is not None and not disconnected:
                 pending_buffer += summary_parser.flush()
 
+            if imported and not disconnected and pending_buffer:
+                try:
+                    await link.checked_context(db, current_user.id, conversation.id, generation=imported["nav_id"], asking=True)
+                    checked = socratic_service.integration_response(pending_buffer, imported, prompt.stage, prompt_question, history_pairs)
+                    hint_id = integration_receipts.allocate(db, imported)
+                except IntegrationFault:
+                    should_send_done = False
+                    yield _sse_event("error", {"message": "原资源已变化或暂时无法访问，请刷新后重试。"})
+                    return
+                pending_buffer = ""
+                for offset in range(0, len(checked), 32):
+                    segment = checked[offset:offset+32]
+                    emitted_text += segment
+                    yield _sse_event("chunk", {"content": segment, **({"hint_id": hint_id} if hint_id and not offset else {})})
+
             if not disconnected and pending_buffer:
                 if math_followup:
                     segments, pending_buffer = [pending_buffer], ""
@@ -4309,6 +4400,8 @@ async def _stream_chat(
                     emitted_text = assistant_message.content
                     suggested_replies = list(assistant_message.suggested_replies or [])
                 assistant_message_id = assistant_message.id
+                if hint_id:
+                    integration_sql(db, "UPDATE integration_hint SET message_id=:m WHERE hint_id=:h", m=assistant_message_id, h=hint_id)
                 user_message_id = getattr(request.state, "chat_user_message_id", None)
                 if chat_attempt is not None:
                     chat_attempt.assistant_message_id = assistant_message_id
@@ -4368,8 +4461,11 @@ async def _stream_chat(
                 yield _sse_event("done", {
                     "content": emitted_text, "assets": [], "suggested_replies": [],
                     "learning_summary": learning_summary,
+                    "message_id": assistant_message_id,
+                    "physics_resources": _physics_resources(subject, payload.message, history_pairs, imported),
+                    **({"hint_id": hint_id} if hint_id else {}),
                 })
-                suggested_replies = await _generate_suggested_replies(
+                suggested_replies = [] if imported else await _generate_suggested_replies(
                     subject=subject, guidance_stage=prompt.stage,
                     current_question=prompt_question, assistant_response=emitted_text,
                     history_pairs=history_pairs, model_key=selected_model_key,

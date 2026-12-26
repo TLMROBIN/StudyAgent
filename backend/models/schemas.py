@@ -168,6 +168,8 @@ class KnowledgeAssetRead(BaseModel):
 
 
 class MessageRead(BaseModel):
+    hint_id: str | None = Field(default=None, exclude_if=lambda value: value is None)
+    physics_resources: bool = Field(default=False, exclude_if=lambda value: not value)
     model_config = ConfigDict(from_attributes=True)
 
     id: int
@@ -220,6 +222,7 @@ class ConversationSummaryRead(BaseModel):
 class ConversationRead(ConversationSummaryRead):
     messages: list[MessageRead] = []
     incentive: IncentiveGrantRead | None = None
+    has_integration_context: bool = Field(default=False, exclude_if=lambda value: not value)
 
 
 class ConversationArchiveMessageRead(BaseModel):

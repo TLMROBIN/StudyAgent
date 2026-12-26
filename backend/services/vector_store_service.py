@@ -43,6 +43,32 @@ class VectorStoreService:
         self._client = None
         self._backend_name = "chromadb-http" if self.settings.chromadb_mode == "http" else "chromadb-persistent"
 
+    def integration_collection(self, name: str, scope: str, dimension: int):
+        """Public resources have string IDs, separate from the knowledge chunks."""
+        from uuid import uuid4
+        if name not in ("edusimu_physics_animations", "hsp_physics_questions") or dimension < 2:
+            raise ValueError("Invalid resource collection")
+        client = self._ensure_client()
+        collection = client.get_or_create_collection(
+            name=name, metadata={"hnsw:space": "cosine", "scope": scope, "dimension": dimension},
+            embedding_function=None,
+        )
+        metadata = collection.metadata or {}
+        if metadata.get("scope") != scope or metadata.get("dimension") != dimension:
+            raise ValueError("Rebuild the integration index in a new namespace")
+        # A collection metadata label alone does not establish the distance metric.
+        marker = str(uuid4())
+        ids = [f"probe:{marker}:{i}" for i in range(3)]
+        vectors = [[x, y] + [0.0] * (dimension - 2) for x, y in ((1., 0.), (0., 1.), (-1., 0.))]
+        try:
+            collection.upsert(ids=ids, embeddings=vectors, metadatas=[{"probe": marker}] * 3)
+            hit = collection.query(query_embeddings=[vectors[0]], n_results=3, where={"probe": marker}, include=["distances"])
+            if hit["ids"][0] != ids or not all(abs(d - i) <= 1e-4 for i, d in enumerate(hit["distances"][0])):
+                raise ValueError("Cosine probe failed")
+        finally:
+            collection.delete(ids=ids)
+        return collection
+
     def get_collection(self, subject: str):
         client = self._ensure_client()
         collection_name = self._collection_name(subject)

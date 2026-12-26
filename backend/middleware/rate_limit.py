@@ -18,10 +18,12 @@ class SlidingWindowRateLimitMiddleware(BaseHTTPMiddleware):
 
     async def dispatch(self, request: Request, call_next):
         key = _rate_limit_identity(request)
-        path_key = request.url.path.replace("/", "_") or "root"
+        path_key = (_route_label(request) if request.url.path.startswith(("/api/integration/", "/api/internal/", "/api/chat/hints/")) else request.url.path).replace("/", "_") or "root"
         scoped_key = f"{key}:{path_key}"
         if not store.hit_sliding_window(scoped_key, limit=self.limit, window_seconds=self.window_seconds):
             record_rate_limit_rejection(_route_label(request))
+            if request.url.path.startswith(("/api/integration/", "/api/internal/", "/api/chat/hints/")):
+                return JSONResponse(status_code=429, content={"error":"rate_limited", "message":"请稍后再试", "resume":None})
             return JSONResponse(status_code=429, content={"detail": "Too many requests"})
         return await call_next(request)
 

@@ -3,6 +3,9 @@ import { defineStore } from 'pinia'
 import { api } from '../utils/api'
 import {
   clearStoredAuthTokens,
+  generation,
+  newGeneration,
+  requireGeneration,
   getStoredAccessToken,
   getStoredIdTokenHint,
   getStoredRefreshToken,
@@ -50,6 +53,7 @@ export const useAuthStore = defineStore('auth', {
       if (sessionReadyPromise) {
         return sessionReadyPromise
       }
+      const gen = generation()
       sessionReadyPromise = (async () => {
         if (!this.accessToken) {
           this.user = null
@@ -60,7 +64,7 @@ export const useAuthStore = defineStore('auth', {
           await this.fetchProfile({ skipAuthRedirect: true })
           return true
         } catch {
-          this.clearSession()
+          if (gen === generation()) this.clearSession()
           return false
         } finally {
           this.initialized = true
@@ -74,9 +78,11 @@ export const useAuthStore = defineStore('auth', {
         this.user = null
         return
       }
+      const gen = generation()
       const { data } = await api.get<UserInfo>('/auth/me', {
         skipAuthRedirect: options.skipAuthRedirect,
       })
+      requireGeneration(gen)
       this.user = data
     },
     async changePassword(currentPassword: string, newPassword: string) {
@@ -94,15 +100,26 @@ export const useAuthStore = defineStore('auth', {
     },
     async logout(): Promise<boolean> {
       const idTokenHint = getStoredIdTokenHint()
+      const gen = newGeneration()
       try {
         const accessToken = getStoredAccessToken()
         const refreshToken = getStoredRefreshToken()
         if (refreshToken && accessToken) {
           await api.post('/auth/logout', { refresh_token: refreshToken }, { skipAuthRedirect: true })
         }
-      } catch {
-        // The session may already be invalidated on the server.
+      } catch (error: any) {
+        if (generation() === gen && (!error?.response || error.response.status >= 500)) {
+          localStorage.setItem('studyagent-logout-pending', gen)
+          window.addEventListener('online', () => location.reload(), { once:true })
+        }
       } finally {
+        if (generation() !== gen) return false
+        if (localStorage.getItem('studyagent-logout-pending')) {
+          this.accessToken = this.refreshToken = ''
+          this.user = null
+          document.documentElement.classList.add('campus-locked')
+          return true
+        }
         this.clearSession()
         resetSessionExpiredState()
       }

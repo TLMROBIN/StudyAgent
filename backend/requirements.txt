@@ -11,6 +11,7 @@ pypinyin==0.55.0
 redis==6.4.0
 celery==5.5.3
 chromadb==1.0.20
+jsonschema==4.26.0
 prometheus-client==0.22.1
 pypdf==6.0.0
 Pillow==11.3.0

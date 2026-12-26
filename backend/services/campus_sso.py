@@ -199,7 +199,7 @@ def resolve_campus_user(
     allow_unlisted_students: bool = False, blocked_student_numbers: frozenset[str] = frozenset(),
 ) -> User:
     school = CampusIdentity.school_id == profile.school_id
-    identity = db.scalar(select(CampusIdentity).where(school, CampusIdentity.external_id == profile.external_id))
+    identity = db.execute(select(CampusIdentity).where(school, CampusIdentity.external_id == profile.external_id)).scalar_one_or_none()
     if identity is not None:
         return _bound_user(db, identity, profile)
 
@@ -231,7 +231,7 @@ def resolve_campus_user(
         db.commit()
     except IntegrityError:
         db.rollback()
-        identity = db.scalar(select(CampusIdentity).where(school, CampusIdentity.external_id == profile.external_id))
+        identity = db.execute(select(CampusIdentity).where(school, CampusIdentity.external_id == profile.external_id)).scalar_one_or_none()
         if identity is None:
             raise CampusSsoError("中台身份与已有账号冲突，请联系管理员") from None
         return _bound_user(db, identity, profile)

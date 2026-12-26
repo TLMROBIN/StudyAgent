@@ -1,5 +1,6 @@
 import { createRouter, createWebHistory } from 'vue-router'
 
+import { entered } from '../utils/integration'
 import pinia from '../pinia'
 import { useAuthStore } from '../stores/auth'
 import { forceLoginRedirect } from '../utils/navigation'
@@ -44,7 +45,12 @@ const router = createRouter({
   ],
 })
 
-router.beforeEach(async (to) => {
+router.beforeEach(async (to, from) => {
+  if (from.matched.length && (to.query.handoff_id || to.query.back_id || to.query.nav_id) && to.fullPath !== from.fullPath) {
+    window.location.replace(router.resolve(to).href)
+    return false
+  }
+  if (!entered() && (to.query.handoff_id || to.query.back_id || to.query.nav_id)) return false
   const auth = useAuthStore(pinia)
 
   if (to.meta.public) {

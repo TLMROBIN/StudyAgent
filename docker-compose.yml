@@ -27,7 +27,9 @@ services:
       - /home/user/.cache/modelscope:/opt/mineru-modelscope:ro
       - /home/user/.cache/huggingface:/root/.cache/huggingface:ro
       - ./.omx/mineru-docker.json:/root/mineru.json:ro
-    command: uvicorn backend.main:app --host 0.0.0.0 --port 8000
+    # Keep 8002 host-loopback only. Public nginx denies /api/internal/.
+    # The dedicated peer ACL must terminate on backend loopback (never trust XFF).
+    command: uvicorn backend.main:app --host 0.0.0.0 --port 8000 --no-proxy-headers --no-access-log
     # Detached chat jobs retain their existing 900-second execution deadline.
     stop_grace_period: 16m
     depends_on:

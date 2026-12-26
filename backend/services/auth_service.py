@@ -81,11 +81,14 @@ class AuthService:
         student_grade_service.ensure_user_grade_current(db, user)
         return user
 
-    def issue_token_pair(self, user: User) -> dict[str, str | int | bool]:
-        family_id = str(uuid4())
+    def issue_token_pair(self, user: User, *, family_id: str | None = None, integration_auth=None, integration_sub=None, integration_authority=None) -> dict[str, str | int | bool]:
+        family_id = family_id or str(uuid4())
+        bindings = {"local_user_id": user.id}
+        if integration_auth in ("oidc", "campus"):
+            bindings.update(integration_auth=integration_auth, integration_sub=integration_sub, integration_authority=integration_authority)
         self.revoke_all_families(user.id)
-        access_token, access_jti = create_access_token(user.username, user.role.value, family_id)
-        refresh_token, refresh_jti = create_refresh_token(user.username, user.role.value, family_id)
+        access_token, access_jti = create_access_token(user.username, user.role.value, family_id, bindings=bindings)
+        refresh_token, refresh_jti = create_refresh_token(user.username, user.role.value, family_id, bindings=bindings)
 
         refresh_ttl = self.settings.refresh_token_expire_days * 24 * 60 * 60
         store.set(self._current_family_key(user.id), family_id, ttl_seconds=refresh_ttl)
@@ -120,8 +123,17 @@ class AuthService:
             self.revoke_family(user.id, family_id)
             return None, None
 
-        next_access_token, next_access_jti = create_access_token(user.username, user.role.value, family_id)
-        next_refresh_token, next_refresh_jti = create_refresh_token(user.username, user.role.value, family_id)
+        if not user.is_active or refresh_payload.get("local_user_id", user.id) != user.id or self.password_changed_after_token(user, refresh_payload):
+            return None, None
+        from backend.services.integration_identity import refresh_claims
+        from backend.services.integration_protocol import Fault
+        try:
+            bindings = refresh_claims(db, user, refresh_payload)
+        except Fault:
+            self.revoke_family(user.id, family_id)
+            return None, None
+        next_access_token, next_access_jti = create_access_token(user.username, user.role.value, family_id, bindings=bindings)
+        next_refresh_token, next_refresh_jti = create_refresh_token(user.username, user.role.value, family_id, bindings=bindings)
         refresh_ttl = self.settings.refresh_token_expire_days * 24 * 60 * 60
         store.set(self._refresh_key(user.id, family_id), next_refresh_jti, ttl_seconds=refresh_ttl)
         store.set(self._access_subject_key(next_access_jti), user.username, ttl_seconds=self.settings.access_token_expire_minutes * 60)

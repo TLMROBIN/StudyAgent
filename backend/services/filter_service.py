@@ -152,6 +152,30 @@ class FilterService:
 
     # ---- LLM 输出校验 ----
 
+    def safe_context_question(self, text: str, *, question: str, protected: list[str]) -> bool:
+        """Check the complete output before any SSE fragment. Reject ambiguous statements."""
+        text = unicodedata.normalize("NFKC", text).strip()
+        compact = re.sub(r"[\s\W_]+", "", text).casefold()
+        for variant in (text, compact):
+            if not self.validate_answer(variant, subject="物理", question=question, skip_direct_answer=False).allowed:
+                return False
+        if not compact or any(token and token in compact for token in protected):
+            return False
+        # A question mark cannot make a proposed answer, derivation or numeric result safe.
+        return bool(
+            re.fullmatch(r"[\u4e00-\u9fff，、, ]{4,70}\?", text)
+            and re.fullmatch(
+                r"(?:你|你会|你能|你准备|你觉得|我们|可以|请你)?(?:先)?"
+                r"(?:如何|怎样|怎么|从哪里|根据什么|依据什么|用什么方法|用哪些条件)"
+                r"(?:判断|选择|选取|确定|分析|表示|画出|标出|验证|检验|描述|比较|找出|建立|写出)"
+                r"(?:这个|该|物体的|小球的|物体所受的|题目中的|图中的)?"
+                r"(?:研究对象|参考系|受力情况|受力图|受力示意图|运动状态|初始条件|已知条件|"
+                r"物理量之间的关系|速度方向|加速度方向|电流方向|磁场方向|坐标轴|正方向|守恒条件|单位)\?",
+                text,
+            )
+            and not re.search(r"答案|正确|错误|对吗|是不是|是否|结果|选项|得出|等于|所以|因此|[零壹贰叁肆伍陆柒捌玖拾两二三四五六七八九十百千万]", text)
+        )
+
     def validate_answer(
         self,
         answer: str,

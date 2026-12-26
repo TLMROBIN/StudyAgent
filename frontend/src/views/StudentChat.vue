@@ -5,6 +5,9 @@ import { useRouter } from 'vue-router'
 
 import { rememberConversation, recalledConversation } from '../utils/chatSession'
 
+import PhysicsLinks from '../components/PhysicsLinks.vue'
+import { link, contextETag, leaveEntry, initialChat, restorePosition, returnLink } from '../utils/integration'
+import { observeHints } from '../utils/hintVisibility'
 import FormulaEditor from '../components/FormulaEditor.vue'
 import GitHubRepoText from '../components/GitHubRepoText.vue'
 import { readFormulaSelection, type FormulaSelection } from '../utils/formulaEditor'
@@ -130,6 +133,65 @@ const showArchived = ref(false)
 const archivingConversationIds = ref<Set<number>>(new Set())
 const visibleConversations = computed(() => conversations.value.filter((item) => item.is_archived === showArchived.value))
 const messages = ref<ChatMessageRead[]>([])
+const material = ref<any>(null)
+const pictures = ref<string[]>([])
+const contextUnavailable = ref(false)
+let reading = 0
+let stopObserving: (() => void) | undefined
+const scrollPosition = () => chatStreamRef.value?.scrollTop || 0
+
+function resetMaterial() {
+  reading++
+  stopObserving?.()
+  stopObserving = undefined
+  material.value = null
+  contextUnavailable.value = false
+  contextETag.value = ''
+  pictures.value.forEach(url=>URL.revokeObjectURL(url))
+  pictures.value = []
+}
+
+async function loadMaterial(id: number) {
+  const turn = reading
+  contextUnavailable.value = true
+  try {
+    const prefix = 'conversations/' + id
+    const {data, headers} = await link(prefix + '/context')
+    if (turn !== reading) return
+    const etag = headers.get('ETag')
+    if (!etag) return
+    contextETag.value = etag
+    for (const asset of data.context.images || []) {
+      const result = await link(prefix + '/images/' + asset.asset_id)
+      if (turn !== reading) return
+      if (result.headers.get("ETag") !== etag) throw new Error("题图已更新")
+      pictures.value.push(URL.createObjectURL(result.data))
+    }
+    material.value = data.context
+    contextUnavailable.value = false
+    await nextTick()
+    if (turn === reading && data.context.kind === 'question' && chatStreamRef.value && authStore.user) {
+      stopObserving = observeHints(authStore.user.id,chatStreamRef.value)
+    }
+  } catch { /* Leave this context closed. Ordinary conversations are still available. */ }
+}
+
+function returnToSource() {
+  if (returnLink.value) window.location.replace(returnLink.value)
+}
+
+function freezeChat() {
+  streamAbortController?.abort()
+  activeReplyController?.abort()
+}
+
+function recheckMaterial() {
+  const id = currentConversationId.value
+  if (id && (material.value || contextUnavailable.value)) {
+    resetMaterial()
+    void loadMaterial(id)
+  }
+}
 const latestMessage = computed(() => messages.value[messages.value.length - 1])
 const notifications = ref<NotificationItem[]>([])
 const incentiveSummary = ref<IncentiveSummary>({
@@ -281,6 +343,7 @@ const activeConversationLimitReached = computed(() => activeConversationCount.va
 // 名额满时不替学生自动归档，直接提示由学生自己挑一个旧对话归档或删除；服务端同样校验并返回 409。
 const composerLocked = computed(() => (
   !selectedSubject.value
+  || contextUnavailable.value
   || currentConversationArchived.value
   || currentConversationResolved.value
   || (!currentConversationId.value && activeConversationLimitReached.value)
@@ -986,6 +1049,8 @@ async function openConversation(id: number): Promise<boolean> {
   followLatest.value = true
   try {
     const { data } = await api.get<ChatConversationRead>(`/chat/history/${id}`)
+    resetMaterial()
+    if (initialChat && initialChat !== id) leaveEntry()
     stoppedQuestion.value = null
     currentConversationId.value = id
     rememberCurrentConversation(id)
@@ -998,6 +1063,8 @@ async function openConversation(id: number): Promise<boolean> {
     currentConversationResolved.value = data.resolved
     messages.value = data.messages.map((item) => ({
       id: item.id,
+      hint_id: item.hint_id,
+      physics_resources: item.physics_resources,
       role: item.role,
       content: item.content,
       delivery_status: item.delivery_status || 'completed',
@@ -1007,6 +1074,7 @@ async function openConversation(id: number): Promise<boolean> {
       suggested_replies: normalizeSuggestedReplies(item.suggested_replies),
       agent_role_snapshot: item.agent_role_snapshot || null,
     }))
+    if (data.has_integration_context && data.subject === '物理') await loadMaterial(id)
     loadDraftForCurrentContext()
     await loadAgentRoles(data.subject)
     await preloadMessageAttachments(messages.value)
@@ -1116,6 +1184,8 @@ function startNewConversation(options: { subject?: string } = {}): boolean {
     return false
   }
   followLatest.value = true
+  resetMaterial()
+  leaveEntry()
   currentConversationId.value = null
   rememberCurrentConversation(null)
   currentConversationResolved.value = false
@@ -2444,6 +2514,7 @@ async function runMessage(
         explicit_model: Boolean(pending.modelKey),
         deep_reasoning: pending.deepReasoning,
         role_id: form.roleId,
+        contextETag: contextETag.value,
         request_id: pending.requestId,
         retry_of: retry?.requestId,
         retry_image_message_id: retry?.imageMessageId || undefined,
@@ -2510,6 +2581,7 @@ async function runMessage(
         if (event === 'chunk') {
           const last = messages.value[messages.value.length - 1]
           if (last && last.role === 'assistant' && typeof data.content === 'string') {
+            if (typeof data.hint_id === 'string') last.hint_id = data.hint_id
             last.content += last.content ? data.content : data.content.replace(/^\s+/, '')
             queueScrollToBottom()
           }
@@ -2533,6 +2605,9 @@ async function runMessage(
               void preloadAssets(last.assets)
             }
             last.content = data.content
+            if (typeof data.message_id === 'number') last.id = data.message_id
+            if (typeof data.hint_id === 'string') last.hint_id = data.hint_id
+            last.physics_resources = data.physics_resources === true
             if (typeof data.learning_summary === 'string') last.learning_summary = data.learning_summary
             if (last.deep_reasoning) {
               last.reasoning_finished = true
@@ -2719,6 +2794,9 @@ async function runMessage(
 }
 
 onBeforeUnmount(() => {
+  resetMaterial()
+  window.removeEventListener('studyagent:freeze',freezeChat)
+  window.removeEventListener('studyagent:visible',recheckMaterial)
   closeActiveReplyPreview()
   document.removeEventListener('visibilitychange', refreshSubjectsOnFocus)
   if (modelStatusTimer) {
@@ -2735,6 +2813,8 @@ onBeforeUnmount(() => {
 })
 
 onMounted(async () => {
+  window.addEventListener('studyagent:freeze',freezeChat)
+  window.addEventListener('studyagent:visible',recheckMaterial)
   restoreChatModelChoice()
   void refreshChatPermissionNotice()
   void loadNotifications()
@@ -2746,7 +2826,9 @@ onMounted(async () => {
     console.error(error)
     ElMessage.warning('学习记录暂时无法加载，不影响开始新的提问。')
   }
-  const restoredPending = await restorePendingChat()
+  const restoredPending = initialChat ? await openConversation(initialChat) : await restorePendingChat()
+  if (initialChat && !restoredPending) { contextUnavailable.value = true; return }
+  if (initialChat) requestAnimationFrame(() => restorePosition(chatStreamRef.value))
   const restoredDraft = restoredPending || await restoreLatestDraftContext() || await restoreLastConversation()
   if (!restoredDraft) {
     loadDraftForCurrentContext()
@@ -2764,6 +2846,7 @@ onMounted(async () => {
   <section class="student-page-grid student-study-page">
     <section class="chat-panel study-surface">
       <header class="study-session-header">
+        <button v-if="returnLink" class="ghost-button campus-return" @click="returnToSource">返回{{ returnLink.startsWith('/physics/') ? '练习' : '动画' }}</button>
         <div class="study-session-heading">
           <div class="study-session-title-row">
             <h1>{{ sessionTitle }}</h1>
@@ -2888,7 +2971,25 @@ onMounted(async () => {
         aria-relevant="additions"
         :aria-busy="sending"
       >
-        <section v-if="!messages.length" class="chat-empty-state" aria-labelledby="chat-empty-title">
+        <section v-if="contextUnavailable" class="campus-material">原资源暂时不可用，请刷新重试或开启新会话。</section>
+        <section v-else-if="material" class="campus-material">
+          <template v-if="material.kind === 'question'">
+            <h2>原题</h2>
+            <div v-html="renderRichText(material.stem_md)"></div>
+            <img v-for="(url,i) in pictures" :key="url" :src="url" :alt="'题图 ' + (i+1)">
+            <div v-if="material.child_md" v-html="renderRichText(material.child_md)"></div>
+            <div v-for="o in material.options" :key="o.key" v-html="renderRichText(o.key + '．' + o.markdown)"></div>
+            <p v-if="material.attempt?.answer">我的作答　{{ material.attempt.answer }}</p>
+          </template>
+          <template v-else>
+            <h2>{{ material.title }}</h2>
+            <p>{{ material.principle }}</p>
+            <span v-for="(value,key) in material.parameters" :key="key">{{ key }} = {{ value }}　</span>
+            <p v-if="material.quiz">{{ material.quiz.question_title }}　我的作答　{{ material.quiz.student_answer }}</p>
+            <button v-for="p in material.prompts" :key="p" class="ghost-button campus-return" @click="applyStarterPrompt(p)">{{ p }}</button>
+          </template>
+        </section>
+        <section v-if="!messages.length && !material && !contextUnavailable" class="chat-empty-state" aria-labelledby="chat-empty-title">
           <div class="chat-empty-copy">
             <h2 id="chat-empty-title">从你已经想到的地方开始</h2>
             <p>可以发题目，也可以先说说你试过什么、具体卡在哪里。我不会直接给最终答案。</p>
@@ -2943,7 +3044,8 @@ onMounted(async () => {
               <button v-if="assetFailed(item.attachment)" type="button" class="ghost-button" @click="retryMessageAttachment(item.attachment)">重试加载题图</button>
             </div>
             <p v-if="item.error" class="chat-error" role="alert">{{ item.error }}</p>
-            <div class="message-body" v-html="renderMessageBody(item.content, item.assets || [])"></div>
+            <div class="message-body" :id="item.id ? 'msg-'+item.id : undefined" :data-hint-id="item.hint_id || undefined" v-html="renderMessageBody(item.content, item.assets || [])"></div>
+            <PhysicsLinks v-if="form.subject==='物理' && item.role==='assistant' && item.physics_resources && item.id && currentConversationId && !contextUnavailable && !currentConversationArchived" :key="item.id" :message="item.id" :conversation="currentConversationId" :scroll="scrollPosition" />
             <p
               v-if="messageDeliveryLabel(item)"
               :class="item.delivery_status === 'failed' ? 'chat-error' : 'composer-helper'"
@@ -3599,3 +3701,10 @@ onMounted(async () => {
     </el-dialog>
   </section>
 </template>
+
+<style scoped>
+.campus-material {margin:0 auto 18px;max-width:54rem;width:100%;padding:16px 20px;box-sizing:border-box;border-left:4px solid #19766f;background:#eef8f7;color:#12383b;border-radius:10px;overflow-wrap:anywhere;line-height:1.75}
+.campus-material h2 {font-size:1.1rem;margin:0 0 8px}
+.campus-material img {max-width:100%;max-height:44vh;object-fit:contain}
+.campus-return {min-width:44px;min-height:44px}
+</style>

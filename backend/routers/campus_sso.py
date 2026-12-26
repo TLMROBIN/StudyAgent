@@ -133,7 +133,9 @@ def campus_complete(request: Request, db: DbSession, confirmation: Annotated[str
     except CampusSsoError as exc:
         response = _page(f"<p>{escape(str(exc))}</p>", status_code=403)
     else:
-        tokens = auth_service.issue_token_pair(user)
+        from backend.services.integration_identity import login_claims
+        from backend.services.integration_service import reset_browser
+        tokens = auth_service.issue_token_pair(user, **login_claims("campus", profile.external_id))
         target = f"{_base()}/{'student' if user.role == UserRole.STUDENT else 'admin'}"
         nonce = secrets.token_urlsafe(24)
         response = _page(
@@ -141,12 +143,15 @@ def campus_complete(request: Request, db: DbSession, confirmation: Annotated[str
             f'<script nonce="{nonce}">'
             f'localStorage.setItem("studyagent-access-token", {json.dumps(tokens["access_token"])});'
             f'localStorage.setItem("studyagent-refresh-token", {json.dumps(tokens["refresh_token"])});'
+            'try { sessionStorage.removeItem("campus_learning_nav_stack"); } catch (e) {}'
+            'localStorage.setItem("studyagent-login-generation", String(Date.now()));'
             'localStorage.removeItem("studyagent-id-token-hint");'
             'localStorage.removeItem("studyagent-sso-session");'
             'localStorage.setItem("studyagent-campus-sso-session", "1");'
             f'location.replace({json.dumps(target)});</script>',
             nonce=nonce,
         )
+        reset_browser(request, response, db)
     response.delete_cookie(
         _COOKIE, path=_confirm_path(), secure=request.url.scheme == "https", httponly=True, samesite="lax",
     )

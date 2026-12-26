@@ -5,16 +5,20 @@ import {
   getStoredRefreshToken,
   notifySessionExpired,
   storeAuthTokens,
+  generation,
+  requireGeneration,
 } from './authSession'
 
 declare module 'axios' {
   interface AxiosRequestConfig<D = any> {
     _retryAuthRefresh?: boolean
+    _generation?: string
     skipAuthRedirect?: boolean
   }
 
   interface InternalAxiosRequestConfig<D = any> {
     _retryAuthRefresh?: boolean
+    _generation?: string
     skipAuthRedirect?: boolean
   }
 }
@@ -51,6 +55,8 @@ export interface ChatMessageAttachment {
 }
 
 export interface ChatMessageRead {
+  hint_id?: string
+  physics_resources?: boolean
   id?: number
   role: 'user' | 'assistant'
   content: string
@@ -87,6 +93,7 @@ export interface AgentRolePublic {
 }
 
 export interface ChatConversationRead {
+  has_integration_context?: boolean
   id: number
   subject: string
   topic: string
@@ -102,6 +109,7 @@ export interface ChatConversationRead {
 }
 
 export interface StreamChatRequest {
+  contextETag?: string
   subject: string
   message?: string
   conversation_id?: number | null
@@ -439,6 +447,7 @@ function isAuthBypassRequest(requestUrl: string): boolean {
 }
 
 async function refreshAccessToken(): Promise<string> {
+  const gen = generation()
   const refreshToken = getStoredRefreshToken()
   if (!refreshToken) {
     notifySessionExpired()
@@ -453,9 +462,11 @@ async function refreshAccessToken(): Promise<string> {
           { refresh_token: refreshToken },
           { skipAuthRedirect: true },
         )
+        requireGeneration(gen)
         storeAuthTokens(data.access_token, data.refresh_token)
         return data.access_token
       } catch {
+        requireGeneration(gen)
         notifySessionExpired()
         throw createSessionExpiredError()
       } finally {
@@ -468,6 +479,7 @@ async function refreshAccessToken(): Promise<string> {
 }
 
 api.interceptors.request.use((config) => {
+  config._generation = generation()
   const token = getStoredAccessToken()
   if (token) {
     config.headers.Authorization = `Bearer ${token}`
@@ -476,8 +488,12 @@ api.interceptors.request.use((config) => {
 })
 
 api.interceptors.response.use(
-  (response) => response,
+  (response) => {
+    requireGeneration(response.config._generation || '')
+    return response
+  },
   async (error) => {
+    if (error.config) requireGeneration(error.config._generation || '')
     if (axios.isAxiosError(error) && error.response?.status === 401) {
       const requestConfig = error.config
       const requestUrl = requestConfig?.url || ''
@@ -828,6 +844,7 @@ export async function streamChat(
   onEvent: (event: StreamEvent) => void,
   options: StreamChatOptions = {},
 ): Promise<void> {
+  const gen = generation()
   const requestId = typeof payload.request_id === 'string' && payload.request_id
     ? payload.request_id
     : (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
@@ -848,6 +865,7 @@ export async function streamChat(
       options.signal?.throwIfAborted?.()
       if (options.signal?.aborted) throw new DOMException('Aborted', 'AbortError')
       const resumeRequestId = options.resumeRequestId || (attempt > 0 ? requestId : undefined)
+      requireGeneration(gen)
       const response = await fetch(resumeRequestId
         ? `${apiBase}/chat/stream/${encodeURIComponent(resumeRequestId)}`
         : `${apiBase}/chat/stream${nextPayload.retry_of ? '/retry' : ''}`, {
@@ -855,10 +873,12 @@ export async function streamChat(
         signal: options.signal,
         headers: {
           Authorization: `Bearer ${getStoredAccessToken()}`,
+          ...(payload.contextETag ? { 'If-Match': payload.contextETag } : {}),
         },
         body: resumeRequestId ? undefined : buildStreamChatFormData(nextPayload),
       })
 
+      requireGeneration(gen)
       if (!response.ok || !response.body) {
         if (response.status === 401) {
           try {
@@ -884,6 +904,7 @@ export async function streamChat(
 
       while (true) {
         const { value, done } = await reader.read()
+        requireGeneration(gen)
         if (done) {
           break
         }
