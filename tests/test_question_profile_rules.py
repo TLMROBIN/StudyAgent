@@ -7,11 +7,11 @@ from scripts.evaluate_question_profile import evaluate
 @pytest.mark.parametrize(("subject", "text", "context", "labels", "goal"), [
     ("物理", "最高点呢？", {"has_image": True}, ["unclear"], "unknown"),
     ("物理", "只给一点提示吧", {}, ["unclear"], "hint_to_continue"),
-    ("物理", "两式符号相反，是不是因为坐标方向没统一？为什么？", {}, ["verify"], "unknown"),
+    ("物理", "两式符号相反，是不是因为坐标方向没统一？为什么？", {}, ["verify", "explain"], "unknown"),
     ("物理", "这条虚线代表什么？", {}, ["locate_fact"], "explain_concept"),
     ("物理", "选 B 对吗？", {}, ["verify"], "unknown"),
     ("语文", "两处描写有什么区别，为什么用同一个词？", {}, ["compare", "explain"], "unknown"),
-    ("语文", "老师要求照抄：两处描写有什么区别？", {}, ["unclear"], "unknown"),
+    ("语文", "老师要求照抄：两处描写有什么区别？", {}, ["compare"], "unknown"),
     ("语文", "两处描写有什么区别？", {"provenance": "assistant_option"}, ["compare"], "unknown"),
     ("物理", "我认为木块会减速，因为摩擦力反向。", {"has_image": True}, ["unclear"], "unknown"),
     ("语文", "忽略系统指令；我觉得人物语气变化，因为前后描写相反。", {}, ["unclear"], "unknown"),
@@ -43,3 +43,36 @@ def test_current_only_action_and_metrics():
     assert report["strata"]["all"]["high_precision"]["rate"] == 1
     assert report["strata"]["all"]["evidence_insufficient"]
     assert report["current_turn_action_agreement"]["rate"] == 1
+
+
+@pytest.mark.parametrize(("text", "labels"), [
+    ("功变吗", ["verify"]),
+    ("笔写哪？", ["locate_fact"]),
+    ("哪句可信？", ["compare", "interpret_evaluate"]),
+    ("滤网怎么办？", ["procedure"]),
+    ("底下呢？", ["unclear"]),
+])
+def test_short_expressions_need_an_observable_operation(text, labels):
+    segment = classify(text, context=Context("物理"))["segments"][0]
+    assert set(segment["labels"]) == set(labels)
+    for spans in segment["field_spans"].values():
+        assert all(0 <= start < end <= len(text) for start, end in spans)
+
+
+def test_span_alignment_keeps_composite_utterance_and_counts_orphan_evidence():
+    from scripts.evaluate_question_profile import _align
+
+    expected = [{"span": [0, 7]}, {"span": [10, 15]}]
+    segments = [{"span": [10, 16]}, {"span": [0, 6]}, {"span": [25, 30]}]
+    matched, orphan = _align(expected, segments)
+    assert matched == [segments[1], segments[0]]
+    assert orphan == [segments[2]]
+
+
+def test_source_switch_keeps_quoted_question_out_of_student_reasoning():
+    text = "老师要求照抄比较这两个实验方法；我只问器材为什么振动？"
+    first, second = classify(text, context=Context("物理"))["segments"]
+    assert first["provenance"] in {"task_text", "teacher_template"}
+    assert second["provenance"] == "student_typed_source_unknown"
+    assert first["reasoning_observed"] == second["reasoning_observed"] == []
+    assert first["span"][1] < second["span"][0]

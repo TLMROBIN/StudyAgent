@@ -3,6 +3,7 @@ import argparse
 from collections import Counter, defaultdict
 from datetime import timedelta
 import json
+from itertools import product
 from math import sqrt
 from pathlib import Path
 
@@ -51,7 +52,42 @@ def kappa(pairs, *, ordinal=None):
     return 1 - observed / expected if expected else None
 
 
-def evaluate(rows):
+def _align(expected, segments):
+    if any("span" not in gold for gold in expected):
+        raise ValueError("span alignment requires gold spans")
+    def overlap(gold, prediction):
+        a, b = gold["span"], prediction["span"]
+        return max(0, min(a[1], b[1]) - max(a[0], b[0]))
+
+    choices = [[None, *(i for i, pred in enumerate(segments) if overlap(gold, pred))] for gold in expected]
+    def keep(group):
+        assigned = [i for i in group if i is not None]
+        return len(assigned) == len(set(assigned))
+    def score(group):
+        return (
+            sum(overlap(gold, segments[i]) for gold, i in zip(expected, group) if i is not None),
+            sum(i is not None for i in group),
+            tuple(-i if i is not None else -4 for i in group),
+        )
+    indices = max((group for group in product(*choices) if keep(group)), key=score)
+    return [segments[i] if i is not None else {} for i in indices], [
+        seg for i, seg in enumerate(segments) if i not in indices
+    ]
+
+
+def _with_task_observations(rows, observations):
+    lookup = {row["id"]: row for row in observations}
+    for row in rows:
+        observed = lookup[row["id"]]
+        message = next(msg for msg in observed["messages"] if msg["ref"] == observed["target"])
+        if message["role"] != "student" or message["text"] != row["text"] or observed["subject"] != row["subject"]:
+            raise ValueError(f"task packet and current-turn input differ: {row['id']}")
+        context = dict(row.get("context", {}))
+        context["task_text"] = observed["task"]["text"][:1500]
+        yield {**row, "context": context}
+
+
+def evaluate(rows, *, align_spans=False):
     counts = defaultdict(Counter)
     labels = defaultdict(Counter)
     pairs = defaultdict(list)
@@ -72,9 +108,17 @@ def evaluate(rows):
                   "image" if contextual.get("has_image") else "text", *row.get("strata", [])}
         for stratum in strata:
             counts[stratum]["cases"] += 1
-        for expected in row["expected"]:
+        expected_segments = row["expected"]
+        if align_spans:
+            matched, orphan = _align(expected_segments, segments)
+        else:
+            matched = [
+                segments[index] if (index := expected.get("segment", 0)) < len(segments) else {}
+                for expected in expected_segments
+            ]
+            orphan = []
+        for expected, prediction in zip(expected_segments, matched):
             index = expected.get("segment", 0)
-            prediction = segments[index] if index < len(segments) else {}
             for field, gold in expected.items():
                 if field in {"segment", "span"}:
                     continue
@@ -102,10 +146,31 @@ def evaluate(rows):
                     stat["high_correct"] += high and known and actual == gold
                     stat["critical"] += critical
                     stat["over"] += over
+                    stat["gold_known"] += gold_known
+                    stat["missed_observation"] += gold_known and not known
                     stat["gold_unknown"] += not gold_known
                     stat["correct_abstain"] += not gold_known and not known
                 if (high and actual != gold) or over:
                     errors.append({"id": case_id, "segment": index, "field": field})
+        if orphan:
+            fields = set().union(*(expected.keys() for expected in expected_segments)) - {"segment", "span"}
+            for predicted in orphan:
+                for field in fields:
+                    actual = predicted.get(field, UNKNOWN)
+                    if actual in (UNKNOWN, "ambiguous", "not_assessed", [], [Label.UNCLEAR]):
+                        continue
+                    high = predicted["confidence_by_field"].get(field) == "high"
+                    if high:
+                        errors.append({"id": case_id, "segment": None, "field": field})
+                    if field == "labels":
+                        for label in set(actual) - {Label.UNCLEAR}:
+                            labels[label]["fp"] += 1
+                    if field in CRITICAL and isinstance(actual, str) and actual in ATTRIBUTIONS[field]:
+                        for stratum in strata | {f"field:{field}"}:
+                            counts[stratum]["orphan_critical_attribution"] += 1
+                    for stratum in strata | {f"field:{field}"}:
+                        counts[stratum]["orphan_predictions"] += 1
+                        counts[stratum]["orphan_high"] += high
         if row.get("pair_id"):
             pairs[row["pair_id"]].append([s["labels"] for s in segments])
         for field, pair in row.get("reviewers", {}).items():
@@ -120,10 +185,13 @@ def evaluate(rows):
     comparable = [pair for pair in pairs.values() if len(pair) == 2]
     action_counts = counts.pop("current_turn", Counter())
     return {
+        "alignment": "span" if align_spans else "sequence",
         "rulebook_version": RULEBOOK_VERSION,
         "extractor_version": EXTRACTOR_VERSION,
         "strata": {
-            name: {"cases": stat["cases"], "high_precision": rate(stat["high_correct"], stat["high"]),
+            name: {"cases": stat["cases"], "high_precision": rate(stat["high_correct"], stat["high"] + stat["orphan_high"]),
+                   "orphan_predictions": stat["orphan_predictions"], "orphan_critical_attribution": stat["orphan_critical_attribution"],
+                   "missed_observations": rate(stat["missed_observation"], stat["gold_known"]),
                    "high_coverage": rate(stat["high"], stat["fields"]),
                    "over_attribution": rate(stat["over"], stat["critical"]),
                    "correct_abstention": rate(stat["correct_abstain"], stat["gold_unknown"]),
@@ -148,9 +216,17 @@ def evaluate(rows):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("jsonl", type=Path)
+    parser.add_argument("--align-spans", action="store_true")
+    parser.add_argument("--task-observations", type=Path, help="Optional input-only task packets, joined by example ID.")
     args = parser.parse_args()
     with args.jsonl.open(encoding="utf-8") as file:
-        report = evaluate(json.loads(line) for line in file if line.strip())
+        rows = (json.loads(line) for line in file if line.strip())
+        if args.task_observations:
+            with args.task_observations.open(encoding="utf-8") as incoming:
+                rows = _with_task_observations(rows, (json.loads(line) for line in incoming if line.strip()))
+                report = evaluate(rows, align_spans=args.align_spans)
+        else:
+            report = evaluate(rows, align_spans=args.align_spans)
     print(json.dumps(report, ensure_ascii=False, indent=2))
 
 

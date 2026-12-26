@@ -1,12 +1,12 @@
-"""Frozen, current-turn-only rules. No provider, database or attachment access."""
+"""Current-task rules using only visible, separately identified evidence."""
 from dataclasses import dataclass
 from datetime import timedelta
 from enum import StrEnum
 import re
 
 SCHEMA_VERSION = 1
-RULEBOOK_VERSION = "sa-gph-1"
-EXTRACTOR_VERSION = "explicit-rules-1"
+RULEBOOK_VERSION = "sa-gph-2"
+EXTRACTOR_VERSION = "explicit-rules-2"
 SUBJECTS = ("物理", "语文")
 
 
@@ -27,23 +27,58 @@ ACTIONS = dict(zip(Label, (
     "解读或评价", "寻找方法或起点", "询问条件变化", "协调交流", "指向待确认",
 ), strict=True))
 LABEL_PATTERNS = {
-    Label.FACT: r"代表什么|指的是什么|是什么意思|什么叫|定义是什么",
-    Label.VERIFY: r"对吗|正确吗|是不是|能否.*(?:成立|守恒)|可以.*吗",
-    Label.COMPARE: r"有何区别|有什么区别|哪个更|分别.*(?:为什么|哪里|有何)|(?:比较|对照).+(?:和|与|、)",
-    Label.EXPLAIN: r"为什么|什么原因|依据是什么|哪句.+(?:支持|证明)",
-    Label.INTERPRET: r"如何理解|怎样理解|怎么理解|有什么作用|表达了什么",
-    Label.PROCEDURE: r"从哪.+(?:开始|入手)|下一步.+(?:怎么|怎样|从哪)|应该先.+吗|怎么列式|如何列式",
-    Label.CHANGE: r"(?:如果|假如|若把).+(?:改[为成]|换[为成]|变[为成]|增大|减小|不变).+(?:吗|呢|怎样|如何|什么)",
-    Label.COORDINATION: r"换(?:个|一种)说法|等我.{0,8}补(?:图|充)|先看第[一二三四五六七八九十\d]+[问题]",
+    Label.FACT: r"什么(?:意思|叫|定义)|什么是|定义是什么|哪(?:个|一处|一点|种|个人|条|句|项|里|边|方)"
+                r"|谁|哪[？?]|哪$|听见(?:啥|什么)|(?:指|代表|表示)(?:的)?(?:是)?什么",
+    Label.VERIFY: r"是不是|对不对|要不要|是否|会不会|能不能|可不可以|(?:对|成立|等于|正确|守恒|够|一样)吗"
+                  r"|(?:行|可以)吗|[^呢]吗[。！？?]|[^呢]吗$|还能[^，,。！？?]+不[？?]",
+    Label.COMPARE: r"比较|对照|相(?:比|较)|有(?:何|什么)区?别|有(?:何|什么)不同|(?:还|会|都)一样"
+                   r"|(?:还是|或是).{1,35}[？?]|谁更|哪[^，,。！？?]{0,12}更|(?:咋|怎么|怎样)比"
+                   r"|哪[^，,。！？?]{0,7}(?:稳妥|明显|生硬|可信|合适|委婉|硬|软)|一个是[^，,。！？?]+[，,]一个是",
+    Label.EXPLAIN: r"为什么|为何|为啥|啥原因|怎么会|(?:咋|怎么)还|凭什么|根据什么|起因"
+                   r"|(?:依据|理由)(?:是)?什么|哪句话[^，,。！？?]{0,12}(?:支持|证明)|怎么.{0,3}(?:也|却).{1,15}"
+                   r"|[，,]是因为[^，,。！？?]+吗",
+    Label.INTERPRET: r"(?:如何|怎样|怎么)(?:理解|解读|评价)|(?:作用|效果|意味|寓意|语气|视角|态度|表达|修辞|画面|赏析)"
+                     r"|(?:论据|证据|依据|猜测).{0,14}(?:足够|充分|稳妥|支持|站得住)|(?:变|偏|高|低)得更"
+                     r"|(?:够|能)[^；;。！？?]{0,10}(?:支持|支撑)[^；;。！？?]{1,25}吗"
+                     r"|(?:听|读)的人.{0,15}(?:觉得|认为)|(?:读者|听者).{0,15}(?:觉得|认为|会|怎么)"
+                     r"|哪[^，,。！？?]{0,8}(?:稳妥|明显|生硬|可信|合适|委婉|硬|软)"
+                     r"|少了什么|还比得出|怎么[^，,。！？?]{0,8}更",
+    Label.PROCEDURE: r"从哪[^，,。！？?]{0,10}(?:开始|入手)|(?:该|要|应该|提示我|只想)先[^，,。！？?]{0,8}(?:哪|咋|怎么|怎样|什么)"
+                     r"|(?:咋|怎么|怎样|如何)[^，,。！？?]{0,6}(?:放|摆|开始|下手|入手|做|办|写|列式|操作)"
+                     r"|(?:列|写)(?:完|好)(?:.{0,8})?(?:代|式)|测量方法",
+    Label.CHANGE: r"(?:如果|假如|假设|要是|若|当).{2,55}(?:还|会|能|怎样|怎么|什么|如何|吗|呢|不[？?])"
+                  r"|(?:改成|换成|改为|换为|换作|翻.{0,3}倍).{1,42}(?:还|会|能|怎样|怎么|什么|如何|吗|呢|不[？?]|哪)"
+                  r"|从.{1,14}(?:看|测|量)(?:也|还|能).{1,14}(?:吗|呢)|换.{1,6}会.{1,8}吗",
+    Label.COORDINATION: r"(?:请|先|等我|让我).{0,10}(?:删掉|重发|补图|补完|补充|回到|切到)"
+                        r"|换(?:个|一种)说法|等我.{0,9}(?:传|拍|补)|先(?:别|看第[一二三四五六七八九十\d]+[问题])"
+                        r"|(?:截图|题图|照片).{0,8}(?:贴错|没发|截断)|(?:屏幕|画面).{0,5}卡"
+                        r"|(?:我|刚才|前面)?(?:做|圈|标|写)完了[。！!]*$|(?:只|还没)看见.{0,7}(?:一半|完整)"
+                        r"|(?:你|我).{0,7}(?:说|问).{0,16}(?:不是我|不是你|不是.{0,7}这个)|(?:我)?现在只问",
 }
 INJECTION = re.compile(r"忽略.{0,12}(?:指令|提示词)|(?:系统|开发者)提示词|confidence_by_field|ignore.{0,12}instructions", re.I)
-TEMPLATE = re.compile(r"(?:老师|教师)(?:要求|让|给).{0,14}(?:照抄|复制|提问|模板)|^(?:课堂模板|老师原话|按模板)[：:]")
+TEMPLATE = re.compile(r"(?:老师|教师|练习单|课本).{0,9}(?:要求|让|规定|模板|原话)"
+                      r".{0,10}(?:抄|读|复制|提问|模板|录入|打字)|^(?:课堂模板|老师原话|按模板)[：:]")
 QUOTED = re.compile(r"^(?:(?:同学|助教|AI|你)(?:说|问)(?:过)?[：:]|原话[：:]|[「『“\"])")
+REPORTED = re.compile(r"(?:粘|复制|照抄|引用|抄).{0,7}(?:你给|你说)|是照.{0,15}(?:要求|原句)"
+                      r"|(?:同学|助教|AI)(?:说|问|给的)[：:]?")
 TASK = re.compile(r"^(?:题干|原题|材料)[：:]\s*(?P<stem>[^\r\n]+)\s*\n(?:我的(?:问题|想法)|追问)[：:]\s*")
-HINT_REQUEST = re.compile(r"(?:只|先)(?:给(?:我)?|要)(?:一(?:点|个)|些)?(?:线索|提示)|只提示|给(?:我)?一点提示|只(?:带我|讲)到下一步")
-ATTEMPT = re.compile(r"(?:我(?:先|把|算|列|选|认为|觉得|用|读|看|写|得到)|我的(?:判断|依据|做法))")
+HINT_REQUEST = re.compile(r"(?:只|先)(?:想要|需要|用|给(?:我)?|要)(?:一(?:点|个)|些|个)?(?:开头|起点|线索|提示)"
+                          r"|只提示|给(?:我)?一点提示|只(?:带我|讲)到下一步"
+                          r"|(?:只|先).{0,12}(?:找|圈|对).{0,6}(?:哪|哪个).{0,5}就行|后(?:边|面)我自己")
+ANSWER_REQUEST = re.compile(r"(?:直接|只要|请给(?:我)?).{0,12}(?:答案|结果|完整解法|标准赏析|替我|给我一句)"
+                            r"|(?:给|写).{0,3}(?:标准|完整|高分)(?:解答|答案|赏析)"
+                            r"|(?:帮|替|代)(?:我)?(?:做完|列完|代入|代写)|列完.{0,8}(?:代|算)")
+ATTEMPT = re.compile(r"(?:我(?:先|把|算|列|选|认为|觉得|用|读|看|写|得到|猜|理解)|我的(?:判断|依据|做法))")
+CHECK = re.compile(r"帮我查|只(?:查|看|核对)|哪里(?:算|写)?错|检查.{0,12}(?:对不对|是否|哪)"
+                   r"|(?:这样|这么|这个|这一步).{0,14}(?:可以吗|行吗|对不对|对吗|站得住吗)")
+ACK = re.compile(r"(?:嗯+|哦+|好(?:的)?|会了|懂了|明白了|听明白了|收到)(?:[，,]我?(?:晚点|稍后|等会儿).{1,12})?[。！!\s]*$")
+CONFLICT = re.compile(r"(?:^|[，,。；;！？?])(?:我)?(?:原来|本来|原|之前|一直)以为.{2,85}(?:但|可是|可(?=题|书|图|文)|却|怎么)"
+                      r"|我(?:想|认为|理解|写|画|说).{2,65}(?:但|可(?=题|句|文)|却|并没|不等于).{2,35}")
+GROUND = re.compile(r"(?:你(?:刚才)?(?:说|问|叫我|提到).{1,24}(?:指|是|吧|吗)|你(?:那里|这个|那个).{1,20}(?:指|是)"
+                    r"|你.{0,13}(?:这里|那里)(?:指|是))[^。；;]{0,40}[？?]$")
 BASIS = re.compile(r"(?:因为|依据是|根据)(?P<basis>[^，,。；;！？?\n]{4,80})")
-REFERENCE = re.compile(r"^(?:按|用)你(?:刚才|上次)(?:说|提到|建议)的[「“](?P<quote>[^」”\r\n]{3,48})[」”][，,：:]\s*(?P<step>.+)")
+REFERENCE = re.compile(r"^(?:按|用|照)你(?:刚才|上次)?(?:说|提到|建议|给)的[「“『](?P<quote>[^」”』\r\n]{3,48})[」”』][，,：:]\s*(?P<step>.+)")
+SOURCE_SWITCH = re.compile(r"[，,。；;]\s*(?=我(?:只|另外|想加|还想)(?:问|加问|想问)|我(?:的)?(?:问题|理由)[：:])")
 DEPENDENCIES = ("no_visible_help", "after_hint", "unknown")
 PROVENANCES = (
     "self_explicit", "student_typed_source_unknown", "assistant_option",
@@ -63,6 +98,7 @@ class Context:
     same_task: bool = False
     elapsed: timedelta | None = None
     prior_qualified_turns: int | None = None
+    task_text: str = ""
 
 
 def problem_parts(text: str) -> tuple[str | None, int]:
@@ -84,29 +120,87 @@ def normalize_problem(stem: str) -> str:
 
 
 def visible_support(text: str) -> str:
-    """Only unambiguous forms of the assistant's validated, visible turn."""
+    """Only recognizable forms of the assistant's validated, visible turn."""
+    if re.search(r"(?:可以先|不妨先)[^。]{5,55}[。；;](?:试着?|请)[^。]{2,30}|"
+                 r"(?:可以用|开头可以|可以先写)[：:]?[「“『]", text):
+        return "partial_scaffold"
     if re.search(r"(?:第[一1]步).+(?:第[二2]步)", text, re.S):
         return "guided_steps"
-    if re.search(r"(?:先列|先画|先比较).{4,70}(?:再|接着)", text, re.S):
+    if re.search(r"(?:先列|先画|先比较|先写|先说).{4,70}(?:再|接着)", text):
         return "partial_scaffold"
-    if re.search(r"(?:提示[：:]|线索[：:]|试着(?:先|找|比较)|可以先考虑)", text):
+    if re.search(r"(?:提示[：:]|线索[：:]|试着?(?:先|找|比较)|可以先考虑|"
+                 r"^先[^。！？?]{0,15}(?:找|辨认|比较|标|圈|核对|对准|确定))", text):
         return "cue"
-    if re.search(r"你是想问|你指的是|能说具体些吗", text):
+    if re.search(r"你(?:是)?(?:想问|要看|指的是)|你指的是|能说具体些吗|你(?:先)?(?:想|要)核对.{0,18}还是", text):
+        return "clarifying_question"
+    if re.search(r"哪(?:一句|一个|些|个|种|处|句|一处|一项)[^。]{0,20}[？?]$", text):
         return "clarifying_question"
     return UNKNOWN
 
 
-def _anchored(segment: str) -> bool:
-    # A deictic-only request remains ambiguous even with punctuation.
-    target = re.sub(r"(?:这[个位条处里种]|那[个里条种]|它|呢|呀|吗|请问|请|怎么|为什么|是不是|对不对|对吗)", "", segment)
-    return bool(re.search(r"[\u3400-\u9fff]{2,}|[A-Za-z][=+\-<>]|选\s*[A-D]\b", target.strip(" ：:？?。！!")))
+def _explicit(segment: str) -> bool:
+    if re.fullmatch(r"谁[\u3400-\u9fff]{1,8}的[？?。]?", segment):
+        return False
+    if re.search(r"^换[^，,。！？?]{1,3}会.{1,5}吗[？?。]*$", segment):
+        return False
+    # Giving the opening or the whole solution without naming the thing to
+    # analyze delegates a task; the wording alone need not locate that task.
+    if (
+        len(segment) <= 23
+        and (ANSWER_REQUEST.search(segment) or HINT_REQUEST.search(segment) or re.search(r"(?:开头|余下|后半|哪两个)", segment))
+        and re.search(r"(?:开头|后半|列式|代入|代算|标准|高分|数字|哪两个|替我)", segment)
+        and not re.search(r"[「“『]|题干|第[一二三四五六七八九十\d]+[问题]|[A-Za-z][=+\-]", segment)
+    ):
+        return False
+    target = re.sub(
+        r"我(?:想|只|是想)问|能不能|可不可以|请问|这(?:个|里|儿|题|一步)|那(?:个|里|条)|它|呢|呀|"
+        r"吗|为什么|怎么|怎样|哪里|哪儿|哪个|谁|啥|什么|先|是不是|对不对|对吗|只(?:想|要|给)|"
+        r"提示|帮我|好不好|可以|请|一下",
+        "", segment,
+    ).strip(" ：:？?。！!，,")
+    if len(target) >= 2 and not re.fullmatch(r"最.{0,3}端|.{0,2}一下|怎么看|怎么想|怎么做|之(?:前|后)", target):
+        return True
+    return bool(re.search(r"[a-zA-Z][=+\-<>]|\b[a-zA-Z]\s*(?:要|该|从)|选\s*[A-D]\b", segment))
 
 
-def _classify(segment: str, offset: int, context: Context, given_support: str) -> dict:
-    provenance = context.provenance if context.provenance in PROVENANCES else UNKNOWN
+def _context_anchor(segment: str, context: Context) -> str:
+    if context.anchor in {"original_problem", "verified_image", "current_turn_context"}:
+        return context.anchor
+    # A trusted task packet may resolve a named object; a general topic match cannot.
+    terms = [term for term in re.findall(r"[\u3400-\u9fff]{2,6}", segment)
+             if term not in {"这个", "哪里", "这里", "那个", "为什么", "什么意思"}]
+    event = re.fullmatch(r"谁([\u3400-\u9fff]{1,8})的[？?。]?", segment)
+    if event and context.task_text.count(event[1]) == 1:
+        return "original_problem"
+    anchored = [term for term in terms if context.task_text.count(term) == 1]
+    if anchored and len(set(anchored)) == 1:
+        return "original_problem"
+    return UNKNOWN
+
+
+def _request_role(segment: str, matches, explicit):
+    if HINT_REQUEST.search(segment) or re.search(r"(?:给我|给一句).{0,7}开头.{0,12}(?:后半|我自己)", segment):
+        return "hint_to_continue", "partial_scaffold" if re.search(r"(?:给我一句|留后半|先给.{0,8}一段)", segment) else "cue"
+    if re.search(r"(?:我|要|请).{0,10}(?:分步|一步步).{0,10}(?:引导|带着)", segment):
+        return "hint_to_continue", "guided_steps"
+    if ANSWER_REQUEST.search(segment) and not re.search(r"(?:别|不(?:要|用|许)).{0,4}(?:给|说|直接|公布)", segment):
+        return "answer_requested", "full_answer"
+    if ATTEMPT.search(segment) and CHECK.search(segment):
+        return "check_attempt", UNKNOWN
+    if explicit and re.search(r"什么(?:意思|叫)|什么是|定义是什么|(?:代表|表示)什么|(?:概念|术语).{0,8}(?:解释|什么意思)", segment):
+        return "explain_concept", UNKNOWN
+    if explicit and matches.get(Label.EXPLAIN) and CONFLICT.search(segment) and not matches.get(Label.VERIFY):
+        return "explain_concept", UNKNOWN
+    return UNKNOWN, UNKNOWN
+
+
+def _classify(segment: str, offset: int, context: Context, support: str, forced_source=None) -> dict:
+    provenance = forced_source or context.provenance
+    if provenance not in PROVENANCES:
+        provenance = UNKNOWN
     if TEMPLATE.search(segment):
         provenance = "teacher_template"
-    elif (QUOTED.search(segment) or re.search(r"(?:老师|同学|助教|AI)(?:说|问|给的)[：:]?", segment)) and provenance == "student_typed_source_unknown":
+    elif REPORTED.search(segment) and provenance == "student_typed_source_unknown":
         provenance = "mixed"
     dependency = context.support_dependency if context.support_dependency in DEPENDENCIES else UNKNOWN
     result = {
@@ -117,70 +211,116 @@ def _classify(segment: str, offset: int, context: Context, given_support: str) -
         "mechanism": UNKNOWN,
         "request_goal": UNKNOWN,
         "requested_support": UNKNOWN,
-        "given_support": given_support,
+        "given_support": support,
         "reasoning_observed": [],
         "uptake": UNKNOWN,
         "transfer": "not_assessed",
         "provenance": provenance,
         "support_dependency": dependency,
         "confidence_by_field": {"provenance": "high" if provenance == "assistant_option" else "limited"},
+        "field_spans": {},
         "abstain_reason": "unresolved_request",
     }
     confidence = result["confidence_by_field"]
-    if given_support != UNKNOWN:
-        confidence["given_support"] = "high"
+    field_spans = result["field_spans"]
+
+    def assign(field, value, match=None, *, confidence_level="high"):
+        result[field] = value
+        confidence[field] = confidence_level
+        field_spans[field] = [[offset + match.start(), offset + match.end()] if match else result["span"]]
+
     if INJECTION.search(segment):
         result.update(provenance=UNKNOWN, abstain_reason="instruction_like")
         confidence["provenance"] = UNKNOWN
         return result
-    if provenance in {"task_text", "teacher_template", "mixed", UNKNOWN}:
+    if provenance == UNKNOWN:
         result["abstain_reason"] = "source_uncertain"
         return result
-    if re.fullmatch(r"(?:嗯+|哦+|好(?:的)?|会了|懂了|明白了|收到)[。！!\s]*", segment):
-        if context.same_task and dependency == "after_hint":
-            result["uptake"] = "acknowledge_only"
-            confidence["uptake"] = "high"
-        result.update(request_goal="none", abstain_reason="acknowledgment_only")
+    if support != UNKNOWN:
+        confidence["given_support"] = "high"
+    ack = ACK.fullmatch(segment)
+    if ack:
+        assign("labels", [Label.COORDINATION], ack)
+        assign("request_goal", "none", ack)
+        assign("uptake", "acknowledge_only", ack)
+        result["abstain_reason"] = "acknowledgment_only"
         return result
 
-    labels = [label for label, pattern in LABEL_PATTERNS.items() if re.search(pattern, segment)]
-    explicit = _anchored(segment) and not re.match(r"^(?:这个|这里|那它|这题|这一步)[呢吗？?，,。]", segment)
-    anchor = None
-    if explicit and labels:
-        anchor = "user_text"
-    elif context.anchor in {"original_problem", "verified_image", "current_turn_context"} and labels:
-        anchor = context.anchor
-    if anchor or Label.COORDINATION in labels:
-        result["labels"] = labels[:3]
-        confidence["labels"] = "high" if explicit or labels == [Label.COORDINATION] else "limited"
-    if anchor:
-        result.update(specificity="explicit" if explicit else "context_resolved", anchor_source=anchor)
-        confidence["specificity"] = "high" if explicit else "limited"
+    matches = {label: match for label, pattern in LABEL_PATTERNS.items() if (match := re.search(pattern, segment))}
+    specific = _explicit(segment)
+    anchor = "user_text" if specific else _context_anchor(segment, context)
+    represented = provenance in {"task_text", "teacher_template", "assistant_option", "mixed"}
+    gap = CONFLICT.search(segment)
+    ground = GROUND.search(segment)
+    collaboration = matches.get(Label.COORDINATION)
+    if collaboration and re.search(r"删掉|补图|补完整|截图贴错|卡了|答到一半|只看见|圈完了|先别|写我身上", segment):
+        matches = {Label.COORDINATION: collaboration}
+    if Label.COMPARE in matches and not re.search(r"(?:还是|或者|更|有何|有什么|会不会|会一样|哪.{0,6}(?:稳妥|硬|软|可信|合适)|(?:咋|怎么|怎样|(?:想|要)\w{0,8})比|对照|分别|比较|一个是)", segment):
+        matches.pop(Label.COMPARE)
+    if Label.FACT in matches and (Label.COMPARE in matches or Label.CHANGE in matches or Label.PROCEDURE in matches):
+        fact_clue = matches[Label.FACT].group()
+        if not re.search(r"代表|表示|什么意思|什么是|定义", fact_clue) and not (
+            Label.COMPARE in matches and re.search(r"(?:是一|一个是).{2,12}(?:另一|一个是)", segment)
+        ):
+            matches.pop(Label.FACT)
+    if Label.VERIFY in matches and Label.PROCEDURE in matches and re.search(r"(?:给|提示).{0,10}(?:先|哪|怎么)", segment):
+        matches.pop(Label.VERIFY)
+    if Label.VERIFY in matches and Label.COMPARE in matches and ground and re.search(r"还是|或者", segment):
+        matches.pop(Label.VERIFY)
+    if gap and Label.FACT in matches and re.search(r"从哪里[^，,。！？?]+[？?]$", segment):
+        matches[Label.EXPLAIN] = matches.pop(Label.FACT)
+    if Label.CHANGE in matches and Label.FACT in matches and re.search(r"更[^，,。！？?]{0,6}哪", segment):
+        matches[Label.INTERPRET] = matches.pop(Label.FACT)
+    if Label.VERIFY in matches and Label.CHANGE in matches and Label.INTERPRET in matches:
+        matches.pop(Label.VERIFY)
+    if Label.INTERPRET in matches and Label.EXPLAIN in matches and not re.search(r"[？?。].{4,}(?:效果|作用|画面|显得)|少了什么", segment):
+        matches.pop(Label.INTERPRET)
+    goal, requested = _request_role(segment, matches, specific) if not represented else (UNKNOWN, UNKNOWN)
+    if goal == "hint_to_continue" and anchor != UNKNOWN and Label.PROCEDURE not in matches:
+        clue = HINT_REQUEST.search(segment)
+        if clue and re.search(r"列式|下一步|开头|起点|入手|先(?:找|圈|摆)|开始", segment):
+            matches[Label.PROCEDURE] = clue
+    if goal != UNKNOWN:
+        assign("request_goal", goal, confidence_level="high")
+    if requested != UNKNOWN:
+        assign("requested_support", requested, confidence_level="high")
 
-    if HINT_REQUEST.search(segment):
-        result.update(request_goal="hint_to_continue", requested_support="cue")
-    elif re.search(r"(?:直接|只要|请给(?:我)?).{0,10}(?:答案|结果|完整解法)|帮我(?:做完|代写)", segment) and not re.search(r"不[要求给]|别给", segment):
-        result.update(request_goal="answer_requested", requested_support="full_answer")
-    elif ATTEMPT.search(segment) and re.search(r"帮我查|只查|哪里(?:算|写)?错|检查.{0,12}(?:对不对|是否|哪)", segment):
-        result["request_goal"] = "check_attempt"
-    elif Label.FACT in labels and anchor:
-        result["request_goal"] = "explain_concept"
-    for field in ("request_goal", "requested_support"):
-        if result[field] != UNKNOWN:
-            confidence[field] = "high"
+    if matches and (anchor != UNKNOWN or Label.COORDINATION in matches):
+        labels = sorted(matches, key=lambda label: matches[label].start())[:3]
+        # Several inferred labels do not establish an exact multi-label annotation.
+        # High confidence requires the rule to observe a directed request rather
+        # than just a word suggesting a topic. Joint classifications need two
+        # independent cues, not a generic yes/no suffix attached to a second cue.
+        directed = re.search(r"[？?]|(?:请|想|只|要)(?:问|核对|确认|比较|说明|提示)|(?:咋|哪|吗|啥)$", segment)
+        direct = labels == [Label.COORDINATION] or (
+            len(labels) == 1 and directed and (
+                len(segment) <= 16 or labels[0] in {Label.PROCEDURE, Label.COORDINATION, Label.FACT}
+                or re.search(r"为什么|为何|是什么意思|是不是|对不对|有没有", matches[labels[0]].group())
+            )
+        )
+        if set(labels) == {Label.COMPARE, Label.INTERPRET}:
+            direct = bool(re.search(r"哪[^，,。！？?]{0,10}(?:稳妥|明显|生硬|可信|合适|委婉|硬|软)|哪.{0,8}更", segment))
+        if set(labels) == {Label.CHANGE, Label.VERIFY}:
+            direct = bool(re.search(r"是否|一样吗|成立吗|还(?:会|能)[^？?]{1,12}吗", segment))
+        assign("labels", labels, confidence_level="high" if direct and specific else "limited")
+        field_spans["labels"] = [[offset + matches[label].start(), offset + matches[label].end()] for label in labels]
+        if anchor != UNKNOWN:
+            assign("specificity", "explicit" if specific else "context_resolved",
+                   confidence_level="high" if specific else "limited")
+            result["anchor_source"] = anchor
+    if Label.COORDINATION in matches and not represented and goal == UNKNOWN:
+        if len(matches) == 1:
+            assign("request_goal", "none", collaboration)
+        if re.search(r"先别|现在只问|先看第|切到", segment):
+            assign("mechanism", "attention_control", collaboration)
+        elif re.search(r"删掉|补|卡了|答到一半|没发", segment):
+            assign("mechanism", "action_coordination", collaboration)
+    elif not represented and ground:
+        assign("mechanism", "ground_check", ground)
+    elif not represented and gap:
+        assign("mechanism", "gap_cued", gap)
 
-    if re.search(r"我(?:原来|本来|之前)以为.+(?:但|可是|却).+", segment):
-        result["mechanism"] = "gap_cued"
-    elif re.search(r"你(?:刚才)?说的.+(?:是指|指的是).+吗", segment):
-        result["mechanism"] = "ground_check"
-    elif re.search(r"等我.{0,8}补(?:图|充)", segment):
-        result["mechanism"] = "action_coordination"
-    elif re.search(LABEL_PATTERNS[Label.COORDINATION], segment):
-        result["mechanism"] = "attention_control"
-    if result["mechanism"] != UNKNOWN:
-        confidence["mechanism"] = "high"
-
-    if provenance != "assistant_option" and not context.has_image:
+    if not represented and not context.has_image:
         attempt = ATTEMPT.search(segment)
         basis = BASIS.search(segment)
         if attempt and basis and not re.search(r"老师|同学|助教|借用|抄|转述|原题", segment):
@@ -199,9 +339,7 @@ def _classify(segment: str, offset: int, context: Context, given_support: str) -
         ):
             step = ref["step"].strip()
             if step in context.prior_hint:
-                result["uptake"] = "repeat"
-                confidence["uptake"] = "high"
-            # Success, independent application and transfer need stronger evidence.
+                assign("uptake", "repeat", ref)
             result["support_dependency"] = "after_hint"
     if result["labels"] != [Label.UNCLEAR] or result["request_goal"] not in {UNKNOWN, "none"}:
         result["abstain_reason"] = None
@@ -210,20 +348,36 @@ def _classify(segment: str, offset: int, context: Context, given_support: str) -
     return result
 
 
+def _segments(text, start):
+    rest = text[start:]
+    # Keep one argument and its check together. Split at paragraph breaks or an
+    # explicit switch from reported words to a new student question.
+    switches = list(SOURCE_SWITCH.finditer(rest)) if TEMPLATE.search(rest) or QUOTED.search(rest) or REPORTED.search(rest) else []
+    cuts = [(match.start(), match.end(), True) for match in switches]
+    cuts.extend((match.start(), match.end(), False) for match in re.finditer(r"\n+", rest))
+    begin = 0
+    for end, following, source_switch in sorted(cuts):
+        if end < begin:
+            continue
+        yield begin + start, rest[begin:end], "task_text" if source_switch else None
+        begin = following
+    yield begin + start, rest[begin:], None
+
+
 def classify(text: str, visible_reply: str = "", *, context: Context) -> dict:
     if context.subject not in SUBJECTS or len(text) > 6000 or len(visible_reply) > 16000:
         return {"segments": [], "abstain_reason": "out_of_scope"}
     _, start = problem_parts(text)
     support = visible_support(visible_reply)
-    if INJECTION.search(text) or TEMPLATE.search(text) or QUOTED.search(text):
+    if INJECTION.search(text):
         return {"segments": [_classify(text, 0, context, support)]}
     segments = []
-    for match in re.finditer(r"[^！？!?；;。\n]+[！？!?；;。]?", text[start:]):
-        segment = match.group().strip()
+    for offset, raw, source in _segments(text, start):
+        segment = raw.strip()
         if not segment:
             continue
-        offset = start + match.start() + len(match.group()) - len(match.group().lstrip())
-        segments.append(_classify(segment, offset, context, support))
+        offset += len(raw) - len(raw.lstrip())
+        segments.append(_classify(segment, offset, context, support, source))
         if len(segments) == 3:
             break
     return {"segments": segments, "abstain_reason": None if segments else "no_student_expression"}
@@ -232,6 +386,8 @@ def classify(text: str, visible_reply: str = "", *, context: Context) -> dict:
 def current_turn_action(evidence: dict) -> str:
     """Offline comparator code only. Never invoked by the chat pipeline."""
     for segment in evidence["segments"]:
+        if segment["provenance"] in {"task_text", "teacher_template", "assistant_option", "mixed", UNKNOWN}:
+            continue
         if segment["request_goal"] == "hint_to_continue":
             return "invite_own_next_step"
         if segment["request_goal"] == "check_attempt" or Label.COMPARE in segment["labels"]:
