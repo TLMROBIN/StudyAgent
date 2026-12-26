@@ -157,10 +157,24 @@ def put_preferences(payload: PreferenceUpdate, response: Response, db: DbSession
     return data
 
 
+def _still_visible(db, student_id: int, subject: str, config_revision: int, preference_revision: int) -> bool:
+    config = profiles.read_config(db)
+    if config.revision != config_revision:
+        return False
+    current = db.get(User, student_id, populate_existing=True)
+    pref = profiles.current_preference(db, student_id)
+    return bool(current and pref and pref.record_enabled and pref.revision == preference_revision
+                and profiles.eligible_user(current, config, subject))
+
+
 @router.get("/me")
 def get_summary(subject: Subject, db: DbSession, student: CurrentStudent):
-    return profiles.summary(db, profiles.current_preference(db, student.id), student, profiles.read_config(db),
-                            subject, now=profiles.now_utc())
+    pref = profiles.current_preference(db, student.id)
+    config = profiles.read_config(db)
+    data = profiles.summary(db, pref, student, config, subject, now=profiles.now_utc())
+    if data["status"] != "disabled" and not _still_visible(db, student.id, subject, config.revision, pref.revision):
+        return profiles.summary(db, None, student, config, subject, now=profiles.now_utc())
+    return data
 
 
 @router.get("/me/evidence")
@@ -169,19 +183,24 @@ def get_evidence(subject: Subject, db: DbSession, student: CurrentStudent,
                  cursor: Annotated[str | None, Query(max_length=120)] = None):
     position = _parse_cursor(cursor, student.id, subject) if cursor else None
     pref = profiles.current_preference(db, student.id)
-    if not pref or not pref.record_enabled or not profiles.eligible_user(student, profiles.read_config(db), subject):
-        return {"items": [], "next_cursor": None}
+    config = profiles.read_config(db)
+    empty = {"items": [], "next_cursor": None}
+    if not pref or not pref.record_enabled or not profiles.eligible_user(student, config, subject):
+        return empty
     query = profiles.visible_query(pref, subject, profiles.now_utc()).where(
         Evidence.state == "ready",
     )
     if position:
         query = query.where(tuple_(Evidence.source_at, Evidence.id) < position)
     rows = db.scalars(query.order_by(Evidence.source_at.desc(), Evidence.id.desc()).limit(limit + 1)).all()
-    return {
+    data = {
         "items": [profiles.summarize_row(row) for row in rows[:limit]],
         "next_cursor": _cursor_token(student.id, subject, rows[limit - 1].source_at, rows[limit - 1].id)
         if len(rows) > limit else None,
     }
+    if rows and not _still_visible(db, student.id, subject, config.revision, pref.revision):
+        return empty
+    return data
 
 
 @router.patch("/me/evidence/{evidence_id}")

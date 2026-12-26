@@ -366,3 +366,28 @@ def test_existing_stats_exports_omit_question_evidence(local):
                     assert "隐私合成标识甲乙丙" not in str(value)
                     assert "提问记录" not in str(value)
         workbook.close()
+
+
+def test_profile_reads_recheck_a_switch_that_changes_during_response(local, monkeypatch):
+    factory, client = local
+    _enable_history_fixture(local)
+    _record(factory, _seed(factory))
+    render = profiles.summarize_row
+
+    def close_pilot_after_loading(row):
+        with factory.begin() as db:
+            config = profiles.read_config(db)
+            config.enabled = False
+            config.revision += 1
+            config.changed_at = profiles.now_utc()
+            profiles.record_config(db, config, 3)
+        return render(row)
+
+    monkeypatch.setattr(profiles, "summarize_row", close_pilot_after_loading)
+    response = client.get(BASE_URL + "/evidence?subject=物理")
+    assert response.status_code == 200 and response.json() == {"items": [], "next_cursor": None}
+    assert client.get(BASE_URL + "?subject=物理").json()["status"] == "disabled"
+    assert client.patch(BASE_URL + "/evidence/1", headers={"If-Match": "1"},
+                        json={"action": "correct", "reason_code": "wrong_source"}).status_code == 404
+    assert client.delete(BASE_URL + "/evidence?scope=all&generation=1",
+                         headers={"If-Match": "1"}).status_code == 204
