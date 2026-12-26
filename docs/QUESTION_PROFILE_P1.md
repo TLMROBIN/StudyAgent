@@ -12,9 +12,9 @@
 | `PUT /me/preferences` | `If-Match: "0"`，请求 `{"record_enabled":true}`，可附 `notice_version:"question-profile-p1"`。返回更新后的偏好和 ETag。关闭请求可在试点停用时提交。 |
 | `GET /me?subject=物理` | `status` 为 `disabled`、`no_evidence`、`collecting` 或 `ready`，并返回 `window_days:28`、`distinct_tasks`、`known_tasks`、`observations`、`updated_at`、`coverage_truncated`、`records_may_be_incomplete`。观察有 `action`、`description`、`source_count`、`supporting_tasks`、`after_hint`（适用时 true，否则 null）及最多两个 `evidence_ids`；满足条件才有 `comparison.previous/recent`，分别含 `known_tasks` 和 `supporting_tasks`。 |
 | `GET /me/evidence?subject=物理&limit=10` | 返回 `{"items":[...],"next_cursor":null}`。最多每页 30 条。下一页传 `cursor`。分页游标绑定本人与学科，换号或换学科重新加载。 |
-| `PATCH /me/evidence/17` | 证据 `If-Match`，请求 `{"action":"correct","reason_code":"wrong_source"}`，或 `{"action":"undo_correction"}`。原因另支持 `wrong_action`、`wrong_context`。响应返回更新后的证据项及其 ETag。 |
+| `PATCH /me/evidence/17` | 证据 `If-Match`，请求 `{"action":"correct","reason_code":"wrong_source"}`，或 `{"action":"undo_correction"}`。原因另支持 `wrong_action`、`wrong_context`，也可明确声明 `from_teacher_or_template`、`from_assistant_option`、`wrong_image_or_question` 或 `solved_on_paper`。声明不会升级为已验证来源或迁移。响应返回更新后的证据项及其 ETag。 |
 | `DELETE /me/evidence/17` | 传证据修订。成功返回 204。 |
-| `DELETE /me/evidence?subject=物理` 或 `?scope=all` | 前端先明确展示删除范围，传当前偏好 ETag。成功返回 204 和新偏好 ETag。 |
+| `DELETE /me/evidence?subject=物理` 或 `?scope=all&generation=2` | 前端先明确展示删除范围，传当前偏好 ETag。全删同时校验偏好返回的 generation。成功返回 204 和新偏好 ETag。 |
 
 证据示例
 
@@ -28,6 +28,7 @@
   "uptake_status": "unknown",
   "revision": 1,
   "correction_code": null,
+  "can_undo_correction": false,
   "conversation_id": 41,
   "user_message_id": 85
 }

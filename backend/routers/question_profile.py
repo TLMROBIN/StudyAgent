@@ -23,7 +23,10 @@ from backend.services import question_profile_service as profiles
 from backend.services.question_profile_collector import question_profile_collector
 
 Subject = Literal["物理", "语文"]
-Reason = Literal["wrong_source", "wrong_action", "wrong_context"]
+Reason = Literal[
+    "wrong_source", "wrong_action", "wrong_context",
+    "from_teacher_or_template", "from_assistant_option", "wrong_image_or_question", "solved_on_paper",
+]
 IfMatch = Annotated[str | None, Header(alias="If-Match", max_length=24)]
 EvidenceId = Annotated[int, Path(gt=0, le=2**63 - 1)]
 
@@ -242,17 +245,21 @@ def delete_evidence(evidence_id: EvidenceId, db: DbSession, student: CurrentStud
 
 @router.delete("/me/evidence", status_code=204)
 def delete_scope(db: DbSession, student: CurrentStudent, if_match: IfMatch = None,
-                 subject: Subject | None = None, scope: Literal["all"] | None = None):
+                 subject: Subject | None = None, scope: Literal["all"] | None = None,
+                 generation: Annotated[int | None, Query(ge=0, le=2**63 - 1)] = None):
     expected = _match(if_match)
     if (subject is None) == (scope is None):
         raise HTTPException(422, "必须指定一个学科或 scope=all")
+    if (scope == "all") != (generation is not None):
+        raise HTTPException(422, "全部删除需要当前世代")
     profiles.begin_write(db)
     pref = profiles.current_preference(db, student.id)
     current = pref.revision if pref else 0
     mutation = "delete_all" if scope else f"delete_{subject}"
-    if pref and pref.last_mutation == mutation and expected == current - 1:
+    if (pref and pref.last_mutation == mutation and expected == current - 1
+            and (scope is None or generation == pref.generation - 1)):
         return Response(status_code=204, headers={"ETag": f'"{current}"'})
-    if expected != current:
+    if expected != current or (scope and generation != (pref.generation if pref else 0)):
         raise _conflict()
     if pref is None:
         return Response(status_code=204, headers={"ETag": '"0"'})

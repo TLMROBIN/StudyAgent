@@ -157,7 +157,7 @@ def test_visible_rows_pagination_origin_and_cross_owner(local):
     assert page.json()["items"][0]["source_status"] == "assistant_option"
     assert set(page.json()["items"][0]) == {
         "id", "occurred_at", "task_label", "actions", "source_status", "uptake_status",
-        "revision", "conversation_id", "user_message_id", "correction_code",
+        "revision", "conversation_id", "user_message_id", "correction_code", "can_undo_correction",
     }
     assert client.get(BASE_URL + "/evidence", params={"subject": "语文", "cursor": cursor}).status_code == 422
     assert client.get(BASE_URL + "/evidence", params={"subject": "物理", "cursor": cursor},
@@ -242,8 +242,10 @@ def test_lease_optout_delete_and_conversation_visibility(local):
                         json={"action": "correct", "reason_code": "wrong_context"}).status_code == 404
     assert _configure(client, revision=1, enabled=False).status_code == 200
     assert _preference(client, revision=2, enabled=False).status_code == 200
-    assert client.delete(f"{BASE_URL}/evidence?scope=all", headers={"If-Match": "3"}).status_code == 204
-    assert client.delete(f"{BASE_URL}/evidence?scope=all", headers={"If-Match": "3"}).status_code == 204
+    assert client.delete(f"{BASE_URL}/evidence?scope=all", headers={"If-Match": "3"}).status_code == 422
+    assert client.delete(f"{BASE_URL}/evidence?scope=all&generation=1", headers={"If-Match": "3"}).status_code == 409
+    assert client.delete(f"{BASE_URL}/evidence?scope=all&generation=2", headers={"If-Match": "3"}).status_code == 204
+    assert client.delete(f"{BASE_URL}/evidence?scope=all&generation=2", headers={"If-Match": "3"}).status_code == 204
     with factory() as db:
         assert db.scalar(select(func.count(Evidence.id))) == 0
         assert db.get(Preference, 1).generation == 3

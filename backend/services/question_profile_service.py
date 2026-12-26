@@ -22,6 +22,9 @@ MIN_PILOT_AGGREGATE = 10
 DELETION_STATES = ("suppressed",)
 RESULT_STATES = ("ready", "abstained")
 JOB_STATES = ("pending", "running")
+CONTEXT_CORRECTIONS = {"wrong_context", "wrong_image_or_question"}
+SOURCE_CORRECTIONS = {"wrong_source", "from_teacher_or_template", "from_assistant_option"}
+REQUEST_PROVENANCES = {"student_typed_source_unknown", "self_explicit"}
 
 
 def now_utc() -> datetime:
@@ -172,7 +175,7 @@ def summarize_row(row: Evidence) -> dict:
     segments = (row.evidence_json or {}).get("segments", [])
     source = next((seg["provenance"] for seg in segments if seg["provenance"] == "assistant_option"),
                   segments[0]["provenance"] if segments else "unknown")
-    if row.correction_code == "wrong_source":
+    if row.correction_code in SOURCE_CORRECTIONS:
         source = "student_disputed"
     labels = {
         label for seg in segments if seg["confidence_by_field"].get("labels") == "high"
@@ -187,18 +190,19 @@ def summarize_row(row: Evidence) -> dict:
     if "answer_requested" in goals:
         actions.append("请求结论")
     uptake = next((seg["uptake"] for seg in segments if seg["uptake"] != "unknown"), "unknown")
-    if row.correction_code in {"wrong_action", "wrong_context"}:
+    if row.correction_code in CONTEXT_CORRECTIONS | {"wrong_action"}:
         actions = []
         uptake = "unknown"
     return {
         "id": row.id,
         "occurred_at": iso_utc(row.source_at),
-        "task_label": "已识别题目" if row.problem_key and row.correction_code != "wrong_context" else "题目关系待确认",
+        "task_label": "已识别题目" if row.problem_key and row.correction_code not in CONTEXT_CORRECTIONS else "题目关系待确认",
         "actions": actions,
         "source_status": source,
         "uptake_status": uptake,
         "revision": row.revision,
         "correction_code": row.correction_code,
+        "can_undo_correction": row.correction_code is not None,
         "conversation_id": row.conversation_id,
         "user_message_id": row.user_message_id,
     }
@@ -214,7 +218,7 @@ def _task_votes(by_task: dict, label: Label, *, earliest: datetime, latest: date
                 continue
             segments = (row.evidence_json or {}).get("segments", [])
             labeled = [segment for segment in segments if segment["confidence_by_field"].get("labels") == "high"
-                       and segment["provenance"] != "assistant_option"]
+                       and segment["provenance"] in REQUEST_PROVENANCES]
             if labeled:
                 qualifying.append((row, any(label in segment["labels"] for segment in labeled)))
         if qualifying:
@@ -244,7 +248,7 @@ def summary(db: Session, pref: Preference | None, user: User, config: PilotConfi
     )
     by_task: dict[str, list[Evidence]] = {}
     for row in rows[:MAX_SUMMARY_ROWS]:
-        if (row.problem_key and row.state in RESULT_STATES and row.correction_code != "wrong_context"
+        if (row.problem_key and row.state in RESULT_STATES and row.correction_code not in CONTEXT_CORRECTIONS
                 and row.schema_version == SCHEMA_VERSION and row.rulebook_version == RULEBOOK_VERSION
                 and row.extractor_version == EXTRACTOR_VERSION):
             by_task.setdefault(row.problem_key, []).append(row)
