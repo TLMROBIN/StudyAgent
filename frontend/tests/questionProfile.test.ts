@@ -436,6 +436,8 @@ assert.match(cardSource, /GENERATION_KEY/, 'profile card must clear memory on cr
 assert.match(cardSource, /subjectReadEpoch/, 'profile card must guard against stale cross-subject pagination and delete races')
 assert.match(cardSource, /refreshDeleteTarget/, 'delete 409 refresh must rebind target revision')
 assert.match(cardSource, /MAX_TARGET_LOOKUP_PAGES[\s\S]*?seenCursors/, 'page-2+ 409 refresh must use bounded cursor lookup with loop guard')
+assert.match(cardSource, /reloadSubjectAfterMutation/, 'correct/undo/delete must invalidate stale summary/evidence and reload bounded range from API')
+assert.match(cardSource, /summaryData\.status === 'disabled'/, '409 refresh and subject reload must distinguish disabled/revoked permission from deleted')
 assert.match(cardSource, /pauseStepDone/, 'pause+delete partial success must disclose paused state and allow delete retry')
 assert.match(cardSource, /records_may_be_incomplete/, 'profile card must surface records_may_be_incomplete notice')
 assert.doesNotMatch(cardSource, /has_more|partial_generation_notice|pilot_eligible|global_enabled|from_teacher_or_template|solved_on_paper/, 'stale pre-contract fields must not remain in QuestionProfileCard')
