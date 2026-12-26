@@ -75,8 +75,9 @@ def test_rich_text_strips_leading_blank_lines():
 
 def test_student_chat_trims_first_streaming_chunk():
     source = Path("frontend/src/views/StudentChat.vue").read_text()
-    start = source.index("if (event === 'chunk')")
-    end = source.index("if (event === 'done')", start)
+    run_message = source.index("async function runMessage(")
+    start = source.index("if (event === 'chunk' && bubbleActive", run_message)
+    end = source.index("if (event === 'done' && typeof data.content", start)
     chunk_block = source[start:end]
 
     assert "data.content.replace(/^\\s+/, '')" in chunk_block
