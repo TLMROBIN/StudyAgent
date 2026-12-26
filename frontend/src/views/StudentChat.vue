@@ -2585,22 +2585,22 @@ async function runMessage(
   const controller = new AbortController()
   streamAbortController = controller
   followLatest.value = true
-  const userBubble: ChatMessageRead = {
+  messages.value.push({
     role: 'user',
     content,
     delivery_status: 'pending',
     failure_reason: null,
     attachment,
-  }
-  const assistantBubble: ChatMessageRead = {
+  })
+  const userBubble: ChatMessageRead = messages.value[messages.value.length - 1]
+  messages.value.push({
     role: 'assistant',
     content: '',
     assets: [],
     suggested_replies: [],
     deep_reasoning: pending.deepReasoning,
-  }
-  messages.value.push(userBubble)
-  messages.value.push(assistantBubble)
+  })
+  const assistantBubble: ChatMessageRead = messages.value[messages.value.length - 1]
   queueScrollToBottom()
 
   let bodyCompleted = false

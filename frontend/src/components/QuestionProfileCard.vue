@@ -82,10 +82,13 @@ const correctionDialogOpen = ref(false)
 const correctionTarget = ref<QuestionProfileEvidenceItem | null>(null)
 const selectedCorrectionCode = ref<EvidenceCorrectionCode>('wrong_source')
 const correctionSubmitting = ref(false)
+const correctionRefreshing = ref(false)
 const correctionError = ref('')
 const correctionNeedsRefresh = ref(false)
 const correctionMissingTarget = ref(false)
 const undoingEvidenceIds = ref<Set<number>>(new Set())
+
+const MAX_TARGET_LOOKUP_PAGES = 10
 
 // Delete dialog state (rebinds target & requires successful refresh after 409)
 type DeleteMode = 'item' | 'subject' | 'all'
@@ -621,32 +624,160 @@ function openCorrectionDialog(item: QuestionProfileEvidenceItem) {
   correctionDialogOpen.value = true
 }
 
+type TargetLookupResult =
+  | { status: 'found'; item: QuestionProfileEvidenceItem }
+  | { status: 'deleted' }
+  | { status: 'refresh_failed' }
+  | { status: 'unconfirmed' }
+  | { status: 'aborted' }
+
+async function findLatestEvidenceItemById(
+  targetId: number,
+  subject: string,
+  ctx: { opEpoch: number; opGen: string; opUserId: number | undefined; stillOpen: () => boolean },
+): Promise<TargetLookupResult> {
+  const page1Ok = await loadSubjectData(subject, { epoch: ctx.opEpoch })
+  if (!isSameAuthContext(ctx.opEpoch, ctx.opGen, ctx.opUserId) || activeSubject.value !== subject || !ctx.stillOpen()) {
+    return { status: 'aborted' }
+  }
+  if (!page1Ok) {
+    return { status: 'refresh_failed' }
+  }
+  const page1Hit = evidenceItems.value.find((item) => item.id === targetId)
+  if (page1Hit) {
+    return { status: 'found', item: page1Hit }
+  }
+  if (!nextCursor.value) {
+    return { status: 'deleted' }
+  }
+
+  const subEpoch = subjectReadEpoch
+  const seenCursors = new Set<string>()
+  paginationController?.abort()
+  const controller = new AbortController()
+  paginationController = controller
+
+  try {
+    let cursor: string | null = nextCursor.value
+    for (let pageIndex = 0; pageIndex < MAX_TARGET_LOOKUP_PAGES && cursor; pageIndex += 1) {
+      if (seenCursors.has(cursor)) {
+        return { status: 'unconfirmed' }
+      }
+      seenCursors.add(cursor)
+      const page = await fetchQuestionProfileEvidence(subject, {
+        cursor,
+        limit: 30,
+        signal: controller.signal,
+      })
+      if (
+        !isSameAuthContext(ctx.opEpoch, ctx.opGen, ctx.opUserId)
+        || subEpoch !== subjectReadEpoch
+        || activeSubject.value !== subject
+        || !preferences.value?.pilot_available
+        || !preferences.value?.record_enabled
+        || !ctx.stillOpen()
+      ) {
+        return { status: 'aborted' }
+      }
+      const existingIds = new Set(evidenceItems.value.map((item) => item.id))
+      const appended = (page.items || []).filter((item) => !existingIds.has(item.id))
+      if (appended.length) {
+        evidenceItems.value = [...evidenceItems.value, ...appended]
+      }
+      cursor = page.next_cursor ?? null
+      nextCursor.value = cursor
+
+      const hit = evidenceItems.value.find((item) => item.id === targetId)
+      if (hit) {
+        return { status: 'found', item: hit }
+      }
+      if (!cursor) {
+        return { status: 'deleted' }
+      }
+    }
+    return { status: 'unconfirmed' }
+  } catch {
+    if (
+      !isSameAuthContext(ctx.opEpoch, ctx.opGen, ctx.opUserId)
+      || subEpoch !== subjectReadEpoch
+      || controller.signal.aborted
+      || !ctx.stillOpen()
+    ) {
+      return { status: 'aborted' }
+    }
+    return { status: 'refresh_failed' }
+  } finally {
+    if (paginationController === controller) {
+      paginationController = null
+    }
+  }
+}
+
 async function refreshCorrectionTarget() {
   const target = correctionTarget.value
-  if (!target || correctionSubmitting.value) return
+  if (!target || correctionSubmitting.value || correctionRefreshing.value) return
   const opEpoch = requestEpoch
   const opGen = generation()
   const opUserId = auth.user?.id
-  const ok = await loadSubjectData(activeSubject.value, { epoch: opEpoch })
-  if (!isSameAuthContext(opEpoch, opGen, opUserId)) return
-  if (!ok) {
-    correctionError.value = '刷新最新版本失败，你的选择仍保留在这里，请稍后重试刷新。'
-    correctionNeedsRefresh.value = true
-    return
-  }
-  const latest = evidenceItems.value.find((item) => item.id === target.id)
-  if (!latest) {
-    correctionTarget.value = null
-    correctionMissingTarget.value = true
+  const subject = activeSubject.value
+  correctionRefreshing.value = true
+  try {
+    const result = await findLatestEvidenceItemById(target.id, subject, {
+      opEpoch,
+      opGen,
+      opUserId,
+      stillOpen: () => correctionDialogOpen.value && correctionTarget.value?.id === target.id,
+    })
+    if (result.status === 'aborted') return
+    if (result.status === 'refresh_failed') {
+      correctionError.value = '刷新最新版本失败，你的选择仍保留在这里，请稍后重试刷新。'
+      correctionNeedsRefresh.value = true
+      return
+    }
+    if (result.status === 'unconfirmed') {
+      correctionError.value = '记录数量较多或翻页状态异常，暂未能确认这条记录的最新版本。你的选择已保留，请稍后重试刷新或关闭后翻页核对。'
+      correctionNeedsRefresh.value = true
+      return
+    }
+    if (result.status === 'deleted') {
+      correctionTarget.value = null
+      correctionMissingTarget.value = true
+      correctionNeedsRefresh.value = false
+      correctionError.value = '已核对全部记录，这条记录已被删除或不再有效，无法继续更正。'
+      return
+    }
+    correctionTarget.value = result.item
+    correctionMissingTarget.value = false
+    correctionError.value = ''
     correctionNeedsRefresh.value = false
-    correctionError.value = '这条记录已被删除或不再有效，无法继续更正。'
-    return
+    ElMessage.info('已同步最新版本，可继续提交你的更正')
+  } finally {
+    if (opEpoch === requestEpoch) {
+      correctionRefreshing.value = false
+    }
   }
-  correctionTarget.value = latest
-  correctionMissingTarget.value = false
-  correctionError.value = ''
-  correctionNeedsRefresh.value = false
-  ElMessage.info('已同步最新版本，可继续提交你的更正')
+}
+
+async function refreshSummaryOnly(subject: string, opEpoch: number) {
+  if (!preferences.value?.pilot_available || !preferences.value?.record_enabled) return
+  const opGen = generation()
+  const opUserId = auth.user?.id
+  const subEpoch = subjectReadEpoch
+  try {
+    const summaryData = await fetchQuestionProfileSummary(subject)
+    if (
+      !isSameAuthContext(opEpoch, opGen, opUserId)
+      || subEpoch !== subjectReadEpoch
+      || activeSubject.value !== subject
+      || !preferences.value?.pilot_available
+      || !preferences.value?.record_enabled
+    ) {
+      return
+    }
+    summary.value = summaryData
+  } catch {
+    // Summary refresh failure must not discard the already-committed item mutation.
+  }
 }
 
 async function submitCorrection() {
@@ -655,6 +786,7 @@ async function submitCorrection() {
   const opEpoch = requestEpoch
   const opGen = generation()
   const opUserId = auth.user?.id
+  const subject = activeSubject.value
   correctionSubmitting.value = true
   correctionError.value = ''
   correctionNeedsRefresh.value = false
@@ -672,7 +804,7 @@ async function submitCorrection() {
     correctionTarget.value = null
     ElMessage.success('已保存你的更正，近期总结已按有效记录重算')
     statusAnnouncement.value = '已保存更正并更新近期总结。'
-    await loadSubjectData(activeSubject.value, { epoch: opEpoch })
+    await refreshSummaryOnly(subject, opEpoch)
   } catch (error) {
     if (!isSameAuthContext(opEpoch, opGen, opUserId)) return
     const status = extractHttpStatus(error)
@@ -712,7 +844,7 @@ async function undoCorrection(item: QuestionProfileEvidenceItem) {
     evidenceItems.value = evidenceItems.value.map((row) => (row.id === updated.id ? updated : row))
     ElMessage.success('已撤销刚才的更正')
     statusAnnouncement.value = '已撤销更正并恢复有效记录。'
-    await loadSubjectData(activeSubject.value, { epoch: opEpoch })
+    await refreshSummaryOnly(activeSubject.value, opEpoch)
   } catch (error) {
     if (!isSameAuthContext(opEpoch, opGen, opUserId)) return
     const status = extractHttpStatus(error)
@@ -751,26 +883,42 @@ async function refreshDeleteTarget() {
   const opEpoch = requestEpoch
   const opGen = generation()
   const opUserId = auth.user?.id
+  const subject = activeSubject.value
   deleteSubmitting.value = true
   try {
     if (deleteMode.value === 'item') {
       const targetId = deleteTargetItem.value?.id
-      const ok = await loadSubjectData(activeSubject.value, { epoch: opEpoch })
-      if (!isSameAuthContext(opEpoch, opGen, opUserId)) return
-      if (!ok) {
+      if (!targetId) {
+        deleteMissingTarget.value = true
+        deleteNeedsRefresh.value = false
+        deleteError.value = '已核对全部记录，这条记录已被删除或不再有效。'
+        return
+      }
+      const result = await findLatestEvidenceItemById(targetId, subject, {
+        opEpoch,
+        opGen,
+        opUserId,
+        stillOpen: () => deleteDialogOpen.value && deleteMode.value === 'item' && deleteTargetItem.value?.id === targetId,
+      })
+      if (result.status === 'aborted') return
+      if (result.status === 'refresh_failed') {
         deleteError.value = '刷新最新版本失败，请稍后重试刷新。'
         deleteNeedsRefresh.value = true
         return
       }
-      const latest = targetId ? evidenceItems.value.find((item) => item.id === targetId) : undefined
-      if (!latest) {
+      if (result.status === 'unconfirmed') {
+        deleteError.value = '记录数量较多或翻页状态异常，暂未能确认这条记录的最新版本。请稍后重试刷新或关闭后翻页核对。'
+        deleteNeedsRefresh.value = true
+        return
+      }
+      if (result.status === 'deleted') {
         deleteTargetItem.value = null
         deleteMissingTarget.value = true
         deleteNeedsRefresh.value = false
-        deleteError.value = '这条记录已被删除或不再有效。'
+        deleteError.value = '已核对全部记录，这条记录已被删除或不再有效。'
         return
       }
-      deleteTargetItem.value = latest
+      deleteTargetItem.value = result.item
       deleteMissingTarget.value = false
       deleteNeedsRefresh.value = false
       deleteError.value = ''
@@ -788,7 +936,9 @@ async function refreshDeleteTarget() {
     deleteError.value = ''
     ElMessage.info('已同步最新偏好版本，可继续确认删除')
   } finally {
-    deleteSubmitting.value = false
+    if (opEpoch === requestEpoch) {
+      deleteSubmitting.value = false
+    }
   }
 }
 
@@ -814,9 +964,7 @@ async function confirmDelete() {
       deleteDialogOpen.value = false
       ElMessage.success('已删除该条提问记录（原答疑对话已保留）')
       statusAnnouncement.value = '已删除该条提问记录。'
-      if (preferences.value?.pilot_available && preferences.value?.record_enabled) {
-        await loadSubjectData(activeSubject.value, { epoch: opEpoch })
-      }
+      await refreshSummaryOnly(activeSubject.value, opEpoch)
     } else if (deleteMode.value === 'subject') {
       const nextEtag = await deleteQuestionProfileSubjectEvidence(activeSubject.value, currentPrefTag.value)
       if (!isSameAuthContext(opEpoch, opGen, opUserId)) return
@@ -1337,10 +1485,10 @@ onBeforeUnmount(() => {
             v-if="correctionNeedsRefresh"
             type="button"
             class="ghost-button qp-action-btn"
-            :disabled="loadingSubject"
+            :disabled="loadingSubject || correctionRefreshing"
             @click="refreshCorrectionTarget"
           >
-            {{ loadingSubject ? '正在刷新…' : '刷新最新版本' }}
+            {{ (loadingSubject || correctionRefreshing) ? '正在刷新…' : '刷新最新版本' }}
           </button>
         </div>
       </div>
