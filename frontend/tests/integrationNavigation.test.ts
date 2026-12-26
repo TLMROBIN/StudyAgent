@@ -104,6 +104,33 @@ test('a new ticket after a known boundary keeps only the newly verified hop', as
   assert.equal(sessionStorage.getItem('campus_learning_nav_boundary_seq'), '1')
 })
 
+for (const reused of [true, false]) {
+  test('a fresh ticket in an owned legacy tab drops pre-boundary frames on ' + (reused ? 'chat reuse' : 'a new chat'), async () => {
+    setup(false)
+    const oldPractice = frame(4, 'hsp', '/physics/app?practice=11')
+    const oldChat = reused ? sa : frame(5, 'studyagent', '/studyagent/student?c=6')
+    saveFrames([es, oldPractice, oldChat, frame(6, 'edusimu', '/edusimu/animations/12'), hsp])
+    sessionStorage.removeItem('campus_learning_nav_boundary_seq')
+    assert.equal(auth.navigationOwner(), '1')
+    localStorage.setItem(auth.AUTH_BOUNDARY_KEY, '1')
+    const request = globalThis.fetch
+    const lookups: string[] = []
+    globalThis.fetch = async (input, init) => {
+      const url = String(input)
+      if (url.includes('/navigation/')) lookups.push(url.split('/').pop()!)
+      if (url.endsWith(oldPractice.nav_id)) return Response.json({ return_to: oldPractice.path })
+      return request(input, init)
+    }
+    assert.equal(await entry.captureEntry(), true)
+    assert.deepEqual(lookups, [hsp.nav_id])
+    assert.deepEqual(frames().map(f => f.nav_id), [hsp.nav_id])
+    assert.equal(entry.returnLink.value, practice + '&back_id=' + hsp.nav_id)
+    assert.equal(sessionStorage.getItem('campus_learning_nav_boundary_seq'), '1')
+    await entry.openResource(7, 8, { app: 'edusimu', animation_id: 9 }, 42)
+    assert.deepEqual(frames().map(f => f.nav_id), [hsp.nav_id, sa.nav_id])
+  })
+}
+
 test('a legacy stack without a tab sequence cannot restore a previous return source', async () => {
   setup(false)
   saveFrames([es, hsp])

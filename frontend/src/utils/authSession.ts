@@ -144,7 +144,7 @@ export function syncNavigationBoundary(pendingHandoff = false): boolean {
     const stored = sessionStorage.getItem(NAV_BOUNDARY)
     // On first entry the upstream app has already pushed its frames. Wait
     // for the handoff and profile to be verified before binding them.
-    if (stored === current || (stored === null && (pendingHandoff || current === '0'))) return false
+    if (stored === current || (stored === null && (current === '0' || (pendingHandoff && sessionStorage.getItem(NAV_OWNER) === null)))) return false
     clearNavigation(current)
     return true
   } catch { return false }
