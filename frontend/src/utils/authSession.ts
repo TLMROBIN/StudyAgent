@@ -61,15 +61,22 @@ export function storeAuthTokens(accessToken: string, refreshToken: string) {
   window.localStorage.setItem(REFRESH_TOKEN_STORAGE_KEY, refreshToken)
 }
 
-export function clearStoredAuthTokens() {
+export function clearSessionHints() {
   clearFeedbackDrafts()
-  if (!storageAvailable()) {
-    return
+  if (!storageAvailable()) return
+  window.localStorage.removeItem(ID_TOKEN_HINT_STORAGE_KEY)
+  window.localStorage.removeItem(CAMPUS_SSO_SESSION_STORAGE_KEY)
+}
+
+export function clearStoredAuthTokens() {
+  clearSessionHints()
+  if (!storageAvailable()) return
+  // Explicit logout/switch records the boundary before awaiting any request.
+  if ((getStoredAccessToken() || getStoredRefreshToken()) && !isBoundaryGeneration(generation())) {
+    advanceAuthBoundary()
   }
   window.localStorage.removeItem(ACCESS_TOKEN_STORAGE_KEY)
   window.localStorage.removeItem(REFRESH_TOKEN_STORAGE_KEY)
-  window.localStorage.removeItem(ID_TOKEN_HINT_STORAGE_KEY)
-  window.localStorage.removeItem(CAMPUS_SSO_SESSION_STORAGE_KEY)
 }
 
 export function resetSessionExpiredState() {
@@ -102,6 +109,23 @@ export function notifySessionExpired(message = '登录已过期，请重新登�
 }
 
 export const GENERATION_KEY = 'studyagent-login-generation'
+export const AUTH_BOUNDARY_KEY = 'studyagent-auth-boundary-seq'
+export function authBoundarySeq(): number {
+  try { return Number(window.localStorage.getItem(AUTH_BOUNDARY_KEY)) } catch { return NaN }
+}
+
+export function isBoundaryGeneration(value: string) {
+  return /^(logout|switch):/.test(value)
+}
+
+function advanceAuthBoundary() {
+  window.localStorage.setItem(AUTH_BOUNDARY_KEY, String(authBoundarySeq() + 1))
+  try {
+    sessionStorage.removeItem('campus_learning_nav_stack')
+    sessionStorage.removeItem(NAV_OWNER)
+  } catch { /* Optional. */ }
+}
+
 export function generation() {
   try { return window.localStorage.getItem(GENERATION_KEY) || '' } catch { return '' }
 }
@@ -126,12 +150,7 @@ export function newGeneration(reason: 'login' | 'switch' | 'logout' = 'login') {
   // bearer while the logout request is in flight.
   const id = (reason === 'login' ? '' : reason + ':') + Array.from(bytes, b => b.toString(16).padStart(2, '0')).join('')
   localStorage.setItem(GENERATION_KEY, id)
-  if (reason !== 'login') {
-    try {
-      sessionStorage.removeItem('campus_learning_nav_stack')
-      sessionStorage.removeItem(NAV_OWNER)
-    } catch { /* Optional. */ }
-  }
+  if (reason !== 'login') advanceAuthBoundary()
   for (const key of Object.keys(localStorage)) {
     if (key.startsWith('studyagent:pending-chat:') || key.startsWith('studyagent:last-conversation:')) localStorage.removeItem(key)
   }

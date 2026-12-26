@@ -2,10 +2,14 @@ import { ref } from 'vue'
 import {
   generation,
   GENERATION_KEY,
+  AUTH_BOUNDARY_KEY,
+  authBoundarySeq,
+  isBoundaryGeneration,
   ACCESS_TOKEN_STORAGE_KEY,
   navigationOwner,
   newGeneration,
   requireGeneration,
+  clearSessionHints,
   clearStoredAuthTokens,
   confirmNavigationOwner,
   storeAuthTokens,
@@ -100,7 +104,9 @@ function directPath(path: string) {
   return Number(match[1])
 }
 
-async function verifyNav(nav: string, target: string, back: boolean, source: string | null = nav) {
+async function verifyNav(
+  nav: string, target: string, back: boolean, source: string | null = nav, stillCurrent = () => true,
+) {
   const { data, headers } = await link('navigation/' + nav)
   if (back) {
     if (target !== data.return_to) throw new Error('Wrong page')
@@ -132,6 +138,7 @@ async function verifyNav(nav: string, target: string, back: boolean, source: str
     if (!returnPath.test(prior.return_to)) throw new Error('Invalid return')
     href = withNavigation(prior.return_to, 'back_id', source)
   }
+  if (!stillCurrent()) return
   if (back) {
     const list = frames()
     const pos = list.findIndex((f) => f.nav_id === nav && f.path === target)
@@ -205,7 +212,8 @@ export async function captureEntry() {
       if (data.nav_id !== nav || path !== data.return_to || !directPath(data.path)) throw new Error()
       if (data.session) {
         if (data.session.app !== 'studyagent') throw new Error()
-        clearStoredAuthTokens()
+        // Overwrite the pair directly so renewal never emits a token removal.
+        clearSessionHints()
         localStorage.removeItem(SSO_SESSION_STORAGE_KEY)
         localStorage.setItem(CAMPUS_SSO_SESSION_STORAGE_KEY, '1')
         storeAuthTokens(data.session.access_token, data.session.refresh_token)
@@ -306,37 +314,49 @@ export function leaveEntry() {
 
 export function installIsolation() {
   let original = generation()
+  const baselineBoundarySeq = authBoundarySeq()
   let revision = 0
-  let isolated = false
+  let boundaryCrossed = false
   const stop = () => {
     mask(true)
     window.dispatchEvent(new Event('studyagent:freeze'))
   }
   const reset = () => {
-    isolated = true
+    const first = !boundaryCrossed
+    boundaryCrossed = true
+    ++revision
+    if (first) stop()
     saveFrames([])
-    location.replace(import.meta.env.BASE_URL + 'login')
+    returnLink.value = ''
+    returnNav = null
+    if (first) location.replace(import.meta.env.BASE_URL + 'login')
+  }
+  const crossed = () => {
+    if (!boundaryCrossed && authBoundarySeq() === baselineBoundarySeq) return false
+    reset()
+    return true
   }
   const resume = async (changed: boolean) => {
-    if (isolated) return
+    if (crossed()) return
     const check = ++revision
+    const stillCurrent = () => !crossed() && check === revision
     const gen = generation()
-    if (changed) stop()
     try {
       if (changed) {
         const owner = navigationOwner()
-        if (!owner || !gen || /^(logout|switch):/.test(gen) || !getStoredAccessToken()
+        if (!owner || !gen || isBoundaryGeneration(gen) || !getStoredAccessToken()
           || localStorage.getItem('studyagent-logout-pending') === gen) return reset()
+        stop()
         const { data } = await exchange('/auth/me')
-        if (check !== revision) return
+        if (!stillCurrent()) return
         if (data.role !== 'student' || !Number.isSafeInteger(data.id) || String(data.id) !== owner)
           return reset()
       } else if (captured && contextNav) {
-        await verifyNav(contextNav, root + '?c=' + initialChat, false, returnNav)
+        await verifyNav(contextNav, root + '?c=' + initialChat, false, returnNav, stillCurrent)
       } else if (getStoredAccessToken()) {
         await exchange('/auth/me')
       }
-      if (check !== revision) return
+      if (!stillCurrent()) return
       requireGeneration(gen)
       original = gen
       if (document.visibilityState !== 'hidden') {
@@ -344,18 +364,22 @@ export function installIsolation() {
         window.dispatchEvent(new Event('studyagent:visible'))
       }
     } catch {
-      if (check !== revision || gen !== generation()) return
+      if (!stillCurrent() || gen !== generation()) return
       if (changed) return reset()
       stop()
       location.reload()
     }
   }
   window.addEventListener('storage', (e) => {
-    if (e.key === GENERATION_KEY || !e.key || (e.key === ACCESS_TOKEN_STORAGE_KEY && e.newValue === null))
+    // A later login may already have overwritten the shared generation.
+    if (e.key === null || (e.key === GENERATION_KEY && (!e.newValue || isBoundaryGeneration(e.newValue)))
+      || (e.key === AUTH_BOUNDARY_KEY && Number(e.newValue) > Number(e.oldValue || 0))) return reset()
+    if (e.key === GENERATION_KEY || e.key === AUTH_BOUNDARY_KEY || (e.key === ACCESS_TOKEN_STORAGE_KEY && e.newValue === null))
       void resume(true)
   })
   window.addEventListener('pagehide', stop)
   window.addEventListener('pageshow', (e) => {
+    if (crossed()) return
     if (generation() !== original) void resume(true)
     else if (e.persisted) location.reload()
   })
@@ -382,6 +406,7 @@ export async function openResource(
   openIds.set(key, request_id)
   try {
     const { data, headers } = await link('open', { source, target, request_id, return_to, parent_id: returnNav })
+    if (locked) return
     const dest = new URL(data.url)
     const canonical = headers.get('Content-Location') || location.origin + root
     if (

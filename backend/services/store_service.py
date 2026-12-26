@@ -84,6 +84,9 @@ class BaseStore(ABC):
         return f"handoff_revoked:{family}"
 
     @abstractmethod
+    def stage_delivery_member(self, members: str, family: str, due_ms: int) -> bool: ...
+
+    @abstractmethod
     def revoke_delivery(
         self, current: str, members: str, refresh: str, access: str, family: str, ttl: int,
     ) -> None: ...
@@ -171,16 +174,30 @@ class MemoryStore(BaseStore):
             if key in self._values and self._values[key].value == expected:
                 del self._values[key]
 
+    def _delivery_blocked(self, members: str, family: str, due_ms: int) -> bool:
+        marker = self.delivery_tombstone(family)
+        self._cleanup_if_expired(marker)
+        if int(time() * 1000) >= due_ms or marker in self._values:
+            if members in self._sets:
+                self._sets[members].discard(family)
+            return True
+        return False
+
+    def stage_delivery_member(self, members: str, family: str, due_ms: int) -> bool:
+        # A sweep must not land between the tombstone check and the non-expiring add.
+        with self._lock:
+            if self._delivery_blocked(members, family, due_ms):
+                return False
+            self._sets.setdefault(members, set()).add(family)
+            return True
+
     def publish_family(
         self, current: str, members: str, refresh: str, access: str, previous_refresh: str,
         previous: str | None, family: str, ttl: int, due_ms: int | None = None,
     ) -> bool:
         with self._lock:
-            if due_ms is not None:
-                marker = self.delivery_tombstone(family)
-                self._cleanup_if_expired(marker)
-                if int(time() * 1000) >= due_ms or marker in self._values:
-                    return False
+            if due_ms is not None and self._delivery_blocked(members, family, due_ms):
+                return False
             for key in (current, refresh, access):
                 self._cleanup_if_expired(key)
             active = self._values.get(current)
@@ -368,13 +385,25 @@ class RedisStore(BaseStore):
     redis.call('SREM', KEYS[2], ARGV[1])
     return 1
     """
-    _PUBLISH_FAMILY = """
-    if ARGV[4] ~= '' then
+    _DELIVERY_GUARD = """
+    local function blocked(members, marker, family, due)
       local clock = redis.call('TIME')
       local ms = tonumber(clock[1]) * 1000 + math.floor(tonumber(clock[2]) / 1000)
-      if ms >= tonumber(ARGV[4]) or redis.call('EXISTS', KEYS[6]) == 1 then
-        return 0
+      if ms >= tonumber(due) or redis.call('EXISTS', marker) == 1 then
+        redis.call('SREM', members, family)
+        return true
       end
+      return false
+    end
+    """
+    _STAGE_DELIVERY_MEMBER = _DELIVERY_GUARD + """
+    if blocked(KEYS[1], KEYS[2], ARGV[1], ARGV[2]) then return 0 end
+    redis.call('SADD', KEYS[1], ARGV[1])
+    return 1
+    """
+    _PUBLISH_FAMILY = _DELIVERY_GUARD + """
+    if ARGV[4] ~= '' and blocked(KEYS[2], KEYS[6], ARGV[2], ARGV[4]) then
+      return 0
     end
     if (redis.call('GET', KEYS[1]) or '') ~= ARGV[1]
       or redis.call('EXISTS', KEYS[3], KEYS[4]) ~= 2
@@ -483,6 +512,7 @@ class RedisStore(BaseStore):
         self._reserve_quota_script = self.client.register_script(self._RESERVE_QUOTA_SCRIPT)
         self._finish_quota_script = self.client.register_script(self._FINISH_QUOTA_SCRIPT)
         self._delete_if_equal = self.client.register_script(self._DELETE_IF_EQUAL)
+        self._stage_delivery_member = self.client.register_script(self._STAGE_DELIVERY_MEMBER)
         self._publish_family = self.client.register_script(self._PUBLISH_FAMILY)
         self._revoke_delivery = self.client.register_script(self._REVOKE_DELIVERY)
 
@@ -508,6 +538,10 @@ class RedisStore(BaseStore):
 
     def delete_if_equal(self, key: str, expected: str) -> None:
         self._delete_if_equal(keys=[self._key(key)], args=[expected])
+
+    def stage_delivery_member(self, members: str, family: str, due_ms: int) -> bool:
+        keys = [self._key(members), self._key(self.delivery_tombstone(family))]
+        return bool(self._stage_delivery_member(keys=keys, args=[family, due_ms]))
 
     def publish_family(
         self, current: str, members: str, refresh: str, access: str, previous_refresh: str,

@@ -217,7 +217,7 @@ for (const who of ['same', 'other', 'logout', 'unavailable', 'unknown', 'nonstud
     auth.storeAuthTokens('new', 'next')
     localStorage.setItem(auth.GENERATION_KEY, who === 'logout' ? 'logout:next' : 'next')
     if (who === 'cleared') auth.clearStoredAuthTokens()
-    events.dispatchEvent(Object.assign(new Event('storage'), { key: auth.GENERATION_KEY }))
+    events.dispatchEvent(Object.assign(new Event('storage'), { key: auth.GENERATION_KEY, newValue: auth.generation() }))
     assert.equal(entry.isMasked(), true)
     assert.deepEqual(activity, ['freeze'])
     if (who === 'same') assert.deepEqual(frames(), [es])
@@ -238,3 +238,139 @@ for (const who of ['same', 'other', 'logout', 'unavailable', 'unknown', 'nonstud
     }
   })
 }
+
+async function isolatedChat() {
+  setup(false)
+  saveFrames([es, hsp])
+  assert.equal(await entry.captureEntry(), true)
+  assert.equal(entry.returnLink.value, practice + '&back_id=' + hsp.nav_id)
+  assert.deepEqual(frames(), [es, hsp])
+  const activity: string[] = []
+  const events = new EventTarget()
+  for (const name of ['freeze', 'visible']) {
+    events.addEventListener('studyagent:' + name, () => activity.push(name))
+  }
+  Object.assign(globalThis, {
+    window: Object.assign(events, { localStorage, sessionStorage }),
+    document: Object.assign(new EventTarget(), { ...document, visibilityState: 'visible' }),
+    fetch: async () => Response.json({ role: 'student', id: 1 }),
+  })
+  entry.installIsolation()
+  return () => {
+    assert.equal(entry.isMasked(), true)
+    assert.deepEqual(frames(), [])
+    assert.equal(entry.returnLink.value, '')
+    assert.equal(location.href, '/studyagent/login')
+    assert.ok(activity.includes('freeze') && !activity.includes('visible'))
+    assert.equal(auth.getStoredAccessToken(), 'new')
+    assert.equal(auth.getStoredRefreshToken(), 'next')
+  }
+}
+
+const tick = () => new Promise(done => setImmediate(done))
+
+test('ordinary same-owner re-login keeps the verified stack and return link', async () => {
+  await isolatedChat()
+  auth.storeAuthTokens('new', 'next')
+  const newValue = auth.newGeneration()
+  window.dispatchEvent(Object.assign(new Event('storage'), { key: auth.GENERATION_KEY, newValue }))
+  assert.equal(entry.isMasked(), true)
+  await tick()
+  assert.equal(entry.isMasked(), false)
+  assert.deepEqual(frames(), [es, hsp])
+  assert.equal(entry.returnLink.value, practice + '&back_id=' + hsp.nav_id)
+})
+
+test('a late navigation response cannot restore the link after logout', async () => {
+  const assertIsolated = await isolatedChat()
+  let finish!: (value: Response) => void
+  const pending = new Promise<Response>(resolve => { finish = resolve })
+  globalThis.fetch = async url => {
+    if (String(url).endsWith('/history/7')) return pending
+    return Response.json({ return_to: practice })
+  }
+  document.dispatchEvent(new Event('visibilitychange'))
+  await tick()
+  auth.storeAuthTokens('new', 'next')
+  window.dispatchEvent(Object.assign(new Event('storage'), { key: auth.GENERATION_KEY, newValue: 'logout:g' }))
+  assertIsolated()
+  finish(Response.json({ id: 7, subject: '物理' }))
+  await tick()
+  assertIsolated()
+})
+
+for (const reason of ['logout', 'switch']) {
+  for (const interleaved of [false, true]) {
+    test(`delayed ${reason} survives same-owner re-login (${interleaved ? 'interleaved' : 'burst'})`, async () => {
+      const assertIsolated = await isolatedChat()
+      // Simulate a peer with only the generation protocol. Queue its complete
+      // storage events until the ordinary login has overwritten the marker.
+      const queue: Event[] = []
+      function write(key: string, newValue: string | null) {
+        const oldValue = localStorage.getItem(key)
+        if (newValue === null) localStorage.removeItem(key)
+        else localStorage.setItem(key, newValue)
+        queue.push(Object.assign(new Event('storage'), { key, oldValue, newValue, storageArea: localStorage }))
+      }
+      write(auth.GENERATION_KEY, reason + ':g')
+      write(auth.ACCESS_TOKEN_STORAGE_KEY, null)
+      write(auth.REFRESH_TOKEN_STORAGE_KEY, null)
+      write(auth.ACCESS_TOKEN_STORAGE_KEY, 'new')
+      write(auth.REFRESH_TOKEN_STORAGE_KEY, 'next')
+      write(auth.GENERATION_KEY, 'next')
+      for (const event of queue) {
+        window.dispatchEvent(event)
+        assertIsolated()
+        if (interleaved) await tick()
+      }
+      document.dispatchEvent(new Event('visibilitychange'))
+      await tick()
+      assertIsolated()
+    })
+  }
+}
+
+for (const trigger of ['resume', 'sequence', 'clear', 'removed', 'empty']) {
+  test('old page stays isolated during pending profile check on ' + trigger, async () => {
+    const assertIsolated = await isolatedChat()
+    let done!: (value: Response) => void
+    const pending = new Promise<Response>(resolve => { done = resolve })
+    auth.storeAuthTokens('new', 'next')
+    localStorage.setItem(auth.GENERATION_KEY, 'next')
+    globalThis.fetch = () => pending
+    window.dispatchEvent(Object.assign(new Event('storage'), { key: auth.GENERATION_KEY, newValue: 'next' }))
+    assert.deepEqual(frames(), [es, hsp])
+    if (trigger === 'resume') {
+      localStorage.setItem('studyagent-auth-boundary-seq', '1')
+      document.dispatchEvent(new Event('visibilitychange'))
+    } else {
+      const key = trigger === 'clear' ? null : trigger === 'sequence' ? 'studyagent-auth-boundary-seq' : auth.GENERATION_KEY
+      const newValue = trigger === 'sequence' ? '1' : trigger === 'empty' ? '' : null
+      window.dispatchEvent(Object.assign(new Event('storage'), { key, oldValue: null, newValue }))
+    }
+    assertIsolated()
+    done(Response.json({ role: 'student', id: 1 }))
+    await tick()
+    assertIsolated()
+  })
+}
+
+test('only explicit boundaries and session clearing advance the persistent sequence', () => {
+  setup(false)
+  const seq = () => Number(localStorage.getItem('studyagent-auth-boundary-seq'))
+  auth.storeAuthTokens('new', 'next')
+  auth.newGeneration()
+  assert.equal(seq(), 0)
+  auth.newGeneration('logout')
+  assert.equal(seq(), 1)
+  auth.clearStoredAuthTokens()
+  assert.equal(seq(), 1)
+  auth.storeAuthTokens('new', 'next')
+  auth.newGeneration()
+  assert.equal(seq(), 1)
+  auth.newGeneration('switch')
+  assert.equal(seq(), 2)
+  auth.newGeneration()
+  auth.clearStoredAuthTokens()
+  assert.equal(seq(), 3)
+})

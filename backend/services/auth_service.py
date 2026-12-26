@@ -109,12 +109,11 @@ class AuthService:
             # Only the final CAS makes these staged records current. A login
             # completed during staging wins over this stale publisher.
             store.set(refresh, refresh_jti, ttl_seconds=refresh_ttl)
-            store.sadd(members, family_id)
-            store.set(access, user.username, ttl_seconds=self.settings.access_token_expire_minutes * 60)
-            if prepare_delivery and (
-                not due_ms or int(time() * 1000) >= due_ms or store.get(store.delivery_tombstone(family_id)) is not None
-            ):
+            if not prepare_delivery:
+                store.sadd(members, family_id)
+            elif not due_ms or int(time() * 1000) >= due_ms or not store.stage_delivery_member(members, family_id, due_ms):
                 raise RuntimeError("Handoff reservation expired or revoked")
+            store.set(access, user.username, ttl_seconds=self.settings.access_token_expire_minutes * 60)
             if not store.publish_family(
                 current, members, refresh, access, self._refresh_key(user.id, previous or ""),
                 previous, family_id, refresh_ttl, due_ms,

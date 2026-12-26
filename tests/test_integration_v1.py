@@ -7,7 +7,7 @@ import json
 import math
 import os
 from copy import deepcopy
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from uuid import uuid4
 
@@ -584,9 +584,10 @@ def test_failed_delivery_quarantines_family_and_retries_only_cleanup(lab, monkey
             super().set(key, value, ttl_seconds)
             self.checkpoint("refresh" if key.startswith("refresh:") else "access")
 
-        def sadd(self, key, value):
-            super().sadd(key, value)
+        def stage_delivery_member(self, members, family, due_ms):
+            staged = super().stage_delivery_member(members, family, due_ms)
             self.checkpoint("members")
+            return staged
 
         def publish_family(self, *args):
             self.checkpoint("publish")
@@ -717,12 +718,34 @@ def test_sweep_before_first_write_fences_late_publisher(lab, monkeypatch, delive
     asyncio.run(receipts.deliver())
     assert not any(published)
     assert not auth_service.is_current_family(1, family)
+    members = auth_service._user_families_key(1)
+    assert family not in store.smembers(members)
     with Session() as db:
         assert not auth_service.is_active_session(db, 1, {"family_id": family, "handoff_delivery": True})
         assert one(db, "SELECT state FROM integration_family_cleanup")["state"] == "revoked"
         assert one(db, "SELECT proof_hash,epoch_hash,payload_json FROM integration_handoff") == {
             "proof_hash": None, "epoch_hash": None, "payload_json": None,
         }
+    if outage == "both":
+        # Age the failed delivery past retention, including its expiring
+        # store keys. No pending row or tombstone can repair the set now.
+        elapsed = auth_service.refresh_ttl + 300
+        monkeypatch.setattr(receipts, "now", lambda: w.now() + elapsed * 1000)
+        for key in (store.delivery_tombstone(family), auth_service._refresh_key(1, family),
+                    auth_service._access_subject_key(reserved["access_jti"])):
+            if store.is_distributed:
+                store.client.expireat(store._key(key), 1)
+            elif key in store._values:
+                store._values[key].expires_at -= timedelta(seconds=elapsed)
+            assert store.get(key) is None
+        asyncio.run(receipts.deliver())
+        with Session() as db:
+            assert one(db, "SELECT state FROM integration_family_cleanup") is None
+            assert not store.smembers(members)
+            newer = auth_service.issue_token_pair(db.get(User, 1))
+            winner = decode_token(newer["access_token"])["family_id"]
+            assert store.smembers(members) == {winner}
+            assert auth_service.is_current_family(1, winner)
 
 
 @pytest.mark.parametrize("store_down", [False, True])
@@ -792,9 +815,12 @@ def test_delivery_store_checks_deadline_and_tombstone_inside_cas(delivery_store)
         store.set(access, "user")
         store.sadd(members, family)
 
+    assert not store.stage_delivery_member(members, family, w.now() - 1000)
+    assert not store.smembers(members)
     stage()
     assert not store.publish_family(*args, w.now() - 1000)
     assert store.get(current) is None
+    assert not store.smembers(members)
     store.revoke_delivery(current, members, refresh, access, family, auth_service.refresh_ttl)
     assert store.get(refresh) is store.get(access) is None
     assert not store.smembers(members)
@@ -805,9 +831,13 @@ def test_delivery_store_checks_deadline_and_tombstone_inside_cas(delivery_store)
         expiry = store._values[marker].expires_at
         remaining = expiry.timestamp() - w.now() / 1000
     assert remaining >= auth_service.refresh_ttl - 2
+    store.sadd(members, "winner")
+    assert not store.stage_delivery_member(members, family, w.now() + 120000)
+    assert store.smembers(members) == {"winner"}
     stage()
     assert not store.publish_family(*args, w.now() + 120000)
     assert store.get(current) is None
+    assert store.smembers(members) == {"winner"}
 
 
 @pytest.mark.parametrize("failure", ["missing", "revoked", "tombstone"])
