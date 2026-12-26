@@ -181,6 +181,56 @@ function isSameSubjectContext(
   return true
 }
 
+type ProtectiveClearReason = 'pilot_disabled' | 'recording_paused' | 'prefs_failed'
+
+type SubjectReadContext = {
+  opEpoch: number
+  opGen: string
+  opUserId: number | undefined
+  subject: string
+  viewEpoch: number
+  subEpoch?: number
+  requireReadable?: boolean
+  isOperationActive?: () => boolean
+}
+
+function isSubjectReadValid(ctx: SubjectReadContext): boolean {
+  if (!isSameSubjectContext(ctx.opEpoch, ctx.opGen, ctx.opUserId, ctx.subject, ctx.viewEpoch)) {
+    return false
+  }
+  if (ctx.subEpoch !== undefined && ctx.subEpoch !== subjectReadEpoch) {
+    return false
+  }
+  if (ctx.requireReadable !== false && (!preferences.value?.pilot_available || !preferences.value?.record_enabled)) {
+    return false
+  }
+  if (ctx.isOperationActive && !ctx.isOperationActive()) {
+    return false
+  }
+  return true
+}
+
+function invalidateOpenItemDialogs(reason: ProtectiveClearReason) {
+  if (correctionDialogOpen.value && correctionTarget.value && !correctionMissingTarget.value) {
+    correctionTarget.value = { id: correctionTarget.value.id, etag: null }
+    correctionNeedsRefresh.value = true
+    correctionError.value = reason === 'pilot_disabled'
+      ? '当前提问记录试点已暂停或你暂无该学科读取权限，无法继续更正（服务端原记录并未判定为已删除）。你可关闭弹窗后在页面关闭保存或删除全部记录。'
+      : reason === 'recording_paused'
+        ? '你已暂停保存提问记录，无法继续核对或更正该条记录（原记录并未判定为已删除）。'
+        : '刷新最新版本失败，暂时无法确认当前权限，已先隐藏旧摘要与记录；你的选择仍保留在这里，请稍后重试刷新。'
+  }
+  if (deleteDialogOpen.value && deleteMode.value === 'item' && deleteTargetItem.value && !deleteMissingTarget.value) {
+    deleteTargetItem.value = { id: deleteTargetItem.value.id, etag: null }
+    deleteNeedsRefresh.value = true
+    deleteError.value = reason === 'pilot_disabled'
+      ? '当前提问记录试点已暂停或你暂无该学科读取权限，无法继续核对单条记录（服务端原记录并未判定为已删除）。你可关闭弹窗后使用页面的全部删除或退订入口。'
+      : reason === 'recording_paused'
+        ? '你已暂停保存提问记录，无法继续核对单条记录（原记录并未判定为已删除）。你可关闭弹窗后使用全部删除入口。'
+        : '刷新最新版本失败，暂时无法确认当前权限，已先隐藏旧摘要与记录，请稍后重试刷新。'
+  }
+}
+
 function invalidateSubjectReads() {
   subjectReadEpoch += 1
   subjectController?.abort()
@@ -229,13 +279,16 @@ function abortInFlight() {
   invalidateSubjectReads()
 }
 
-function clearLocalProfileView() {
+function clearLocalProfileView(protectiveReason?: ProtectiveClearReason) {
   invalidateSubjectReads()
   summary.value = null
   evidenceItems.value = []
   nextCursor.value = null
   evidenceExpanded.value = false
   showAllObservations.value = false
+  if (protectiveReason) {
+    invalidateOpenItemDialogs(protectiveReason)
+  }
 }
 
 function resetAllState() {
@@ -309,7 +362,7 @@ async function loadProfile(options: { preserveReturn?: boolean } = {}): Promise<
     preferences.value = prefs
     available.value = shouldShowQuestionProfileCard(prefs)
     if (!available.value) {
-      clearLocalProfileView()
+      clearLocalProfileView('pilot_disabled')
       return true
     }
 
@@ -339,7 +392,7 @@ async function loadProfile(options: { preserveReturn?: boolean } = {}): Promise<
       }
       return ok
     }
-    clearLocalProfileView()
+    clearLocalProfileView(prefs.pilot_available ? 'recording_paused' : 'pilot_disabled')
     return true
   } catch (error) {
     if (!isSameAuthContext(opEpoch, opGen, opUserId) || controller.signal.aborted) return false
@@ -348,10 +401,11 @@ async function loadProfile(options: { preserveReturn?: boolean } = {}): Promise<
     if (status === 404 || status === 403) {
       available.value = false
       preferences.value = null
-      clearLocalProfileView()
+      clearLocalProfileView('pilot_disabled')
       return false
     }
     available.value = true
+    clearLocalProfileView('prefs_failed')
     loadError.value = '提问记录状态暂时无法加载，不影响查看其他成长数据。'
     return false
   } finally {
@@ -390,11 +444,11 @@ async function verifySubjectVisibility(
     preferences.value = freshPrefs
     available.value = shouldShowQuestionProfileCard(freshPrefs)
     if (!freshPrefs.pilot_available || !resolveAvailableSubjects(freshPrefs).includes(subject)) {
-      clearLocalProfileView()
+      clearLocalProfileView('pilot_disabled')
       return { status: 'disabled', reason: 'pilot_disabled' }
     }
     if (!freshPrefs.record_enabled) {
-      clearLocalProfileView()
+      clearLocalProfileView('recording_paused')
       return { status: 'disabled', reason: 'recording_paused' }
     }
     return { status: 'visible' }
@@ -411,11 +465,11 @@ async function verifySubjectVisibility(
         preferences.value = { ...preferences.value, pilot_available: false, available_subjects: [] }
         available.value = shouldShowQuestionProfileCard(preferences.value)
       }
-      clearLocalProfileView()
+      clearLocalProfileView('pilot_disabled')
       return { status: 'disabled', reason: 'pilot_disabled' }
     }
     // Fail closed on unknown permission status (e.g. 503): hide stale summary/evidence/cursor until re-verified.
-    clearLocalProfileView()
+    clearLocalProfileView('prefs_failed')
     subjectError.value = postMutationNotice.value
       ? `${postMutationNotice.value}，但当前暂时无法确认提问记录权限，已先隐藏旧结论。请稍后重试读取（不会重复提交刚才的操作）。`
       : '暂时无法确认当前提问记录权限，已先隐藏旧摘要与记录。请稍后重试读取。'
@@ -423,13 +477,26 @@ async function verifySubjectVisibility(
   }
 }
 
-async function syncDisabledStateAfterRead(opEpoch: number, opGen: string, opUserId: number | undefined) {
-  clearLocalProfileView()
+async function syncDisabledStateAfterRead(
+  opEpoch: number,
+  opGen: string,
+  opUserId: number | undefined,
+  subject?: string,
+  viewEpoch?: number,
+) {
+  clearLocalProfileView('pilot_disabled')
   try {
     const refreshed = await fetchQuestionProfilePreferences()
     if (!isSameAuthContext(opEpoch, opGen, opUserId)) return
     preferences.value = refreshed
     available.value = shouldShowQuestionProfileCard(refreshed)
+    if (subject === undefined || isSameSubjectContext(opEpoch, opGen, opUserId, subject, viewEpoch)) {
+      if (!refreshed.pilot_available || (subject && !resolveAvailableSubjects(refreshed).includes(subject))) {
+        invalidateOpenItemDialogs('pilot_disabled')
+      } else if (!refreshed.record_enabled) {
+        invalidateOpenItemDialogs('recording_paused')
+      }
+    }
   } catch {
     if (!isSameAuthContext(opEpoch, opGen, opUserId)) return
     if (preferences.value) {
@@ -441,43 +508,49 @@ async function syncDisabledStateAfterRead(opEpoch: number, opGen: string, opUser
 
 async function fetchSubjectRange(
   subject: string,
-  opts: { epoch?: number; minLoadedCount?: number; postMutationLabel?: string } = {},
+  opts: {
+    epoch?: number
+    minLoadedCount?: number
+    postMutationLabel?: string
+    showLoading?: boolean
+    isOperationActive?: () => boolean
+  } = {},
 ): Promise<SubjectFetchStatus> {
   if (!preferences.value?.pilot_available || !preferences.value?.record_enabled) {
-    clearLocalProfileView()
+    clearLocalProfileView(preferences.value?.pilot_available ? 'recording_paused' : 'pilot_disabled')
     return 'disabled'
   }
   const opEpoch = opts.epoch ?? requestEpoch
   const opGen = generation()
   const opUserId = auth.user?.id
   const viewEpoch = subjectViewEpoch
-  if (!isSameSubjectContext(opEpoch, opGen, opUserId, subject, viewEpoch)) {
+  const showLoading = opts.showLoading ?? true
+  if (!isSubjectReadValid({ opEpoch, opGen, opUserId, subject, viewEpoch, isOperationActive: opts.isOperationActive })) {
     return 'aborted'
   }
   const minLoadedCount = Math.max(0, opts.minLoadedCount ?? 0)
   invalidateSubjectReads()
   const subEpoch = subjectReadEpoch
+  const scopeCtx: SubjectReadContext = { opEpoch, opGen, opUserId, subject, viewEpoch, subEpoch }
+  const commitCtx: SubjectReadContext = { ...scopeCtx, isOperationActive: opts.isOperationActive }
   const controller = new AbortController()
   subjectController = controller
-  loadingSubject.value = true
-  subjectError.value = ''
-  showAllObservations.value = false
+  if (showLoading) {
+    loadingSubject.value = true
+    subjectError.value = ''
+    showAllObservations.value = false
+  }
 
   try {
     const [summaryData, evidenceData] = await Promise.all([
       fetchQuestionProfileSummary(subject, controller.signal),
       fetchQuestionProfileEvidence(subject, { limit: 10, signal: controller.signal }),
     ])
-    if (
-      !isSameSubjectContext(opEpoch, opGen, opUserId, subject, viewEpoch)
-      || subEpoch !== subjectReadEpoch
-      || !preferences.value?.pilot_available
-      || !preferences.value?.record_enabled
-    ) {
+    if (!isSubjectReadValid(scopeCtx)) {
       return 'aborted'
     }
     if (summaryData.status === 'disabled') {
-      await syncDisabledStateAfterRead(opEpoch, opGen, opUserId)
+      await syncDisabledStateAfterRead(opEpoch, opGen, opUserId, subject, viewEpoch)
       return 'disabled'
     }
 
@@ -494,14 +567,15 @@ async function fetchSubjectRange(
       if (vis.status === 'aborted') return 'aborted'
       if (vis.status === 'disabled') return 'disabled'
       if (vis.status === 'failed') {
-        summary.value = null
-        evidenceItems.value = []
-        nextCursor.value = null
-        subjectError.value = opts.postMutationLabel
-          ? `${opts.postMutationLabel}，但最新摘要或记录列表暂时读取失败，已隐藏旧结论。请重试读取（不会重复提交刚才的操作）。`
-          : '当前学科的提问记录加载失败，请稍后重试。'
+        if (opts.postMutationLabel) {
+          subjectError.value = `${opts.postMutationLabel}，但最新摘要或记录列表暂时读取失败，已隐藏旧结论。请重试读取（不会重复提交刚才的操作）。`
+        }
         return 'failed'
       }
+    }
+
+    if (!isSubjectReadValid(commitCtx)) {
+      return 'aborted'
     }
 
     const seenCursors = new Set<string>()
@@ -517,12 +591,7 @@ async function fetchSubjectRange(
         limit: 30,
         signal: controller.signal,
       })
-      if (
-        !isSameSubjectContext(opEpoch, opGen, opUserId, subject, viewEpoch)
-        || subEpoch !== subjectReadEpoch
-        || !preferences.value?.pilot_available
-        || !preferences.value?.record_enabled
-      ) {
+      if (!isSubjectReadValid(scopeCtx)) {
         return 'aborted'
       }
       const nextRows = nextPage.items || []
@@ -538,16 +607,19 @@ async function fetchSubjectRange(
         if (vis.status === 'aborted') return 'aborted'
         if (vis.status === 'disabled') return 'disabled'
         if (vis.status === 'failed') {
-          summary.value = null
-          evidenceItems.value = []
-          nextCursor.value = null
-          subjectError.value = opts.postMutationLabel
-            ? `${opts.postMutationLabel}，但最新摘要或记录列表暂时读取失败，已隐藏旧结论。请重试读取（不会重复提交刚才的操作）。`
-            : '当前学科的提问记录加载失败，请稍后重试。'
+          if (opts.postMutationLabel) {
+            subjectError.value = `${opts.postMutationLabel}，但最新摘要或记录列表暂时读取失败，已隐藏旧结论。请重试读取（不会重复提交刚才的操作）。`
+          }
           return 'failed'
+        }
+        if (!isSubjectReadValid(commitCtx)) {
+          return 'aborted'
         }
         cursor = null
         break
+      }
+      if (!isSubjectReadValid(commitCtx)) {
+        return 'aborted'
       }
       const existingIds = new Set(loadedItems.map((item) => item.id))
       for (const row of nextRows) {
@@ -559,41 +631,45 @@ async function fetchSubjectRange(
       cursor = nextPageCursor
     }
 
-    if (
-      !isSameSubjectContext(opEpoch, opGen, opUserId, subject, viewEpoch)
-      || subEpoch !== subjectReadEpoch
-    ) {
+    if (!isSubjectReadValid(commitCtx)) {
       return 'aborted'
     }
     summary.value = summaryData
     evidenceItems.value = loadedItems
     nextCursor.value = cursor
+    subjectError.value = ''
     postMutationNotice.value = ''
+    showAllObservations.value = false
     return 'ok'
   } catch (error) {
     if (
-      !isSameSubjectContext(opEpoch, opGen, opUserId, subject, viewEpoch)
-      || subEpoch !== subjectReadEpoch
+      !isSubjectReadValid({ ...scopeCtx, requireReadable: false })
       || controller.signal.aborted
     ) {
       return 'aborted'
     }
     const status = extractHttpStatus(error)
     if (status === 403 || status === 404) {
-      await syncDisabledStateAfterRead(opEpoch, opGen, opUserId)
+      await syncDisabledStateAfterRead(opEpoch, opGen, opUserId, subject, viewEpoch)
       return 'disabled'
+    }
+    if (opts.isOperationActive && !opts.isOperationActive()) {
+      return 'aborted'
     }
     summary.value = null
     evidenceItems.value = []
     nextCursor.value = null
+    invalidateOpenItemDialogs('prefs_failed')
     subjectError.value = opts.postMutationLabel
       ? `${opts.postMutationLabel}，但最新摘要或记录列表暂时读取失败，已隐藏旧结论。请重试读取（不会重复提交刚才的操作）。`
       : '当前学科的提问记录加载失败，请稍后重试。'
     return 'failed'
   } finally {
-    if (opEpoch === requestEpoch && subEpoch === subjectReadEpoch) {
+    if (showLoading && isSameSubjectContext(opEpoch, opGen, opUserId, subject, viewEpoch) && subEpoch === subjectReadEpoch) {
       loadingSubject.value = false
-      if (subjectController === controller) subjectController = null
+    }
+    if (subjectController === controller) {
+      subjectController = null
     }
   }
 }
@@ -612,6 +688,7 @@ async function retryLoadSubjectData() {
   const opUserId = auth.user?.id
   const subject = activeSubject.value
   const viewEpoch = subjectViewEpoch
+  const subEpoch = subjectReadEpoch
   loadingSubject.value = true
   let vis: VisibilityCheckResult
   try {
@@ -620,9 +697,10 @@ async function retryLoadSubjectData() {
       opGen,
       opUserId,
       viewEpoch,
+      stillActive: () => subEpoch === subjectReadEpoch,
     })
   } finally {
-    if (opEpoch === requestEpoch && subjectViewEpoch === viewEpoch) {
+    if (isSameSubjectContext(opEpoch, opGen, opUserId, subject, viewEpoch) && subEpoch === subjectReadEpoch) {
       loadingSubject.value = false
     }
   }
@@ -685,6 +763,14 @@ async function loadMoreEvidence() {
   const viewEpoch = subjectViewEpoch
   const subEpoch = subjectReadEpoch
   const targetSubject = activeSubject.value
+  const readCtx: SubjectReadContext = {
+    opEpoch,
+    opGen,
+    opUserId,
+    subject: targetSubject,
+    viewEpoch,
+    subEpoch,
+  }
   paginationController?.abort()
   const controller = new AbortController()
   paginationController = controller
@@ -695,12 +781,7 @@ async function loadMoreEvidence() {
       limit: 10,
       signal: controller.signal,
     })
-    if (
-      !isSameSubjectContext(opEpoch, opGen, opUserId, targetSubject, viewEpoch)
-      || subEpoch !== subjectReadEpoch
-      || !preferences.value?.pilot_available
-      || !preferences.value?.record_enabled
-    ) {
+    if (!isSubjectReadValid(readCtx)) {
       return
     }
     const rows = page.items || []
@@ -720,7 +801,13 @@ async function loadMoreEvidence() {
         ElMessage.error('暂时无法确认当前提问记录权限，已隐藏旧摘要与记录，请稍后重试')
         return
       }
+      if (!isSubjectReadValid(readCtx)) {
+        return
+      }
       nextCursor.value = null
+      return
+    }
+    if (!isSubjectReadValid(readCtx)) {
       return
     }
     const existingIds = new Set(evidenceItems.value.map((item) => item.id))
@@ -729,22 +816,23 @@ async function loadMoreEvidence() {
     nextCursor.value = nextPageCursor
   } catch (error) {
     if (
-      !isSameSubjectContext(opEpoch, opGen, opUserId, targetSubject, viewEpoch)
-      || subEpoch !== subjectReadEpoch
+      !isSubjectReadValid({ ...readCtx, requireReadable: false })
       || controller.signal.aborted
     ) {
       return
     }
     const status = extractHttpStatus(error)
     if (status === 403 || status === 404) {
-      await syncDisabledStateAfterRead(opEpoch, opGen, opUserId)
+      await syncDisabledStateAfterRead(opEpoch, opGen, opUserId, targetSubject, viewEpoch)
       return
     }
     ElMessage.error(extractApiMessage(error, '加载更多记录失败，请稍后重试'))
   } finally {
-    if (opEpoch === requestEpoch && subEpoch === subjectReadEpoch) {
+    if (isSameSubjectContext(opEpoch, opGen, opUserId, targetSubject, viewEpoch) && subEpoch === subjectReadEpoch) {
       loadingMoreEvidence.value = false
-      if (paginationController === controller) paginationController = null
+    }
+    if (paginationController === controller) {
+      paginationController = null
     }
   }
 }
@@ -971,18 +1059,24 @@ async function findLatestEvidenceItemById(
     stillOpen: () => boolean
   },
 ): Promise<TargetLookupResult> {
+  const startSubEpoch = subjectReadEpoch
   // Check current preferences first so disabled pilot or revoked access is never misreported as deleted.
   const initialVis = await verifySubjectVisibility(subject, {
     opEpoch: ctx.opEpoch,
     opGen: ctx.opGen,
     opUserId: ctx.opUserId,
     viewEpoch: ctx.viewEpoch,
+    stillActive: () => startSubEpoch === subjectReadEpoch,
   })
   if (initialVis.status === 'aborted' || !ctx.stillOpen()) return { status: 'aborted' }
   if (initialVis.status === 'disabled') return { status: 'disabled', reason: initialVis.reason }
   if (initialVis.status === 'failed') return { status: 'refresh_failed' }
 
-  const page1Status = await fetchSubjectRange(subject, { epoch: ctx.opEpoch })
+  const page1Status = await fetchSubjectRange(subject, {
+    epoch: ctx.opEpoch,
+    showLoading: false,
+    isOperationActive: ctx.stillOpen,
+  })
   if (!isSameSubjectContext(ctx.opEpoch, ctx.opGen, ctx.opUserId, subject, ctx.viewEpoch) || !ctx.stillOpen()) {
     return { status: 'aborted' }
   }
@@ -995,11 +1089,23 @@ async function findLatestEvidenceItemById(
   if (page1Status === 'failed') {
     return { status: 'refresh_failed' }
   }
+  const subEpoch = subjectReadEpoch
+  const scopeCtx: SubjectReadContext = {
+    opEpoch: ctx.opEpoch,
+    opGen: ctx.opGen,
+    opUserId: ctx.opUserId,
+    subject,
+    viewEpoch: ctx.viewEpoch,
+    subEpoch,
+  }
+  const commitCtx: SubjectReadContext = { ...scopeCtx, isOperationActive: ctx.stillOpen }
+  if (!isSubjectReadValid(commitCtx)) {
+    return { status: 'aborted' }
+  }
   const page1Hit = evidenceItems.value.find((item) => item.id === targetId)
   if (page1Hit) {
     return { status: 'found', item: page1Hit }
   }
-  const subEpoch = subjectReadEpoch
   if (!nextCursor.value) {
     const endVis = await verifySubjectVisibility(subject, {
       opEpoch: ctx.opEpoch,
@@ -1031,17 +1137,11 @@ async function findLatestEvidenceItemById(
         limit: 30,
         signal: controller.signal,
       })
-      if (
-        !isSameSubjectContext(ctx.opEpoch, ctx.opGen, ctx.opUserId, subject, ctx.viewEpoch)
-        || subEpoch !== subjectReadEpoch
-        || !preferences.value?.pilot_available
-        || !preferences.value?.record_enabled
-      ) {
+      if (!isSubjectReadValid(scopeCtx)) {
         return { status: 'aborted' }
       }
       const rows = page.items || []
       const nextPageCursor = page.next_cursor ?? null
-      const dialogActive = ctx.stillOpen()
 
       // Empty tail may indicate mid-pagination pilot disable or permission revocation (HTTP 200 []).
       // Run protective visibility check even if the dialog closed mid-flight, without altering cursor when visible.
@@ -1056,12 +1156,13 @@ async function findLatestEvidenceItemById(
         if (endVis.status === 'aborted' || !ctx.stillOpen()) return { status: 'aborted' }
         if (endVis.status === 'disabled') return { status: 'disabled', reason: endVis.reason }
         if (endVis.status === 'failed') return { status: 'refresh_failed' }
+        if (!isSubjectReadValid(commitCtx)) return { status: 'aborted' }
         nextCursor.value = null
         return { status: 'deleted' }
       }
 
       // If the dialog was closed or superseded by a newer open, never merge non-empty rows or alter cursor.
-      if (!dialogActive) {
+      if (!isSubjectReadValid(commitCtx)) {
         return { status: 'aborted' }
       }
 
@@ -1088,6 +1189,7 @@ async function findLatestEvidenceItemById(
         if (endVis.status === 'aborted' || !ctx.stillOpen()) return { status: 'aborted' }
         if (endVis.status === 'disabled') return { status: 'disabled', reason: endVis.reason }
         if (endVis.status === 'failed') return { status: 'refresh_failed' }
+        if (!isSubjectReadValid(commitCtx)) return { status: 'aborted' }
         nextCursor.value = null
         return { status: 'deleted' }
       }
@@ -1098,17 +1200,18 @@ async function findLatestEvidenceItemById(
     return { status: 'unconfirmed' }
   } catch (error) {
     if (
-      !isSameSubjectContext(ctx.opEpoch, ctx.opGen, ctx.opUserId, subject, ctx.viewEpoch)
-      || subEpoch !== subjectReadEpoch
+      !isSubjectReadValid({ ...scopeCtx, requireReadable: false })
       || controller.signal.aborted
-      || !ctx.stillOpen()
     ) {
       return { status: 'aborted' }
     }
     const status = extractHttpStatus(error)
     if (status === 403 || status === 404) {
-      await syncDisabledStateAfterRead(ctx.opEpoch, ctx.opGen, ctx.opUserId)
+      await syncDisabledStateAfterRead(ctx.opEpoch, ctx.opGen, ctx.opUserId, subject, ctx.viewEpoch)
       return { status: 'disabled', reason: 'pilot_disabled' }
+    }
+    if (!ctx.stillOpen()) {
+      return { status: 'aborted' }
     }
     return { status: 'refresh_failed' }
   } finally {
@@ -1366,7 +1469,7 @@ async function refreshDeleteTarget() {
       preferences.value = refreshed
       available.value = shouldShowQuestionProfileCard(refreshed)
       if (!refreshed.pilot_available || !refreshed.record_enabled) {
-        clearLocalProfileView()
+        clearLocalProfileView(refreshed.pilot_available ? 'recording_paused' : 'pilot_disabled')
       }
       deleteNeedsRefresh.value = false
       deleteError.value = ''
@@ -1434,7 +1537,7 @@ async function confirmDelete() {
             preferences.value = refreshed
             available.value = shouldShowQuestionProfileCard(refreshed)
             if (!refreshed.pilot_available || !refreshed.record_enabled) {
-              clearLocalProfileView()
+              clearLocalProfileView(refreshed.pilot_available ? 'recording_paused' : 'pilot_disabled')
             }
           }
         } catch {

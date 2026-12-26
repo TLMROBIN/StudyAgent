@@ -125,6 +125,7 @@ function createState() {
       patch: null,
       deleteItem: null,
       deleteSubject: null,
+      physicsPage1: null,
       physicsPage2: null,
       prefsGet: null,
     },
@@ -223,6 +224,11 @@ const server = createServer(async (req, res) => {
     if (pathname === '/api/question-profile/me/evidence' && req.method === 'GET') {
       const subject = url.searchParams.get('subject') || '物理'
       const cursor = url.searchParams.get('cursor')
+      if (subject === '物理' && !cursor && state.gates.physicsPage1) {
+        const g = state.gates.physicsPage1
+        state.gates.physicsPage1 = null
+        await g.promise
+      }
       if (subject === '物理' && cursor === 'cursor-page-2' && state.gates.physicsPage2) {
         const g = state.gates.physicsPage2
         state.gates.physicsPage2 = null
@@ -272,6 +278,7 @@ const server = createServer(async (req, res) => {
     if (pathname === '/api/question-profile/me/evidence' && req.method === 'DELETE') {
       state.deleteCount += 1
       const subject = url.searchParams.get('subject')
+      const scope = url.searchParams.get('scope')
       const expected = parseIfMatch(req.headers['if-match'])
       if (state.gates.deleteSubject) {
         const g = state.gates.deleteSubject
@@ -280,6 +287,16 @@ const server = createServer(async (req, res) => {
       }
       if (expected !== state.preferences.revision) {
         return sendJson(409, { detail: '偏好版本已更新，请刷新后重试' })
+      }
+      if (scope === 'all') {
+        for (const key of Object.keys(state.evidenceBySubject)) {
+          state.evidenceBySubject[key] = []
+        }
+        state.preferences.generation += 1
+        state.preferences.revision += 1
+        res.writeHead(204, { 'Cache-Control': 'no-store', ETag: `"${state.preferences.revision}"` })
+        res.end()
+        return
       }
       if (subject && state.evidenceBySubject[subject]) {
         state.evidenceBySubject[subject] = []
@@ -874,6 +891,289 @@ try {
     // Manual read-only recovery confirms pilot disabled
     await page.getByRole('button', { name: '重新加载' }).tap()
     await expect(page.locator('.qp-panel')).toContainText('○ 试点已暂停')
+    assert.deepEqual(errors, [])
+    await context.close()
+  })
+
+  // X4a: Cancel correction A (#11) while Page 2 is in flight -> open correction B (#2) -> A's empty tail hits prefs 503 -> B MUST immediately become non-writable with stripped ETag, preserve choice, and recover via manual read-only refresh
+  await runCase('X4a A correction empty-tail 503 invalidates newly opened correction dialog B ETag and recovers on manual retry', async () => {
+    state = createState()
+    const { context, page, errors } = await openContext({ width: 1024, height: 768 }, true)
+    await page.goto('/student/growth')
+    await page.getByRole('button', { name: /展开核对逐条记录/ }).tap()
+    await page.getByRole('button', { name: '加载更多记录' }).tap()
+    await expect(page.locator('.qp-evidence-card')).toHaveCount(11)
+
+    state.failNextPatch409 = true
+    await page.locator('.qp-evidence-card').filter({ hasText: '第11条物理第二页记录' }).getByRole('button', { name: '纠正这条记录' }).tap()
+    const corrDialog = page.getByRole('dialog', { name: '纠正这条提问记录' })
+    await corrDialog.getByRole('button', { name: '保存更正' }).tap()
+    await expect(corrDialog).toContainText('这条记录的版本已变化')
+
+    const p2Gate = createGate()
+    state.gates.physicsPage2 = p2Gate
+    await corrDialog.getByRole('button', { name: '刷新最新版本' }).tap()
+    await page.waitForTimeout(120)
+    // Cancel A and open correction dialog B on Page-1 item #2 with choice wrong_action
+    await corrDialog.getByRole('button', { name: '取消' }).tap()
+    await expect(corrDialog).toBeHidden()
+    await page.locator('.qp-evidence-card').filter({ hasText: '物理普通记录2' }).getByRole('button', { name: '纠正这条记录' }).tap()
+    await corrDialog.getByText('提问动作归类不准确').tap()
+    await expect(corrDialog.getByRole('button', { name: '保存更正' })).toBeEnabled()
+
+    // Release A's empty tail + prefs 503 while B is open!
+    const patchesBefore = state.patchCount
+    state.preferences.pilot_available = false
+    state.preferences.available_subjects = []
+    state.failNextPrefs503 = true
+    p2Gate.release()
+
+    // Background view cleared AND dialog B's submit MUST be disabled with stripped ETag, preserving choice!
+    await expect(page.locator('.qp-evidence-card')).toHaveCount(0)
+    await expect(corrDialog).toContainText('刷新最新版本失败')
+    await expect(corrDialog.locator('input[value="wrong_action"]')).toBeChecked()
+    await expect(corrDialog.getByRole('button', { name: '保存更正' })).toBeDisabled()
+    await expect(corrDialog.getByRole('button', { name: '刷新最新版本' })).toBeVisible()
+    assert.equal(state.patchCount, patchesBefore)
+    await shot(page, 'x4a-tablet-1024-cross-dialog-503-invalidated')
+
+    // Permissions recover (bump item #2 revision to 3 so stale ETag "1" would 409) -> manual read-only refresh rebinds B -> manual submit succeeds
+    state.preferences.pilot_available = true
+    state.preferences.available_subjects = ['物理', '语文']
+    const item2 = state.evidenceBySubject['物理'].find((i) => i.id === 502)
+    item2.revision = 3
+    await corrDialog.getByRole('button', { name: '刷新最新版本' }).tap()
+    await expect(corrDialog.getByRole('button', { name: '保存更正' })).toBeEnabled()
+    await expect(corrDialog.locator('input[value="wrong_action"]')).toBeChecked()
+    assert.equal(state.patchCount, patchesBefore, 'manual refresh must not auto-replay writes')
+    await corrDialog.getByRole('button', { name: '保存更正' }).tap()
+    await expect(corrDialog).toBeHidden()
+    assert.equal(state.patchCount, patchesBefore + 1)
+    assert.equal(item2.correction_code, 'wrong_action')
+    assert.deepEqual(errors, [])
+    await context.close()
+  })
+
+  // X4b: Cross-operation A (single-delete 409) cancel -> open B (single-delete AND correction) -> A's empty tail confirms pilot_available=false OR 503 -> B disabled; delete-all legal path stays usable!
+  await runCase('X4b single-delete and cross-operation empty-tail disable/503 invalidates open dialog B while keeping delete-all usable', async () => {
+    state = createState()
+    const { context, page, errors } = await openContext({ width: 360, height: 780 }, true)
+    await page.goto('/student/growth')
+    await page.getByRole('button', { name: /展开核对逐条记录/ }).tap()
+    await page.getByRole('button', { name: '加载更多记录' }).tap()
+
+    // Part 1: A = single-delete 409 -> cancel -> open B = single-delete #2 -> A empty tail + 503
+    state.failNextDelete409 = true
+    await page.locator('.qp-evidence-card').filter({ hasText: '第11条物理第二页记录' }).getByRole('button', { name: '删除这条' }).tap()
+    const delDialog = page.getByRole('dialog', { name: '删除这条提问记录' })
+    await delDialog.getByRole('button', { name: '确认删除' }).tap()
+    await expect(delDialog).toContainText('记录版本已变化')
+
+    const p2Gate1 = createGate()
+    state.gates.physicsPage2 = p2Gate1
+    await delDialog.getByRole('button', { name: '刷新最新状态' }).tap()
+    await page.waitForTimeout(120)
+    await delDialog.getByRole('button', { name: '取消' }).tap()
+    await expect(delDialog).toBeHidden()
+
+    await page.locator('.qp-evidence-card').filter({ hasText: '物理普通记录2' }).getByRole('button', { name: '删除这条' }).tap()
+    await expect(delDialog.getByRole('button', { name: '确认删除' })).toBeEnabled()
+    const deletesBefore = state.deleteCount
+    state.preferences.pilot_available = false
+    state.preferences.available_subjects = []
+    state.failNextPrefs503 = true
+    p2Gate1.release()
+
+    await expect(page.locator('.qp-evidence-card')).toHaveCount(0)
+    await expect(delDialog).toContainText('刷新最新版本失败')
+    await expect(delDialog.getByRole('button', { name: '确认删除' })).toBeDisabled()
+    assert.equal(state.deleteCount, deletesBefore)
+    await shot(page, 'x4b-mobile-360-delete-cross-503-invalidated')
+
+    // Now prefs confirms pilot_available=false -> manual refresh in B reports pilot paused (not deleted), closing B exposes legal opt-out & delete-all
+    await delDialog.getByRole('button', { name: '刷新最新状态' }).tap()
+    await expect(delDialog).toContainText('试点已暂停')
+    await expect(delDialog.getByRole('button', { name: '确认删除' })).toBeDisabled()
+    await delDialog.getByRole('button', { name: '取消' }).tap()
+    await expect(page.locator('.qp-panel')).toContainText('○ 试点已暂停')
+    await expect(page.getByRole('button', { name: '关闭我的记录' })).toBeVisible()
+    await expect(page.getByRole('button', { name: '删除我的提问记录' })).toBeVisible()
+    // Legal delete-all entry under global pilot disable must remain fully executable
+    await page.getByRole('button', { name: '删除我的提问记录' }).tap()
+    const delAllDialog = page.getByRole('dialog', { name: '删除我的全部提问记录' })
+    await delAllDialog.getByText('我确认删除全部提问记录').tap()
+    await delAllDialog.getByRole('button', { name: '确认删除' }).tap()
+    await expect(delAllDialog).toBeHidden()
+    assert.equal(state.deleteCount, deletesBefore + 1)
+
+    // Restore fixture records for Part 2
+    state.evidenceBySubject['物理'] = make11PhysicsItems()
+    state.evidenceBySubject['语文'] = makeChineseItems()
+
+    // Part 2: Cross-operation A = correction 409 -> cancel -> open B = single-delete #2 -> A empty tail confirms pilot_available=false
+    state.preferences.pilot_available = true
+    state.preferences.available_subjects = ['物理', '语文']
+    await page.goto('/student/growth')
+    await page.getByRole('button', { name: /展开核对逐条记录/ }).tap()
+    await page.getByRole('button', { name: '加载更多记录' }).tap()
+    state.failNextPatch409 = true
+    await page.locator('.qp-evidence-card').filter({ hasText: '第11条物理第二页记录' }).getByRole('button', { name: '纠正这条记录' }).tap()
+    const corrDialog = page.getByRole('dialog', { name: '纠正这条提问记录' })
+    await corrDialog.getByRole('button', { name: '保存更正' }).tap()
+    await expect(corrDialog).toContainText('这条记录的版本已变化')
+
+    const p2Gate2 = createGate()
+    state.gates.physicsPage2 = p2Gate2
+    await corrDialog.getByRole('button', { name: '刷新最新版本' }).tap()
+    await page.waitForTimeout(120)
+    await corrDialog.getByRole('button', { name: '取消' }).tap()
+    await expect(corrDialog).toBeHidden()
+
+    await page.locator('.qp-evidence-card').filter({ hasText: '物理普通记录2' }).getByRole('button', { name: '删除这条' }).tap()
+    await expect(delDialog.getByRole('button', { name: '确认删除' })).toBeEnabled()
+    state.preferences.pilot_available = false
+    state.preferences.available_subjects = []
+    p2Gate2.release()
+
+    await expect(delDialog).toContainText('试点已暂停')
+    await expect(delDialog.getByRole('button', { name: '确认删除' })).toBeDisabled()
+    await expect(page.locator('.qp-evidence-card')).toHaveCount(0)
+    assert.deepEqual(errors, [])
+    await context.close()
+  })
+
+  // X5a & X5b: Cancel correction / single-delete 409 refresh BEFORE Page 1 resolves -> late non-empty Page 1 MUST NOT reset loaded 11-item range or cursor!
+  await runCase('X5a+X5b cancel correction and single-delete 409 refresh before Page 1 resolves keeps 11-item range and null cursor intact', async () => {
+    state = createState()
+    const { context, page, errors } = await openContext({ width: 1024, height: 768 }, true)
+    await page.goto('/student/growth')
+    await page.getByRole('button', { name: /展开核对逐条记录/ }).tap()
+    await page.getByRole('button', { name: '加载更多记录' }).tap()
+    await expect(page.locator('.qp-evidence-card')).toHaveCount(11)
+    await expect(page.getByRole('button', { name: '加载更多记录' })).toHaveCount(0)
+
+    // X5a: Correction 409 -> refresh -> gate Page 1 -> Escape before Page 1 resolves -> release normal Page 1
+    state.failNextPatch409 = true
+    await page.locator('.qp-evidence-card').filter({ hasText: '第11条物理第二页记录' }).getByRole('button', { name: '纠正这条记录' }).tap()
+    const corrDialog = page.getByRole('dialog', { name: '纠正这条提问记录' })
+    await corrDialog.getByRole('button', { name: '保存更正' }).tap()
+    await expect(corrDialog).toContainText('这条记录的版本已变化')
+
+    const p1GateA = createGate()
+    state.gates.physicsPage1 = p1GateA
+    await corrDialog.getByRole('button', { name: '刷新最新版本' }).tap()
+    await page.waitForTimeout(100)
+    await page.keyboard.press('Escape')
+    await expect(corrDialog).toBeHidden()
+    // Release normal Page 1 (10 items + cursor-page-2) AFTER dialog closed
+    p1GateA.release()
+    await page.waitForTimeout(200)
+    // Loaded 11-item range and null cursor MUST remain intact (NOT truncated back to 10!)
+    await expect(page.locator('.qp-evidence-card')).toHaveCount(11)
+    await expect(page.getByText('第11条物理第二页记录')).toBeVisible()
+    await expect(page.getByRole('button', { name: '加载更多记录' })).toHaveCount(0)
+
+    // X5b: Single-delete 409 -> refresh -> gate Page 1 -> touch 取消 before Page 1 resolves -> release normal Page 1
+    state.failNextDelete409 = true
+    await page.locator('.qp-evidence-card').filter({ hasText: '第11条物理第二页记录' }).getByRole('button', { name: '删除这条' }).tap()
+    const delDialog = page.getByRole('dialog', { name: '删除这条提问记录' })
+    await delDialog.getByRole('button', { name: '确认删除' }).tap()
+    await expect(delDialog).toContainText('记录版本已变化')
+
+    const p1GateB = createGate()
+    state.gates.physicsPage1 = p1GateB
+    await delDialog.getByRole('button', { name: '刷新最新状态' }).tap()
+    await page.waitForTimeout(100)
+    await delDialog.getByRole('button', { name: '取消' }).tap()
+    await expect(delDialog).toBeHidden()
+    p1GateB.release()
+    await page.waitForTimeout(200)
+    await expect(page.locator('.qp-evidence-card')).toHaveCount(11)
+    await expect(page.getByText('第11条物理第二页记录')).toBeVisible()
+    await expect(page.getByRole('button', { name: '加载更多记录' })).toHaveCount(0)
+
+    // X5c: Cancel correction A on #11 during Page 1 -> immediately reopen SAME #11 as single-delete B -> late Page 1 must not reset 11 items or hijack B
+    state.failNextPatch409 = true
+    await page.locator('.qp-evidence-card').filter({ hasText: '第11条物理第二页记录' }).getByRole('button', { name: '纠正这条记录' }).tap()
+    await corrDialog.getByRole('button', { name: '保存更正' }).tap()
+    await expect(corrDialog).toContainText('这条记录的版本已变化')
+    const p1GateC = createGate()
+    state.gates.physicsPage1 = p1GateC
+    await corrDialog.getByRole('button', { name: '刷新最新版本' }).tap()
+    await page.waitForTimeout(100)
+    await page.keyboard.press('Escape')
+    await expect(corrDialog).toBeHidden()
+    await page.locator('.qp-evidence-card').filter({ hasText: '第11条物理第二页记录' }).getByRole('button', { name: '删除这条' }).tap()
+    await expect(delDialog.getByRole('button', { name: '确认删除' })).toBeEnabled()
+    p1GateC.release()
+    await page.waitForTimeout(200)
+    await expect(page.locator('.qp-evidence-card')).toHaveCount(11)
+    await expect(delDialog).toBeVisible()
+    await expect(delDialog.getByRole('button', { name: '确认删除' })).toBeEnabled()
+    await delDialog.getByRole('button', { name: '取消' }).tap()
+
+    // X5d: Cancel single-delete A on #11 during Page 1 -> reopen SAME #11 as correction B (wrong_context) -> Page 1 resolves to empty + prefs 503 -> background wiped AND B immediately invalidated while keeping choice
+    state.failNextDelete409 = true
+    await page.locator('.qp-evidence-card').filter({ hasText: '第11条物理第二页记录' }).getByRole('button', { name: '删除这条' }).tap()
+    await delDialog.getByRole('button', { name: '确认删除' }).tap()
+    await expect(delDialog).toContainText('记录版本已变化')
+    const p1GateD = createGate()
+    state.gates.physicsPage1 = p1GateD
+    await delDialog.getByRole('button', { name: '刷新最新状态' }).tap()
+    await page.waitForTimeout(100)
+    await delDialog.getByRole('button', { name: '取消' }).tap()
+    await expect(delDialog).toBeHidden()
+    await page.locator('.qp-evidence-card').filter({ hasText: '第11条物理第二页记录' }).getByRole('button', { name: '纠正这条记录' }).tap()
+    await corrDialog.getByText('题目或上下文归属有误').tap()
+    await expect(corrDialog.getByRole('button', { name: '保存更正' })).toBeEnabled()
+    const patchesBeforeX5d = state.patchCount
+    state.preferences.pilot_available = false
+    state.preferences.available_subjects = []
+    state.failNextPrefs503 = true
+    p1GateD.release()
+    await expect(page.locator('.qp-evidence-card')).toHaveCount(0)
+    await expect(corrDialog).toContainText('刷新最新版本失败')
+    await expect(corrDialog.locator('input[value="wrong_context"]')).toBeChecked()
+    await expect(corrDialog.getByRole('button', { name: '保存更正' })).toBeDisabled()
+    assert.equal(state.patchCount, patchesBeforeX5d)
+    // Recover permissions -> manual retry in B rebinds #11 across Page 2 -> cancel B -> normal pagination works on fresh Page-1 load
+    state.preferences.pilot_available = true
+    state.preferences.available_subjects = ['物理', '语文']
+    await corrDialog.getByRole('button', { name: '刷新最新版本' }).tap()
+    await expect(corrDialog.getByRole('button', { name: '保存更正' })).toBeEnabled()
+    await expect(corrDialog.locator('input[value="wrong_context"]')).toBeChecked()
+    await corrDialog.getByRole('button', { name: '取消' }).tap()
+    await page.getByRole('button', { name: /展开核对逐条记录/ }).tap()
+    await expect(page.locator('.qp-evidence-card')).toHaveCount(11)
+
+    // X4c: Switch to Chinese & open Chinese correction dialog B while Physics A empty-tail 503 is in flight -> Chinese view and dialog B stay untouched
+    state.failNextPatch409 = true
+    await page.locator('.qp-evidence-card').filter({ hasText: '第11条物理第二页记录' }).getByRole('button', { name: '纠正这条记录' }).tap()
+    await corrDialog.getByRole('button', { name: '保存更正' }).tap()
+    await expect(corrDialog).toContainText('这条记录的版本已变化')
+    const p2GateCh = createGate()
+    const prefs503Ch = createGate()
+    state.gates.physicsPage2 = p2GateCh
+    await corrDialog.getByRole('button', { name: '刷新最新版本' }).tap()
+    await page.waitForTimeout(120)
+    await corrDialog.getByRole('button', { name: '取消' }).tap()
+    state.preferences.pilot_available = false
+    state.preferences.available_subjects = []
+    state.failNextPrefs503 = true
+    state.gates.prefsGet = prefs503Ch
+    p2GateCh.release()
+    await page.waitForTimeout(80)
+    state.preferences.pilot_available = true
+    state.preferences.available_subjects = ['物理', '语文']
+    await page.getByRole('tab', { name: '语文' }).tap()
+    await expect(page.getByText('语文独立记录601')).toBeVisible()
+    await page.locator('.qp-evidence-card').filter({ hasText: '语文独立记录601' }).getByRole('button', { name: '纠正这条记录' }).tap()
+    await expect(corrDialog.getByRole('button', { name: '保存更正' })).toBeEnabled()
+    prefs503Ch.release()
+    await page.waitForTimeout(180)
+    await expect(page.getByText('语文独立记录601')).toBeVisible()
+    await expect(corrDialog.getByRole('button', { name: '保存更正' })).toBeEnabled()
+    await expect(corrDialog).not.toContainText('刷新最新版本失败')
     assert.deepEqual(errors, [])
     await context.close()
   })
