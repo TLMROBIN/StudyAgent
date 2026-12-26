@@ -137,15 +137,19 @@ def _verified_origin(db, question, origin):
 
 
 def register(factory, pointer: CompletedTurn) -> bool:
-    if pointer.source_at <= profiles.now_utc() - profiles.WINDOW:
+    if pointer.source_at <= profiles.retry_cutoff(profiles.now_utc()):
         return False
     with _write_session(factory) as db:
+        now = profiles.now_utc()
         if not _authorized(db, pointer, pointer.classroom_id, pointer.started_at):
             return False
         sources = _sources(db, pointer)
         if not sources or db.scalar(select(Evidence.id).where(Evidence.user_message_id == pointer.user_message_id)) is not None:
             return False
-        question, _ = sources
+        question, reply = sources
+        # A repeated pointer must not recreate purged metadata using a newer timestamp.
+        if profiles.naive_utc(reply.created_at) <= profiles.retry_cutoff(now):
+            return False
         if not _authorized(db, pointer, pointer.classroom_id, question.created_at):
             return False
         verified = _verified_origin(db, question, pointer.origin)
@@ -155,6 +159,7 @@ def register(factory, pointer: CompletedTurn) -> bool:
             classroom_id_at_capture=pointer.classroom_id, subject=pointer.subject,
             generation=pointer.generation, config_revision=pointer.config_revision,
             source_at=pointer.source_at, expires_at=pointer.source_at + profiles.WINDOW,
+            created_at=now,
             origin_ref=verified, origin_assistant_message_id=verified["assistant_message_id"] if verified else None,
             image_anchor=pointer.image_anchor, next_attempt_at=pointer.source_at,
             schema_version=rules.SCHEMA_VERSION, rulebook_version=rules.RULEBOOK_VERSION,
@@ -232,6 +237,10 @@ def claim(factory) -> RuleJob | None:
         row = db.scalar(select(Evidence).where(Evidence.id == candidate, due))
         if row is None:
             return None
+        now = profiles.now_utc()
+        if row.attempts > 0 and profiles.naive_utc(row.created_at) <= profiles.retry_cutoff(now):
+            db.delete(row)
+            return None
         sources = _sources(db, row)
         if (row.attempts >= MAX_ATTEMPTS or profiles.naive_utc(row.expires_at) <= now
                 or not sources or not _authorized(db, row, row.classroom_id_at_capture, sources[0].created_at)):
@@ -273,6 +282,9 @@ def finish(factory, job: RuleJob, extracted: dict | None) -> str:
         now = profiles.now_utc()
         if (row is None or row.state != "running" or row.lease_token != job.lease_token
                 or row.revision != job.revision or not row.lease_until or profiles.naive_utc(row.lease_until) <= now):
+            return "lost"
+        if profiles.naive_utc(row.created_at) <= profiles.retry_cutoff(now):
+            db.delete(row)
             return "lost"
         row.lease_until = row.lease_token = None
         sources = _sources(db, row)

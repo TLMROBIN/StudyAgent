@@ -108,6 +108,12 @@ def _record(factory, pointer):
         return db.scalar(select(Evidence.id).where(Evidence.user_message_id == pointer.user_message_id))
 
 
+def _record_at_source(factory, pointer, monkeypatch):
+    with monkeypatch.context() as clock:
+        clock.setattr(profiles, "now_utc", lambda: pointer.source_at)
+        return _record(factory, pointer)
+
+
 def _enable_history_fixture(local):
     factory, client = local
     assert _configure(client).status_code == 200
@@ -168,11 +174,11 @@ def test_visible_rows_pagination_origin_and_cross_owner(local):
     assert not worker.register(factory, tagged)
 
 
-def test_summary_deduplicates_task_and_recomputes_after_correction(local):
+def test_summary_deduplicates_task_and_recomputes_after_correction(local, monkeypatch):
     factory, client = local
     _enable_history_fixture(local)
     pointers = [_seed(factory, stem=stem, offset=offset) for stem, offset in [("+2", 1), ("＋ 2", 2), ("3", 3), ("5", 9)]]
-    ids = [_record(factory, pointer) for pointer in pointers]
+    ids = [_record_at_source(factory, pointer, monkeypatch) for pointer in pointers]
 
     def summary():
         return client.get(BASE_URL, params={"subject": "物理"}).json()
@@ -196,12 +202,12 @@ def test_summary_deduplicates_task_and_recomputes_after_correction(local):
     assert summary()["status"] == "ready"
 
 
-def test_distinct_non_overlapping_comparison_windows_and_expiry(local):
+def test_distinct_non_overlapping_comparison_windows_and_expiry(local, monkeypatch):
     factory, client = local
     _enable_history_fixture(local)
     for i, offset in enumerate((1, 3, 5, 14, 17, 26), 1):
-        _record(factory, _seed(factory, stem=str(i), offset=offset))
-    expired = _record(factory, _seed(factory, stem="7", offset=27))
+        _record_at_source(factory, _seed(factory, stem=str(i), offset=offset), monkeypatch)
+    expired = _record_at_source(factory, _seed(factory, stem="7", offset=27), monkeypatch)
     with factory.begin() as db:
         db.get(Evidence, expired).expires_at = profiles.now_utc() - timedelta(seconds=1)
     assert not worker.register(factory, _seed(factory, stem="8", offset=29))
@@ -393,10 +399,10 @@ def test_profile_reads_recheck_a_switch_that_changes_during_response(local, monk
                          headers={"If-Match": "1"}).status_code == 204
 
 
-def test_paused_retry_metadata_expires_at_seven_days_without_changing_normal_evidence(local):
+def test_paused_retry_metadata_expires_at_seven_days_without_changing_normal_evidence(local, monkeypatch):
     factory, client = local
     _enable_history_fixture(local)
-    normal = _record(factory, _seed(factory, offset=8))
+    normal = _record_at_source(factory, _seed(factory, offset=8), monkeypatch)
     failing = _seed(factory)
     assert worker.register(factory, failing)
     job = worker.claim(factory)
@@ -425,6 +431,75 @@ def test_paused_retry_metadata_expires_at_seven_days_without_changing_normal_evi
     with factory() as db:
         assert db.get(Evidence, job.evidence_id) is None
         assert db.get(Evidence, normal).state == "ready"
+    assert _configure(client, revision=2, enabled=True).status_code == 200
+    assert worker.claim(factory) is None
+    assert not worker.register(factory, failing)
+    rows = client.get(BASE_URL + "/evidence", params={"subject": "物理"}).json()["items"]
+    assert [row["id"] for row in rows] == [normal]
+
+
+@pytest.mark.parametrize("operation", ["claim", "finish", "reclaim"])
+@pytest.mark.parametrize("offset_us", [-1, 0, 1_000_000])
+def test_retry_retention_is_enforced_without_waiting_for_purge(local, monkeypatch, operation, offset_us):
+    factory, client = local
+    _enable_history_fixture(local)
+    first_registered = profiles.now_utc() - timedelta(days=7)
+    cutoff = first_registered + timedelta(days=7)
+    clock = [first_registered]
+    monkeypatch.setattr(profiles, "now_utc", lambda: clock[0])
+    pointer = _seed(factory)
+    assert worker.register(factory, pointer)
+    first = worker.claim(factory)
+    assert first is not None
+    assert worker.finish(factory, first, None) == "retry"
+    if operation == "reclaim":
+        clock[0] = cutoff - worker.LEASE - timedelta(microseconds=1)
+        crashed = worker.claim(factory)
+        assert crashed is not None and crashed.evidence_id == first.evidence_id
+    clock[0] = cutoff - timedelta(microseconds=1)
+    with factory.begin() as db:
+        profiles.purge_expired(db, clock[0])
+    with factory() as db:
+        assert db.get(Evidence, first.evidence_id) is not None
+
+    job = worker.claim(factory) if operation == "finish" else None
+    clock[0] = cutoff + timedelta(microseconds=offset_us)
+    if operation in {"claim", "reclaim"}:
+        job = worker.claim(factory)
+        if offset_us >= 0:
+            assert job is None
+    if operation == "reclaim":
+        extracted = rules.classify(crashed.text, crashed.reply, context=crashed.context)
+        assert worker.finish(factory, crashed, extracted) == "lost"
+    if job is not None:
+        extracted = rules.classify(job.text, job.reply, context=job.context)
+        assert worker.finish(factory, first, extracted) == "lost"
+        assert worker.finish(factory, job, extracted) == ("ready" if offset_us < 0 else "lost")
+        assert worker.finish(factory, job, extracted) == "lost"
+
+    def check_reads():
+        rows = client.get(BASE_URL + "/evidence", params={"subject": "物理"}).json()["items"]
+        assert [row["id"] for row in rows] == ([first.evidence_id] if offset_us < 0 else [])
+        summary = client.get(BASE_URL, params={"subject": "物理"}).json()
+        assert (summary["updated_at"] is not None) == (offset_us < 0)
+
+    check_reads()
+    for delta in (timedelta(days=1), timedelta(days=1)):
+        clock[0] = cutoff + delta
+        with factory.begin() as db:
+            profiles.purge_expired(db, clock[0])
+    assert not worker.register(factory, pointer)
+    assert not worker.register(factory, worker.CompletedTurn(
+        pointer.student_id, pointer.conversation_id, pointer.user_message_id, pointer.assistant_message_id,
+        pointer.subject, pointer.classroom_id, pointer.started_at, clock[0], pointer.generation,
+        pointer.config_revision,
+    ))
+    with factory() as db:
+        row = db.get(Evidence, first.evidence_id)
+        assert (row.state if row else None) == ("ready" if offset_us < 0 else None)
+        assert db.get(Message, pointer.user_message_id).delivery_status == "completed"
+        assert db.get(Message, pointer.assistant_message_id).delivery_status == "completed"
+    check_reads()
 
 
 def test_retry_source_receipt_requires_scope_and_preserves_no_old_generation(local, monkeypatch):

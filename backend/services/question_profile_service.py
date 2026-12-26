@@ -17,6 +17,7 @@ CONFIG_KEY = "question_profile_pilot"
 NOTICE_VERSION = "question-profile-p1"
 WINDOW = timedelta(days=28)
 HALF_WINDOW = timedelta(days=14)
+RETRY_RETENTION = timedelta(days=7)
 MAX_SUMMARY_ROWS = 120
 MIN_PILOT_AGGREGATE = 10
 DELETION_STATES = ("suppressed",)
@@ -34,6 +35,10 @@ def now_utc() -> datetime:
 
 def naive_utc(value: datetime) -> datetime:
     return value.astimezone(UTC).replace(tzinfo=None) if value.tzinfo else value
+
+
+def retry_cutoff(now: datetime) -> datetime:
+    return now - RETRY_RETENTION
 
 
 def iso_utc(value: datetime | None) -> str | None:
@@ -312,7 +317,7 @@ def purge_expired(db: Session, now: datetime) -> None:
         Evidence.expires_at <= now,
         and_(
             or_(Evidence.state == "failed", and_(Evidence.state.in_(JOB_STATES), Evidence.attempts > 0)),
-            Evidence.created_at <= now - timedelta(days=7),
+            Evidence.created_at <= retry_cutoff(now),
         ),
         missing_owner,
         ~source_exists(),
