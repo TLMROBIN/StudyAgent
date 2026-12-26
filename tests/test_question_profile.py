@@ -472,3 +472,58 @@ def test_profile_side_effect_guard_does_not_consume_cancellation():
         with collector.isolated_chat_hook():
             raise asyncio.CancelledError
     assert collector.counters["chat_hook_failed"] == 0
+def test_captured_context_matches_offline_same_message_and_excludes_future_reply(local):
+    from dataclasses import replace
+
+    factory, client = local
+    _enable_history_fixture(local)
+    task = "邻居在借阅单上写下了一行字，没有留下自己的名字。"
+    typed = f"题干：{task}\n我的问题：谁写的？"
+    with_prior = _seed(factory, subject="语文", utterance=typed, reply="提示：先看谁曾在借阅单上写字。")
+    _record(factory, with_prior)
+    now = _seed(factory, subject="语文", conversation_id=with_prior.conversation_id, utterance=typed)
+    with factory.begin() as db:
+        # A future completion time on a preceding stored row cannot become known at target time.
+        prior = db.scalar(select(Evidence).where(Evidence.user_message_id == with_prior.user_message_id))
+        prior.source_at = now.started_at + timedelta(seconds=1)
+    assert worker.register(factory, now)
+    job = worker.claim(factory)
+    assert job.context.task_text == task
+    assert job.context.prior_hint == "" and not job.context.prior_hint_seen
+    online = rules.classify(job.text, job.reply, context=job.context)["segments"][0]
+    offline = rules.classify(typed, "", context=rules.Context("语文"))["segments"][0]
+    fields = ("labels", "anchor_source", "specificity", "mechanism", "reasoning_observed", "provenance", "request_goal", "uptake")
+    assert [online[k] for k in fields] == [offline[k] for k in fields]
+    assert online["specificity"] == "context_resolved"
+    assert rules.classify("谁写的？", job.reply, context=replace(job.context, task_text=""))[
+        "segments"
+    ][0]["specificity"] == "ambiguous"
+
+
+def test_attachment_source_requires_a_current_verified_task_snapshot(local):
+    from dataclasses import replace
+    import json
+
+    from backend.models.conversation import ChatMessageAttachment
+
+    factory, client = local
+    _enable_history_fixture(local)
+    task = "邻居在借阅单上写下了一行字，没有留下自己的名字。"
+    turn = _seed(factory, subject="语文", utterance="谁写的？")
+    with factory.begin() as db:
+        attachment = ChatMessageAttachment(
+            message_id=turn.user_message_id, owner_student_id=1,
+            storage_key="fixture/no-file-needed", original_filename="fixture.png",
+            mime_type="image/png", file_size=20, sha256="0" * 64, ocr_confidence=.92,
+            understanding_json=json.dumps({"question_text": task, "_chat_context": {"confidence": "high", "task_status": "ready"}}),
+        )
+        db.add(attachment)
+    assert worker.register(factory, replace(turn, image_anchor=True))
+    job = worker.claim(factory)
+    assert job.context.has_image and job.context.task_source == "verified_image"
+    evidence = rules.classify(job.text, job.reply, context=job.context)
+    assert evidence["segments"][0]["anchor_source"] == "verified_image"
+    assert evidence["segments"][0]["reasoning_observed"] == []
+    with factory.begin() as db:
+        db.get(Message, turn.user_message_id).attachment.ocr_confidence = .25
+    assert worker.finish(factory, job, evidence) == "retry"

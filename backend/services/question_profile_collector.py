@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta
 from hashlib import sha256
 from threading import Lock
+import json
 from time import monotonic
 from uuid import uuid4
 
@@ -169,23 +170,51 @@ def _problem_key(row, question):
     return sha256(f"{row.student_id}\0{row.subject}\0{rules.normalize_problem(stem)}".encode()).hexdigest()
 
 
+def _verified_image_task(row, question):
+    attachment = question.attachment
+    if not row.image_anchor or not attachment or attachment.owner_student_id != row.student_id:
+        return ""
+    if (attachment.ocr_confidence or 0) < .92 or not attachment.understanding_json or len(attachment.understanding_json) > 64000:
+        return ""
+    try:
+        data = json.loads(attachment.understanding_json)
+    except (ValueError, TypeError):
+        return ""
+    if not isinstance(data, dict):
+        return ""
+    recorded = data.get("_chat_context")
+    if (not isinstance(recorded, dict) or recorded.get("confidence") != "high"
+            or recorded.get("uncertainties") or data.get("uncertainties")
+            or data.get("quality_issues") or recorded.get("task_status") not in ("ready", None)):
+        return ""
+    question_text = data.get("question_text")
+    return question_text if isinstance(question_text, str) and 0 < len(question_text) <= 1500 else ""
+
+
 def _previous_hint(db, row, question, problem_key):
     if not problem_key:
         return None, None, None
+    question_at = profiles.naive_utc(question.created_at)
     prior_rows = db.scalars(select(Evidence).where(
         Evidence.student_id == row.student_id, Evidence.subject == row.subject,
         Evidence.conversation_id == row.conversation_id, Evidence.generation == row.generation,
         Evidence.user_message_id < question.id,
-        Evidence.source_at >= profiles.naive_utc(row.source_at) - timedelta(hours=48),
+        Evidence.source_at >= question_at - timedelta(hours=48),
+        Evidence.source_at < question_at,
         Evidence.expires_at > profiles.now_utc(),
         Evidence.state.in_(profiles.RESULT_STATES),
     ).order_by(Evidence.user_message_id.desc()).limit(2)).all()
-    for distance, prior in enumerate(prior_rows, start=1):
+    for prior in prior_rows:
         if prior.problem_key != problem_key or prior.correction_code:
             break
         sources = _sources(db, prior)
-        if sources and rules.visible_support(sources[1].content) in {"cue", "partial_scaffold", "guided_steps"}:
-            return prior, sources[1], distance
+        if sources:
+            distance = question.turn_index - sources[1].turn_index
+            if distance not in {1, 2}:
+                break
+            visible_reply = rules.evidenced_reply(sources[1].content)
+            if rules.visible_support(visible_reply) in {"cue", "partial_scaffold", "guided_steps"}:
+                return prior, sources[1], distance
     return None, None, None
 
 
@@ -221,19 +250,21 @@ def claim(factory) -> RuleJob | None:
         row.attempts += 1
         row.lease_token = uuid4().hex
         row.lease_until = now + LEASE
-        context = rules.Context(
+        image_task = _verified_image_task(row, question)
+        context = rules.prepare_context(question.content, rules.Context(
             subject=row.subject,
             provenance="assistant_option" if verified else "student_typed_source_unknown",
             has_image=has_image,
-            anchor="verified_image" if has_image and row.image_anchor else "original_problem" if key else "unknown",
+            task_text=image_task,
+            task_source="verified_image" if image_task else "original_problem",
             support_dependency="no_visible_help" if question.turn_index == 0 else "unknown",
-            prior_hint=hint.content[:16000] if hint else "",
+            prior_hint=rules.evidenced_reply(hint.content) if hint else "",
             same_task=prior is not None,
-            elapsed=profiles.naive_utc(row.source_at) - profiles.naive_utc(prior.source_at) if prior else None,
+            elapsed=profiles.naive_utc(question.created_at) - profiles.naive_utc(prior.source_at) if prior else None,
             prior_qualified_turns=distance,
-        )
-        return RuleJob(row.id, row.lease_token, row.revision, question.content, reply.content, context,
-                       key, hint.id if hint else None, prior.revision if prior else None, row.source_at)
+        ))
+        return RuleJob(row.id, row.lease_token, row.revision, question.content, rules.evidenced_reply(reply.content),
+                       context, key, hint.id if hint else None, prior.revision if prior else None, row.source_at)
 
 
 def finish(factory, job: RuleJob, extracted: dict | None) -> str:
@@ -247,10 +278,12 @@ def finish(factory, job: RuleJob, extracted: dict | None) -> str:
         sources = _sources(db, row)
         if (not sources or profiles.naive_utc(row.expires_at) <= now
                 or not _authorized(db, row, row.classroom_id_at_capture, sources[0].created_at)
-                or sources[0].content != job.text or sources[1].content != job.reply):
+                or sources[0].content != job.text or rules.evidenced_reply(sources[1].content) != job.reply):
             row.state = "failed"
             row.origin_ref = row.origin_assistant_message_id = None
             return "lost"
+        if job.context.task_source == "verified_image" and _verified_image_task(row, sources[0]) != job.context.task_text:
+            extracted = None
         if row.origin_ref and not _verified_origin(
             db, sources[0], (row.origin_ref["assistant_message_id"], row.origin_ref["option_index"]),
         ):

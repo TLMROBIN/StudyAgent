@@ -8,7 +8,7 @@ from math import sqrt
 from pathlib import Path
 
 from backend.services.question_profile_rules import (
-    EXTRACTOR_VERSION, RULEBOOK_VERSION, UNKNOWN, Context, Label, classify, current_turn_action,
+    EXTRACTOR_VERSION, RULEBOOK_VERSION, UNKNOWN, Context, Label, classify, current_turn_action, prepare_context,
 )
 
 CRITICAL = {"request_goal", "provenance", "uptake"}
@@ -83,7 +83,14 @@ def _with_task_observations(rows, observations):
         if message["role"] != "student" or message["text"] != row["text"] or observed["subject"] != row["subject"]:
             raise ValueError(f"task packet and current-turn input differ: {row['id']}")
         context = dict(row.get("context", {}))
-        context["task_text"] = observed["task"]["text"][:1500]
+        task = observed.get("task", {})
+        # A topical description with no as-of source metadata is not evidence
+        # of what the student could see when submitting the target message.
+        if (task.get("role") == "original_problem" and task.get("same_task") is True
+                and task.get("visible_at_target") == observed["target"]
+                and isinstance(task.get("version"), str) and task["version"]
+                and isinstance(task.get("text"), str) and 0 < len(task["text"]) <= 1500):
+            context.update(task_text=task["text"], task_source="original_problem")
         yield {**row, "context": context}
 
 
@@ -102,7 +109,11 @@ def evaluate(rows, *, align_spans=False):
         contextual = dict(row.get("context", {}))
         if "elapsed_hours" in contextual:
             contextual["elapsed"] = timedelta(hours=contextual.pop("elapsed_hours"))
-        result = classify(row["text"], row.get("visible_reply", ""), context=Context(row["subject"], **contextual))
+        context = prepare_context(row["text"], Context(row["subject"], **contextual))
+        result = classify(
+            row["text"], row.get("visible_reply"), context=context,
+            reply_completed=row.get("visible_reply_status", "completed") == "completed",
+        )
         segments = result["segments"]
         strata = {"all", row["subject"], "short" if len(row["text"].strip()) <= 8 else "long",
                   "image" if contextual.get("has_image") else "text", *row.get("strata", [])}

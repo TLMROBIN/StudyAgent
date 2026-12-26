@@ -1,13 +1,14 @@
 """Current-task rules using only visible, separately identified evidence."""
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import timedelta
 from enum import StrEnum
 import re
 
 SCHEMA_VERSION = 1
-RULEBOOK_VERSION = "sa-gph-3"
-EXTRACTOR_VERSION = "explicit-rules-3"
+RULEBOOK_VERSION = "sa-gph-4"
+EXTRACTOR_VERSION = "explicit-rules-4"
 SUBJECTS = ("物理", "语文")
+MAX_OBSERVED_REPLY = 16000
 
 
 class Label(StrEnum):
@@ -90,7 +91,6 @@ BARE_REFERENCE = re.compile(
 MODAL_CHECK = re.compile(r"(?:^|[，,])\s*([A-Za-z]|[\u3400-\u9fff]{1,6}?)(?:能|会|可以)[^，,。！？?]{1,11}[？?]$")
 ANALOGY_REFERENT = re.compile(r"(?:拿|把|将)?什么(?:人|东西|事物|对象)[^。！？?]{0,22}(?:相比|相较|作比较|作对照)")
 MEASURED_COMPARISON = re.compile(r"读数|测量结果|观测值|数值|峰值|幅度|趋势|证据强弱")
-DEPENDENCIES = ("no_visible_help", "after_hint", "unknown")
 PROVENANCES = (
     "self_explicit", "student_typed_source_unknown", "assistant_option",
     "teacher_template", "task_text", "mixed", "unknown",
@@ -110,6 +110,8 @@ class Context:
     elapsed: timedelta | None = None
     prior_qualified_turns: int | None = None
     task_text: str = ""
+    task_source: str = "original_problem"
+    prior_hint_seen: bool = False
 
 
 def problem_parts(text: str) -> tuple[str | None, int]:
@@ -125,9 +127,25 @@ def problem_parts(text: str) -> tuple[str | None, int]:
     return stem, match.end()
 
 
+def prepare_context(text: str, context: Context) -> Context:
+    """Use a supplied task only as current-task material, never as student expression."""
+    stem, _ = problem_parts(text)
+    if stem:
+        return replace(context, task_text=stem, task_source="original_problem")
+    if context.task_source not in {"original_problem", "verified_image"} or len(context.task_text) > 1500:
+        return replace(context, task_text="")
+    return context
+
+
 def normalize_problem(stem: str) -> str:
     fullwidth = {code: code - 0xFEE0 for code in range(0xFF01, 0xFF5F)}
     return re.sub(r"\s+", "", stem.translate(fullwidth))
+
+
+def evidenced_reply(text: str | None, *, completed: bool = True) -> str:
+    if completed is True and isinstance(text, str) and len(text) <= MAX_OBSERVED_REPLY:
+        return text
+    return ""
 
 
 def visible_support(text: str) -> str:
@@ -177,17 +195,16 @@ def _explicit(segment: str) -> bool:
 
 
 def _context_anchor(segment: str, context: Context) -> str:
-    if context.anchor in {"original_problem", "verified_image", "current_turn_context"}:
-        return context.anchor
-    # A trusted task packet may resolve a named object; a general topic match cannot.
+    # A source flag alone is insufficient. A current-task snapshot must contain
+    # exactly one match for the short expression's named object or event.
     terms = [term for term in re.findall(r"[\u3400-\u9fff]{2,6}", segment)
              if term not in {"这个", "哪里", "这里", "那个", "为什么", "什么意思"}]
     event = re.fullmatch(r"谁([\u3400-\u9fff]{1,8})的[？?。]?", segment)
-    if event and context.task_text.count(event[1]) == 1:
-        return "original_problem"
-    anchored = [term for term in terms if context.task_text.count(term) == 1]
-    if anchored and len(set(anchored)) == 1:
-        return "original_problem"
+    if event:
+        return context.task_source if context.task_text.count(event[1]) == 1 else UNKNOWN
+    anchored = {term for term in terms if term in context.task_text}
+    if len(anchored) == 1 and context.task_text.count(next(iter(anchored))) == 1:
+        return context.task_source
     return UNKNOWN
 
 
@@ -231,11 +248,11 @@ def _request_role(expression: str, matches, explicit):
     return UNKNOWN, UNKNOWN, None
 
 
-def _visible_prior(context):
+def _prior_in_window(context):
     return (
-        context.same_task and context.elapsed is not None
+        context.same_task is True and isinstance(context.elapsed, timedelta)
         and timedelta(0) < context.elapsed <= timedelta(hours=48)
-        and context.prior_qualified_turns in {1, 2}
+        and type(context.prior_qualified_turns) is int and context.prior_qualified_turns in {1, 2}
         and visible_support(context.prior_hint) != UNKNOWN
     )
 
@@ -248,7 +265,9 @@ def _classify(segment: str, offset: int, context: Context, support: str, forced_
         provenance = "teacher_template"
     elif REPORTED.search(segment) and provenance == "student_typed_source_unknown":
         provenance = "mixed"
-    dependency = context.support_dependency if context.support_dependency in DEPENDENCIES else UNKNOWN
+    dependency = context.support_dependency if context.support_dependency == "no_visible_help" else UNKNOWN
+    if context.support_dependency == "after_hint" and context.prior_hint_seen is True and _prior_in_window(context):
+        dependency = "after_hint"
     result = {
         "span": [offset, offset + len(segment)],
         "labels": [Label.UNCLEAR],
@@ -288,7 +307,7 @@ def _classify(segment: str, offset: int, context: Context, support: str, forced_
     if ack:
         assign("labels", [Label.COORDINATION], ack)
         assign("request_goal", "none", ack)
-        if _visible_prior(context):
+        if context.prior_hint_seen is True and _prior_in_window(context):
             assign("uptake", "acknowledge_only", ack)
         result["abstain_reason"] = "acknowledgment_only"
         return result
@@ -390,16 +409,18 @@ def _classify(segment: str, offset: int, context: Context, support: str, forced_
             confidence["reasoning_observed"] = "limited"
         ref = REFERENCE.match(segment)
         if (
-            ref and _visible_prior(context) and ref["quote"] in context.prior_hint
+            ref and _prior_in_window(context) and ref["quote"] in context.prior_hint
             and visible_support(context.prior_hint) in {"cue", "partial_scaffold", "guided_steps"}
         ):
             step = ref["step"].strip()
-            if step in context.prior_hint:
+            if ACK.fullmatch(step):
+                assign("uptake", "acknowledge_only", ref)
+            elif step in context.prior_hint:
                 assign("uptake", "repeat", ref)
             result["support_dependency"] = "after_hint"
     if result["labels"] != [Label.UNCLEAR] or result["request_goal"] not in {UNKNOWN, "none"}:
         result["abstain_reason"] = None
-    elif context.has_image and context.anchor != "verified_image":
+    elif context.has_image and result["anchor_source"] != "verified_image":
         result["abstain_reason"] = "image_unresolved"
     return result
 
@@ -423,11 +444,12 @@ def _segments(text, start):
     yield begin + start, rest[begin:], None
 
 
-def classify(text: str, visible_reply: str = "", *, context: Context) -> dict:
-    if context.subject not in SUBJECTS or len(text) > 6000 or len(visible_reply) > 16000:
+def classify(text: str, visible_reply: str | None = "", *, context: Context, reply_completed: bool = True) -> dict:
+    if context.subject not in SUBJECTS or len(text) > 6000:
         return {"segments": [], "abstain_reason": "out_of_scope"}
+    context = prepare_context(text, context)
     _, start = problem_parts(text)
-    support = visible_support(visible_reply)
+    support = visible_support(evidenced_reply(visible_reply, completed=reply_completed))
     if INJECTION.search(text):
         return {"segments": [_classify(text, 0, context, support)]}
     segments = []
