@@ -1168,10 +1168,6 @@ class LLMService:
                         raise error
                     usage = self._parse_usage(payload)
                     if usage is not None:
-                        if claim_dispatch is not None:
-                            finish_reason = (payload.get("choices") or [{}])[0].get("finish_reason")
-                            if finish_reason:
-                                finish_reasons.append(str(finish_reason))
                         usage_event_count += 1
                         yield LLMStreamEvent(
                             type="usage",
@@ -1179,7 +1175,9 @@ class LLMService:
                             provider_name=provider.name,
                             provider_model=provider.model,
                         )
-                        continue
+                        # Controlled streams may put the final content delta and usage in one frame.
+                        if claim_dispatch is None:
+                            continue
                     choice = (payload.get("choices") or [{}])[0]
                     finish_reason = choice.get("finish_reason")
                     if finish_reason:

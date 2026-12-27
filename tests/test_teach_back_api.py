@@ -239,6 +239,54 @@ def test_a05_a06_a13_a15_a21_isolated_history_usage_and_replay(lab):
     assert lab.posts.count(("fixture-classifier.invalid", False)) == 4
 
 
+@pytest.mark.parametrize(
+    ("usage_with_tail", "invalid_action"),
+    [(False, False), (True, False), (True, True)],
+    ids=["separate-usage", "usage-with-tail", "reject-invalid-usage-with-tail"],
+)
+def test_teaching_stream_handles_final_text_and_usage(lab, usage_with_tail, invalid_action):
+    decision = {"action": "probe", "gap": "referent", "evidence": [1], "support": "none"}
+    if invalid_action:
+        decision["action"] = "invalid"
+    text = json.dumps(decision)
+    final = {"choices": [{"delta": {"content": text[10:]}, "finish_reason": "stop"}]}
+    usage = {"prompt_tokens": 8, "completion_tokens": 7, "total_tokens": 15}
+    payloads = [
+        {"choices": [{"delta": {"reasoning_content": "HIDDEN_REASONING"}}]},
+        {"choices": [{"delta": {"content": "<thi"}}]},
+        {"choices": [{"delta": {"content": "nk>HIDDEN_INLINE</think>" + text[:10]}}]},
+        final,
+    ]
+    if usage_with_tail:
+        final["usage"] = usage
+    else:
+        payloads.append({"choices": [], "usage": usage})
+    lab.decisions.append(httpx.Response(200, text=(
+        "".join(f"data: {json.dumps(item)}\n\n" for item in payloads) + "data: [DONE]\n\n"
+    )))
+
+    result = lab.send(lab.body(lab.start().json()))
+    assert result.status_code == 200
+    assert "HIDDEN_" not in result.text
+    events = frames(result)
+    if invalid_action:
+        assert [event for event, _ in events] == ["meta", "error"]
+        assert events[-1][1]["code"] == "teach_back_unverified"
+    else:
+        assert [event for event, _ in events] == ["meta", "done"]
+        assert events[-1][1]["content"] == teach_back_policy.PROBES["referent"]
+        assert events[-1][1]["mode"] == "waiting"
+
+    replay = lab.client.get("/api/chat/stream/teach-r1")
+    assert frames(replay)[-1] == events[-1]
+    assert lab.posts.count(("fixture-text.invalid", True)) == 1
+    assert lab.posts.count(("fixture-classifier.invalid", False)) == (1 if invalid_action else 2)
+    with lab.sessions() as db:
+        charge = db.scalars(select(LLMUsageEvent).where(LLMUsageEvent.source == "teach_back")).one()
+        assert (charge.prompt_tokens, charge.completion_tokens, charge.total_tokens) == (8, 7, 15)
+        assert not charge.estimated and charge.request_count == (0 if invalid_action else 1)
+
+
 @pytest.mark.parametrize("dispatched", [False, True])
 def test_a22_shutdown_revokes_episodes_without_a_history_read(lab, dispatched):
     with lab.sessions() as db:
