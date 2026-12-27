@@ -11,7 +11,7 @@ from sqlalchemy.orm import Session
 from backend.config import get_settings
 from backend.models.integration import one
 from backend.models.user import User, UserRole
-from backend.security import create_access_token, create_refresh_token, get_password_hash, verify_password
+from backend.security import create_access_token, create_refresh_token, decode_token, get_password_hash, verify_password
 from backend.services.student_grade_service import student_grade_service
 from backend.services.store_service import store
 
@@ -86,7 +86,7 @@ class AuthService:
 
     def issue_token_pair(
         self, user: User, *, family_id: str | None = None, integration_auth=None,
-        integration_sub=None, integration_authority=None,
+        integration_sub=None, integration_authority=None, auth_source=None, ceh=None,
         prepare_delivery: Callable[[str], int] | None = None,
     ) -> dict[str, str | int | bool]:
         family_id = family_id or str(uuid4())
@@ -95,6 +95,8 @@ class AuthService:
         bindings = {"local_user_id": user.id}
         if integration_auth in ("oidc", "campus"):
             bindings.update(integration_auth=integration_auth, integration_sub=integration_sub, integration_authority=integration_authority)
+        if ceh is not None:
+            bindings.update(auth_source=auth_source, ceh=ceh)
         if prepare_delivery:
             bindings["handoff_delivery"] = True
         access_token, access_jti = create_access_token(user.username, user.role.value, family_id, bindings=bindings)
@@ -131,13 +133,16 @@ class AuthService:
             "must_change_password": user.must_change_password,
         }
 
-    def rotate_refresh_token(self, db: Session, refresh_payload: dict) -> tuple[User | None, dict[str, str | int | bool] | None]:
+    def rotate_refresh_token(self, db: Session, refresh_payload: dict, *, request=None) -> tuple[User | None, dict[str, str | int | bool] | None]:
         if refresh_payload.get("type") != "refresh":
             return None, None
 
         user = self.get_user_by_subject(db, refresh_payload.get("sub", ""))
-        if not user:
+        if not user or refresh_payload.get("local_user_id", user.id) != user.id:
             return None, None
+        if request is not None:
+            from backend.services.integration_service import validate_browser_epoch
+            validate_browser_epoch(request, db, user, refresh_payload)
         student_grade_service.ensure_user_grade_current(db, user)
 
         family_id = refresh_payload.get("family_id", "")
@@ -151,7 +156,7 @@ class AuthService:
             self.revoke_family(user.id, family_id)
             return None, None
 
-        if not user.is_active or refresh_payload.get("local_user_id", user.id) != user.id or self.password_changed_after_token(user, refresh_payload):
+        if not user.is_active or self.password_changed_after_token(user, refresh_payload):
             return None, None
         from backend.services.integration_identity import refresh_claims
         from backend.services.integration_protocol import Fault
@@ -189,6 +194,36 @@ class AuthService:
         store.srem(self._user_families_key(user_id), family_id)
         if access_jti:
             store.delete(self._access_subject_key(access_jti))
+
+    def revoke_presented_tokens(self, db: Session, request, refresh_token: str = "") -> bool:
+        tokens = {refresh_token}
+        for header in request.headers.getlist("authorization"):
+            scheme, _, bearer = header.partition(" ")
+            if scheme.lower() == "bearer":
+                tokens.add(bearer)
+        tokens.update(request.headers.getlist("x-refresh-token"))
+        tokens.update(request.headers.getlist("refresh-token"))
+        for key in ("refresh_token", "studyagent_refresh_token", "studyagent-refresh-token"):
+            if value := request.cookies.get(key):
+                tokens.add(value)
+        valid = True
+        for token in tokens - {""}:
+            try:
+                claims = decode_token(token, verify_exp=False)
+            except ValueError:
+                valid = False
+                continue
+            user = self.get_user_by_subject(db, claims.get("sub", ""))
+            if not user or claims.get("local_user_id", user.id) != user.id:
+                valid = False
+                continue
+            if claims.get("family_id"):
+                self.revoke_family(user.id, claims["family_id"])
+            if claims.get("type") == "access" and claims.get("jti"):
+                ttl = claims["exp"] - int(time())
+                if ttl > 0:
+                    self.revoke_access_token(claims["jti"], ttl)
+        return valid
 
     def revoke_all_families(self, user_id: int) -> None:
         for family_id in store.smembers(self._user_families_key(user_id)):

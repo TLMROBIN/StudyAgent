@@ -27,7 +27,12 @@ const hint = fixtures[46][1].hint_id
 let shown = 0
 let disconnected = null
 let consumes = 0
+let rejectSession = false
+let rejectProof = ''
+let logoutCalls = 0
+let checkReceiptReplay = true
 await ctx.addInitScript(() => {
+  if (!new URL(location.href).searchParams.has('handoff_id')) return
   localStorage.setItem('studyagent-access-token', 'stale')
   localStorage.setItem('studyagent-refresh-token', 'stale')
   localStorage.setItem('studyagent-id-token-hint', 'old-hint')
@@ -46,6 +51,14 @@ await ctx.route('**/*', async (r) => {
   const headers = {}
   if (p.endsWith('/consume')) {
     consumes++
+    if (rejectProof) {
+      const expired = rejectProof === 'sso_expired'
+      return r.fulfill({ status: expired ? 401 : 403, json: {
+        error: rejectProof,
+        message: expired ? '请从学校中控重新打开' : '请先从学校中控打开一次目标应用完成首次确认，之后即可免登互通',
+        resume: null,
+      } })
+    }
     assert.deepEqual(r.request().postDataJSON(), {
       consume_id: nav,
       nav_id: nav,
@@ -55,8 +68,16 @@ await ctx.route('**/*', async (r) => {
     assert.equal(r.request().headers()['x-campus-request'], '1')
     json = { path: '/studyagent/student?c=1', nav_id: nav, return_to: source, session: fixtures[19][1] }
   } else if (p === 'auth/me') {
+    if (rejectSession) return r.fulfill({
+      status: 401, json: { detail: { error: 'campus_session_invalidated' } },
+    })
     assert.equal(r.request().headers().authorization, 'Bearer synthetic-access')
     json = { id: 1, username: 'student', full_name: '示例', role: 'student', must_change_password: false }
+  } else if (p === 'auth/logout') {
+    logoutCalls++
+    assert.equal(r.request().headers().authorization, undefined)
+    assert.equal(r.request().postDataJSON().refresh_token, '')
+    json = { status: 'ok' }
   } else if (p.includes('navigation/')) json = { return_to: source, expires_at: Date.now() + 720000 }
   else if (p.endsWith('/context')) {
     json = { context: {
@@ -95,6 +116,7 @@ await ctx.route('**/*', async (r) => {
   else if (p === 'chat/hints/clock') json = fixtures[43][1]
   else if (p.endsWith('/shown')) {
     const proof = r.request().postDataJSON()
+    if (!checkReceiptReplay) return r.fulfill({ json: { event_id: proof.event_id, status: 'confirmed', revision: 1 } })
     if (!disconnected) {
       disconnected = proof
       return r.abort('internetdisconnected')
@@ -157,9 +179,51 @@ try {
   await page.locator('.campus-stop').waitFor()
   assert.equal(consumes, 1)
   assert.equal(await page.locator('.chat-panel').count(), 0)
+  checkReceiptReplay = false
+  await page.goto(start)
+  await page.getByText('合成题面', { exact: true }).first().waitFor()
+  await page.evaluate(() => {
+    sessionStorage.setItem('campus_learning_nav_stack', '[{}]')
+    localStorage.setItem('studyagent-sso-session', '1')
+  })
+  rejectSession = true
+  await page.evaluate(() => {
+    window.dispatchEvent(new Event('blur'))
+    document.dispatchEvent(new Event('visibilitychange'))
+    window.dispatchEvent(new Event('focus'))
+  })
+  await page.getByText('请从学校中控重新打开', { exact: true }).first().waitFor()
+  await page.waitForURL(origin + '/studyagent/login')
+  assert.deepEqual(await page.evaluate(() => [
+    localStorage.getItem('studyagent-access-token'),
+    localStorage.getItem('studyagent-refresh-token'),
+    JSON.parse(sessionStorage.getItem('campus_learning_nav_stack') || '{"frames":[]}').frames,
+  ]), [null, null, []])
+  assert(!calls.some(p => p === 'auth/refresh' || p === 'auth/oidc/login' || p === 'integration/v1/resume'))
+
+  rejectSession = false
+  await page.goto(start)
+  await page.getByText('合成题面', { exact: true }).first().waitFor()
+  await page.evaluate(() => {
+    localStorage.removeItem('studyagent-access-token')
+    localStorage.removeItem('studyagent-refresh-token')
+  })
+  page.once('dialog', dialog => dialog.accept())
+  await page.getByRole('button', { name: '退出登录' }).click()
+  await page.waitForURL(origin + '/studyagent/login')
+  assert.equal(logoutCalls, 1)
+
+  rejectProof = 'sso_expired'
+  await page.goto(start)
+  await page.locator('.campus-stop').getByText('请从学校中控重新打开').waitFor()
+  rejectProof = 'identity_unbound'
+  await page.goto(start)
+  await page.locator('.campus-stop')
+    .getByText('请先从学校中控打开一次目标应用完成首次确认，之后即可免登互通').waitFor()
+  assert(!calls.some(p => p === 'auth/oidc/login' || p === 'integration/v1/resume'))
   assert.deepEqual(errors, [])
   console.log(
-    'PASS masked entry, account switch, clean URL, context, chip, touch targets, offline IndexedDB replay, visible receipt, return and duplicate key rejection',
+    'PASS masked entry, account switch, foreground invalidation, logout without tokens, expired proof, context, touch targets, receipt, return and duplicate key rejection',
   )
 } finally {
   await browser.close()

@@ -15,10 +15,17 @@ import {
   confirmNavigationOwner,
   storeAuthTokens,
   getStoredAccessToken,
+  getStoredRefreshToken,
+  CAMPUS_REOPEN,
+  isCampusSessionInvalidated,
+  isCampusSsoSession,
+  notifySessionExpired,
+  rememberCampusReopen,
   CAMPUS_SSO_SESSION_STORAGE_KEY,
   SSO_SESSION_STORAGE_KEY,
 } from './authSession'
 import { frames, saveFrames, idPattern, newId, withNavigation, leaveChat, planChatLanding } from './navigation'
+import { api as sessionApi } from './api'
 
 const api = import.meta.env.BASE_URL + 'api'
 const root = '/studyagent/student'
@@ -66,7 +73,10 @@ export async function exchange(path: string, value?: unknown, method?: string) {
       ? await response.blob()
       : await response.json()
   requireGeneration(gen)
-  if (!response.ok) throw Object.assign(new Error('无法完成操作'), { status: response.status, data })
+  if (!response.ok) {
+    if (response.status === 401 && isCampusSessionInvalidated(data)) notifySessionExpired(CAMPUS_REOPEN)
+    throw Object.assign(new Error('无法完成操作'), { status: response.status, data })
+  }
   return { data, headers: response.headers }
 }
 
@@ -166,7 +176,7 @@ export async function captureEntry() {
     if (pending && pending === generation()) {
       mask(true)
       try {
-        await exchange('/auth/logout', { refresh_token: localStorage.getItem('studyagent-refresh-token') })
+        await exchange('/auth/logout', { refresh_token: getStoredRefreshToken() })
       } catch (e: any) {
         if (e.status !== 401) return fail('等待联网完成退出。', true)
       }
@@ -272,6 +282,11 @@ export async function captureEntry() {
     mask(false)
     return true
   } catch (err: any) {
+    if (isCampusSessionInvalidated(err.data) || err.data?.error === 'sso_expired'
+      || (isCampusSsoSession() && [401, 409, 410].includes(err.status))) {
+      notifySessionExpired(CAMPUS_REOPEN)
+      return fail(CAMPUS_REOPEN)
+    }
     try {
       if (err.data?.resume && ['login_required', 'identity_mismatch'].includes(err.data.error)) {
         if (err.status === 409 && err.data.error === 'identity_mismatch') {
@@ -290,8 +305,12 @@ export async function captureEntry() {
         location.replace(target)
         return false
       }
-    } catch {
-      /* Remain covered. */
+    } catch (recovery: any) {
+      if (recovery.data?.error === 'sso_expired') {
+        notifySessionExpired(CAMPUS_REOPEN)
+        return fail(CAMPUS_REOPEN)
+      }
+      if (recovery.data?.error === 'identity_unbound') err = recovery
     }
     if (ticket && nav && err.status && err.status < 500 && err.status !== 429)
       saveFrames(frames().filter((f) => f.nav_id !== nav))
@@ -323,6 +342,7 @@ export function leaveEntry() {
 
 export function installIsolation() {
   let original = generation()
+  const campusTab = isCampusSsoSession()
   const baselineBoundarySeq = authBoundarySeq()
   let revision = 0
   let boundaryCrossed = false
@@ -338,6 +358,7 @@ export function installIsolation() {
     saveFrames([])
     returnLink.value = ''
     returnNav = null
+    if (first && campusTab) rememberCampusReopen()
     if (first) location.replace(import.meta.env.BASE_URL + 'login')
   }
   if (syncNavigationBoundary()) return reset()
@@ -346,7 +367,7 @@ export function installIsolation() {
     reset()
     return true
   }
-  const resume = async (changed: boolean) => {
+  const resume = async (changed: boolean, campusChecked = false) => {
     if (crossed()) return
     const check = ++revision
     const stillCurrent = () => !crossed() && check === revision
@@ -363,7 +384,7 @@ export function installIsolation() {
           return reset()
       } else if (captured && contextNav) {
         await verifyNav(contextNav, root + '?c=' + initialChat, false, returnNav, stillCurrent)
-      } else if (getStoredAccessToken()) {
+      } else if (!campusChecked && getStoredAccessToken()) {
         await exchange('/auth/me')
       }
       if (!stillCurrent()) return
@@ -380,6 +401,16 @@ export function installIsolation() {
       location.reload()
     }
   }
+  let campusProbe: Promise<unknown> | undefined
+  let lastCampusProbe = 0
+  const checkCampus = () => {
+    if (!campusTab || !getStoredAccessToken() || crossed()) return Promise.resolve()
+    if (campusProbe) return campusProbe
+    if (Date.now() - lastCampusProbe < 1500) return Promise.resolve()
+    lastCampusProbe = Date.now()
+    campusProbe = sessionApi.get('/auth/me').finally(() => { campusProbe = undefined })
+    return campusProbe
+  }
   window.addEventListener('storage', (e) => {
     // A later login may already have overwritten the shared generation.
     if (e.key === null || (e.key === GENERATION_KEY && (!e.newValue || isBoundaryGeneration(e.newValue)))
@@ -394,8 +425,25 @@ export function installIsolation() {
     else if (e.persisted) location.reload()
   })
   document.addEventListener('visibilitychange', () => {
-    if (document.visibilityState !== 'visible') mask(true)
-    else void resume(generation() !== original)
+    if (document.visibilityState !== 'visible') {
+      lastCampusProbe = 0
+      mask(true)
+      return
+    }
+    if (!campusTab || generation() !== original) {
+      void resume(generation() !== original)
+      return
+    }
+    void checkCampus().then(
+      () => resume(false, true),
+      () => { if (document.visibilityState === 'visible' && generation() === original) void resume(false) },
+    )
+  })
+  window.addEventListener('blur', () => { lastCampusProbe = 0 })
+  window.addEventListener('focus', () => {
+    if (!campusTab || document.visibilityState === 'hidden') return
+    if (generation() !== original) void resume(true)
+    else void checkCampus().catch(() => { /* The auth interceptor handles invalidation. */ })
   })
 }
 

@@ -3,8 +3,10 @@ import { onMounted, ref } from 'vue'
 
 import GitHubRepoText from '../components/GitHubRepoText.vue'
 import { fetchOidcLoginEnabled } from '../utils/oidc'
+import { CAMPUS_REOPEN, takeCampusReopen } from '../utils/authSession'
 
 const oidcLoginEnabled = ref(false)
+const campusReopen = ref(takeCampusReopen())
 
 onMounted(async () => {
   oidcLoginEnabled.value = await fetchOidcLoginEnabled()
@@ -39,6 +41,7 @@ function loginWithSso() {
         <h2>统一认证登录</h2>
         <p>请使用学校统一账号登录，登录后可继续使用答疑、知识库与管理功能。</p>
       </div>
+      <p v-if="campusReopen" class="login-note" role="status">{{ CAMPUS_REOPEN }}</p>
       <button
         v-if="oidcLoginEnabled"
         class="primary-button login-submit"

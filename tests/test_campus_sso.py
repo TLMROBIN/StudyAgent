@@ -144,6 +144,10 @@ def test_http_handoff_only_enrolls_after_browser_confirmation(session_factory, m
     assert 'localStorage.setItem("studyagent-campus-sso-session", "1")' in success.text
     assert 'localStorage.removeItem("studyagent-sso-session")' in success.text
     token = json.loads(re.search(r'setItem\("studyagent-access-token", ([^;]+)\);', success.text).group(1))
+    epoch = client.cookies["campus_handoff_epoch"]
+    assert re.fullmatch(r"[a-f0-9]{48}", epoch)
+    cookie = next(value for value in success.headers.get_list("set-cookie") if value.startswith("campus_handoff_epoch="))
+    assert all(attribute in cookie for attribute in ("HttpOnly", "Path=/", "SameSite=lax", "Secure"))
     with session_factory() as db:
         user = db.scalar(select(User))
         uid = user.id

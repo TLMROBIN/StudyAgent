@@ -4,12 +4,13 @@ from backend.services import integration_service as link
 from backend.services.integration_identity import login_claims
 from backend.services.integration_protocol import Fault, opaque, require, validate
 import secrets
-from typing import Annotated
 
-from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
+from fastapi import APIRouter, HTTPException, Request, Response, status
 from fastapi.responses import HTMLResponse, RedirectResponse
+from redis.exceptions import RedisError
+from sqlalchemy.exc import SQLAlchemyError
 
-from backend.dependencies import CurrentUser, DbSession, oauth2_scheme
+from backend.dependencies import CurrentUser, DbSession
 from backend.models.schemas import (
     LogoutRequest,
     PasswordChangeRequest,
@@ -180,13 +181,13 @@ location.replace({target!r});
 
 
 @router.post("/refresh", response_model=TokenResponse)
-def refresh_token(payload: RefreshTokenRequest, db: DbSession) -> TokenResponse:
+def refresh_token(payload: RefreshTokenRequest, db: DbSession, request: Request) -> TokenResponse:
     try:
         decoded = decode_token(payload.refresh_token)
     except ValueError as exc:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid refresh token") from exc
 
-    user, tokens = auth_service.rotate_refresh_token(db, decoded)
+    user, tokens = auth_service.rotate_refresh_token(db, decoded, request=request)
     if not user or not tokens:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Refresh token expired")
     return TokenResponse(**tokens)
@@ -194,30 +195,21 @@ def refresh_token(payload: RefreshTokenRequest, db: DbSession) -> TokenResponse:
 
 @router.post("/logout")
 def logout(
-    payload: LogoutRequest,
     request: Request,
     response: Response,
     db: DbSession,
-    current_user: CurrentUser,
-    access_token: Annotated[str, Depends(oauth2_scheme)],
+    payload: LogoutRequest | None = None,
 ) -> dict[str, str]:
     try:
-        refresh_payload = decode_token(payload.refresh_token)
-        access_payload = decode_token(access_token)
-    except ValueError as exc:
-        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid token") from exc
-
-    family_id = refresh_payload.get("family_id")
-    if family_id:
-        auth_service.revoke_family(current_user.id, family_id)
-
-    access_jti = access_payload.get("jti")
-    access_exp = int(access_payload.get("exp", 0))
-    ttl_seconds = max(access_exp - int(datetime.now(UTC).timestamp()), 1)
-    if access_jti:
-        auth_service.revoke_access_token(access_jti, ttl_seconds=ttl_seconds)
-
-    link.reset_browser(request, response, db, logout=True)
+        link.reset_browser(request, response, db)
+        valid = auth_service.revoke_presented_tokens(db, request, payload.refresh_token if payload else "")
+    except (OSError, RedisError, SQLAlchemyError):
+        db.rollback()
+        response.status_code = 503
+        return {"detail": "暂未完成退出，请重试"}
+    if not valid:
+        response.status_code = 401
+        return {"detail": "Invalid token"}
     return {"status": "ok"}
 
 

@@ -10,6 +10,7 @@ import {
   getStoredAccessToken,
   getStoredIdTokenHint,
   getStoredRefreshToken,
+  isCampusSsoSession,
   redirectToSsoLogoutIfNeeded,
   resetSessionExpiredState,
 } from '../utils/authSession'
@@ -102,13 +103,11 @@ export const useAuthStore = defineStore('auth', {
     },
     async logout(): Promise<boolean> {
       const idTokenHint = getStoredIdTokenHint()
+      const campus = isCampusSsoSession()
       const gen = newGeneration('logout')
       try {
-        const accessToken = getStoredAccessToken()
         const refreshToken = getStoredRefreshToken()
-        if (refreshToken && accessToken) {
-          await api.post('/auth/logout', { refresh_token: refreshToken }, { skipAuthRedirect: true })
-        }
+        await api.post('/auth/logout', { refresh_token: refreshToken }, { skipAuthRedirect: true })
       } catch (error: any) {
         if (generation() === gen && (!error?.response || error.response.status >= 500)) {
           localStorage.setItem('studyagent-logout-pending', gen)
@@ -126,7 +125,7 @@ export const useAuthStore = defineStore('auth', {
         resetSessionExpiredState()
       }
       // SSO 登录的用户联动登出 Keycloak；返回 true 表示已触发整页跳转
-      return redirectToSsoLogoutIfNeeded(idTokenHint)
+      return !campus && redirectToSsoLogoutIfNeeded(idTokenHint)
     },
   },
 })

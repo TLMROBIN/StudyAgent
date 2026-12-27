@@ -6,6 +6,7 @@ import io
 import json
 import math
 import os
+import re
 from copy import deepcopy
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -28,7 +29,7 @@ from backend.models.conversation import (
 )
 from backend.models.integration import execute, migrate, one
 from backend.models.user import CampusIdentity, User, UserRole
-from backend.routers import auth, chat
+from backend.routers import auth, campus_sso, chat
 from backend.routers import integration as router
 from backend.security import decode_token
 from backend.services import auth_service as auth_module
@@ -265,7 +266,7 @@ def lab(tmp_path, monkeypatch):
     app = FastAPI()
     app.add_middleware(router.Boundary)
     app.add_exception_handler(w.Fault, router.failure)
-    for r in (router.router, chat.router, auth.router):
+    for r in (router.router, chat.router, auth.router, campus_sso.router):
         app.include_router(r)
 
     def override():
@@ -307,13 +308,15 @@ def create(campus=True, es=False):
 
 
 PROOF = w.opaque()
-EPOCH = w.opaque()
+EPOCH = "a" * 32 + w.sha('campus-epoch-tag-v1:auto:' + w.sha('["demo","campus","school1","ext1"]'))[:16]
 
 
 def send(client, a):
     raw = w.jcs(a).encode()
     h = w.headers(a["source_app"], w.APP, w.HANDOFF, raw, w.opaque())
-    return client.post(w.HANDOFF, headers=h, content=raw)
+    request = client.build_request("POST", w.HANDOFF, headers=h, content=raw)
+    request.headers.pop("cookie", None)
+    return client.send(request)
 
 
 def consume(client, a, created, *, proof=True, token=None):
@@ -322,11 +325,14 @@ def consume(client, a, created, *, proof=True, token=None):
         h["Authorization"] = "Bearer " + token
     if proof:
         h["Cookie"] = f"{service.EPOCH}={EPOCH}; {service.PREFIX}{a['nav_id']}={PROOF}"
-    return client.post(
+    result = client.post(
         V1 + "/handoffs/" + created["handoff_id"] + "/consume",
         headers=h,
         json=dict(nav_id=a["nav_id"], consume_id=a["nav_id"], target_path=w.STUDENT, return_to=a["return_to"]),
     )
+    if result.status_code == 200 and result.json()["session"]:
+        client.cookies.set(service.EPOCH, EPOCH)
+    return result
 
 
 def exchange(lab, es=False):
@@ -395,11 +401,13 @@ def test_exchange_replay_public_and_recheck(lab, es, monkeypatch):
     )
     assert c.put(V1 + "/preference", headers=headers, json={"auto_expand": True}).json() == {"auto_expand": True}
     assert c.get(V1 + "/config", headers=headers).json()["auto_expand"]
-    refreshed = c.post("/api/auth/refresh", json={"refresh_token": tokens["refresh_token"]})
+    assert claims["ceh"] == w.sha(EPOCH) and claims["auth_source"] == "campus_sso"
+    refreshed = c.post("/api/auth/refresh", headers=BROWSER, json={"refresh_token": tokens["refresh_token"]})
     assert refreshed.status_code == 200
     assert decode_token(refreshed.json()["access_token"])["integration_sub"] == "ext1"
     for kind in ("access_token", "refresh_token"):
         assert decode_token(refreshed.json()[kind])["handoff_delivery"] is True
+        assert decode_token(refreshed.json()[kind])["ceh"] == w.sha(EPOCH)
     with Session() as db:
         assert db.query(Conversation).count() == 1
         row = one(db, "SELECT * FROM integration_handoff")
@@ -440,6 +448,7 @@ def test_plain_http_reads_require_trusted_entry_fixed_header_and_owner(lab):
     assert c.get(config, headers={**gateway, "Sec-Fetch-Site": "same-origin"}).status_code == 200
     with TestClient(c.app, client=("172.18.0.2", 8000), base_url=ORIGIN) as proxy:
         assert proxy.get(config, headers=headers).status_code == 403
+        proxy.cookies.set(service.EPOCH, EPOCH)
         assert proxy.get(config, headers=gateway).status_code == 200
     with TestClient(c.app, client=("192.0.2.1", 8000), base_url=ORIGIN) as outside:
         for h in (headers, gateway):
@@ -449,8 +458,10 @@ def test_plain_http_reads_require_trusted_entry_fixed_header_and_owner(lab):
             assert c.request(method, path, headers=h, json={}).json()["error"] == "origin_denied"
     with Session() as db:
         other = auth_service.issue_token_pair(db.get(User, 2), **login_claims("campus", "ext2"))
+    other_epoch = "b" * 32 + w.sha('campus-epoch-tag-v1:auto:' + w.sha('["demo","campus","school1","ext2"]'))[:16]
     for path in (nav, context):
-        assert c.get(path, headers=dict(gateway, Authorization="Bearer " + other["access_token"])).status_code == 404
+        assert c.get(path, headers={**gateway, "Authorization": "Bearer " + other["access_token"],
+                                    "Cookie": f"{service.EPOCH}={other_epoch}"}).status_code == 404
 
     with Session() as db:
         auth_service.issue_token_pair(db.get(User, 1))
@@ -543,6 +554,109 @@ def delivery_store(request):
             store.client.close()
 
 
+def test_campus_confirmation_reuses_epoch_and_switch_revokes_old_families(lab, monkeypatch, delivery_store, tmp_path):
+    c, Session, _ = lab
+    backend, make_store = delivery_store
+    monkeypatch.setattr(auth_module, "store", make_store(backend))
+    monkeypatch.setattr(campus_sso, "store", make_store(backend))
+    settings = get_settings()
+    monkeypatch.setattr(settings, "web_base_path", "/")
+    monkeypatch.setattr(settings, "campus_sso_allow_http", True)
+    monkeypatch.setattr(campus_sso, "configured", lambda _: True)
+    monkeypatch.setattr(campus_sso, "verify_campus_token", lambda number, _: campus_sso.CampusProfile(
+        "school1", "ext" + number, number, "合成用户", UserRole.STUDENT,
+    ))
+    monkeypatch.setenv("INTEGRATION_IDENTITY_FILE", str(tmp_path / "not-present.json"))
+
+    def confirm(number, refresh="", headers=None):
+        page = c.get("/api/auth/campus", params={"token": number})
+        assert page.status_code == 200
+        confirmation = re.search(r'name="confirmation" value="([^"]+)"', page.text)[1]
+        verified = c.post("/api/auth/campus/confirm", headers=headers,
+                          data={"confirmation": confirmation, "refresh_token": refresh})
+        assert verified.status_code == 200
+        access, renewal = (
+            json.loads(re.search(rf'setItem\("studyagent-{kind}-token", ([^;]+)\);', verified.text)[1])
+            for kind in ("access", "refresh")
+        )
+        return verified, decode_token(access), renewal
+
+    c.cookies.set(service.EPOCH, w.opaque(), domain="127.0.0.1")
+    _, first, refresh = confirm("1")
+    epoch = c.cookies[service.EPOCH]
+    assert service.extract_campus_epoch_tag(epoch) == EPOCH[32:]
+    assert first["ceh"] == w.sha(epoch) and first["auth_source"] == "campus_sso"
+    proof = service.PREFIX + str(uuid4())
+    c.cookies.set(proof, PROOF, domain="127.0.0.1")
+    c.cookies.set(service.FLOW, PROOF, domain="127.0.0.1")
+    response, second, refresh = confirm("1", refresh)
+    assert second["ceh"] == first["ceh"] and c.cookies[service.EPOCH] == epoch
+    cookies = response.headers.get_list("set-cookie")
+    for deleted in (proof, service.FLOW, "studyagent_oidc_state", "studyagent_oidc_verifier"):
+        assert any(value.startswith(deleted + "=") and "Max-Age=0" in value for value in cookies)
+
+    with Session() as db:
+        extra = auth_service.issue_token_pair(db.get(User, 2))
+    response, third, _ = confirm("2", refresh, {"X-Refresh-Token": extra["refresh_token"]})
+    assert response.status_code == 200 and c.cookies[service.EPOCH] != epoch
+    assert third["ceh"] == w.sha(c.cookies[service.EPOCH])
+    assert not auth_service.is_current_family(1, second["family_id"])
+    assert not auth_service.is_current_family(2, decode_token(extra["refresh_token"])["family_id"])
+    assert c.post("/api/auth/logout").status_code == 200
+    _, fourth, _ = confirm("2")
+    assert fourth["ceh"] != third["ceh"]
+
+
+@pytest.mark.parametrize("route", ["/api/auth/me", "/api/auth/refresh", V1 + "/config", "/api/chat/history"])
+def test_gateway_epoch_mismatch_revokes_family(lab, monkeypatch, delivery_store, route):
+    c, Session, _ = lab
+    backend, make_store = delivery_store
+    monkeypatch.setattr(auth_module, "store", make_store(backend))
+    with Session() as db:
+        tokens = auth_service.issue_token_pair(db.get(User, 1), **login_claims("campus", "ext1", campus_epoch=EPOCH))
+    headers = {"Authorization": "Bearer " + tokens["access_token"]}
+    assert c.get("/api/auth/me", headers=headers).status_code == 200
+    headers.update(BROWSER)
+    c.cookies.set(service.EPOCH, "f" * 32 + EPOCH[32:])
+    if route.endswith("/refresh"):
+        denied = c.post(route, headers=headers, json={"refresh_token": tokens["refresh_token"]})
+    else:
+        denied = c.get(route, headers=headers)
+    assert denied.status_code == 401
+    assert denied.json()["detail"]["error"] == "campus_session_invalidated"
+    assert not auth_service.is_current_family(1, decode_token(tokens["access_token"])["family_id"])
+
+
+def test_missing_epoch_and_legacy_principal_change(lab):
+    c, Session, _ = lab
+    with Session() as db:
+        user = db.get(User, 1)
+        current = auth_service.issue_token_pair(user, **login_claims("campus", "ext1", campus_epoch=EPOCH))
+        denied = c.get("/api/auth/me", headers={**BROWSER, "Authorization": "Bearer " + current["access_token"]})
+        assert denied.json()["detail"]["error"] == "campus_session_invalidated"
+        legacy = auth_service.issue_token_pair(user, **login_claims("campus", "ext1"))
+    headers = {**BROWSER, "Authorization": "Bearer " + legacy["access_token"]}
+    assert c.get("/api/auth/me", headers=headers).status_code == 200
+    config = c.get(V1 + "/config", headers=headers)
+    assert config.json()["enabled"] and "set-cookie" not in config.headers
+    c.cookies.set(service.EPOCH, EPOCH)
+    assert c.get("/api/auth/me", headers=headers).status_code == 200
+    c.cookies.set(service.EPOCH, "0" * 48)
+    assert c.get("/api/auth/me", headers=headers).json()["detail"]["error"] == "campus_session_invalidated"
+
+
+@pytest.mark.parametrize("body", [None, {"refresh_token": ""}, {"refresh_token": "invalid"}, {"refresh_token": []}])
+def test_logout_clears_all_visible_grants_without_valid_tokens(lab, body):
+    c, _, _ = lab
+    proof = service.PREFIX + str(uuid4())
+    cookies = {service.EPOCH: EPOCH, service.FLOW: PROOF, proof: PROOF}
+    response = c.post("/api/auth/logout", json=body, headers={
+        "Cookie": "; ".join(f"{key}={value}" for key, value in cookies.items()),
+    })
+    expired = response.headers.get_list("set-cookie")
+    assert {value.split("=", 1)[0] for value in expired if "Max-Age=0" in value} == cookies.keys()
+
+
 @pytest.mark.parametrize("step", ["refresh", "members", "access", "publish", "lost_ack"])
 def test_failed_delivery_quarantines_family_and_retries_only_cleanup(lab, monkeypatch, step, delivery_store):
     c, Session, _ = lab
@@ -611,7 +725,9 @@ def test_failed_delivery_quarantines_family_and_retries_only_cleanup(lab, monkey
         with monkeypatch.context() as fallback:
             fallback.setattr(auth_module, "store", MemoryStore())
             asyncio.run(receipts.deliver())
-    denied = c.get(V1 + "/config", headers=dict(BROWSER, Authorization="Bearer " + signed["access"]))
+    denied = c.get(V1 + "/config", headers=dict(
+        BROWSER, Authorization="Bearer " + signed["access"], Cookie=f"{service.EPOCH}={EPOCH}",
+    ))
     assert denied.status_code == 401
     assert c.post("/api/auth/refresh", json={"refresh_token": signed["refresh"]}).status_code == 401
     with Session() as db:
@@ -953,7 +1069,12 @@ def oidc_access(response):
 def test_ordinary_oidc_login_registers_once_and_consumes_handoff(lab, oidc_login):
     client, Session, _ = lab
     for _ in range(2):
-        token = oidc_access(oidc_login())
+        client.cookies.set(service.EPOCH, EPOCH, domain="127.0.0.1")
+        response = oidc_login()
+        token = oidc_access(response)
+        assert any(value.startswith(service.EPOCH + "=") and "Max-Age=0" in value
+                   for value in response.headers.get_list("set-cookie"))
+        assert service.EPOCH not in client.cookies
         with Session() as db:
             assert execute(db, "SELECT * FROM integration_oidc_binding").all() == [
                 ("demo", get_settings().oidc_issuer, "s1", 1)
@@ -1584,7 +1705,7 @@ def test_browser_and_transport_boundaries(lab, monkeypatch):
     with Session.begin() as db:
         execute(db, "DELETE FROM integration_oidc_binding")
     denied = consume(c, a, send(c, a).json(), proof=False)
-    assert denied.json()["error"] == "identity_unbound" and denied.json()["resume"] is None
+    assert denied.json()["error"] == "sso_expired" and denied.json()["resume"] is None
     with Session() as db:
         assert one(db, "SELECT count(*) n FROM integration_flow")["n"] == 0
 

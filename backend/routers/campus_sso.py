@@ -11,7 +11,9 @@ from fastapi.responses import HTMLResponse, RedirectResponse
 from backend.config import Settings, get_settings
 from backend.dependencies import DbSession
 from backend.models.user import UserRole
+from backend.services import integration_service as link
 from backend.services.auth_service import auth_service
+from backend.services.integration_identity import campus_principal_tag, login_claims
 from backend.services.campus_sso import (
     CampusProfile,
     CampusSsoError,
@@ -22,7 +24,7 @@ from backend.services.campus_sso import (
 )
 from backend.services.store_service import store
 
-router = APIRouter(prefix="/sso", tags=["auth"])
+router = APIRouter(tags=["auth"])
 _COOKIE = "studyagent_campus_sso"
 _PENDING_SECONDS = 120
 _HEADERS = {"Cache-Control": "no-store", "Referrer-Policy": "no-referrer", "X-Frame-Options": "DENY"}
@@ -32,8 +34,9 @@ def _base() -> str:
     return get_settings().web_base_path.rstrip("/")
 
 
-def _confirm_path() -> str:
-    return f"{_base()}/sso/confirm"
+def _confirm_path(request: Request) -> str:
+    entry = "/api/auth/campus" if request.url.path.startswith("/api/auth/campus") else "/sso"
+    return f"{_base()}{entry}/confirm"
 
 
 def _page(content: str, *, status_code: int = 200, nonce: str | None = None) -> HTMLResponse:
@@ -55,16 +58,19 @@ def _unavailable() -> HTMLResponse:
 
 
 def _can_accept(request: Request, settings: Settings) -> bool:
-    scheme = request.url.scheme
-    return configured(settings) and (scheme == "https" or (scheme == "http" and settings.campus_sso_allow_http))
+    return configured(settings) and (link.browser_is_secure(request) or (
+        request.url.scheme == "http" and settings.campus_sso_allow_http
+    ))
 
 
-@router.get("", include_in_schema=False, response_model=None)
+@router.get("/sso", include_in_schema=False, response_model=None)
+@router.get("/api/auth/campus", include_in_schema=False, response_model=None)
 def campus_callback(request: Request) -> HTMLResponse | RedirectResponse:
     settings = get_settings()
     if not _can_accept(request, settings):
         return _unavailable()
-    secure = request.url.scheme == "https"
+    secure = link.browser_is_secure(request)
+    confirm = "campus/confirm" if request.url.path == "/api/auth/campus" else "sso/confirm"
 
     token_values = request.query_params.getlist("token")
     token = token_values[0] if len(token_values) == 1 else ""
@@ -72,21 +78,22 @@ def campus_callback(request: Request) -> HTMLResponse | RedirectResponse:
         profile = verify_campus_token(token, settings)
     except CampusSsoError as exc:
         error = "unavailable" if isinstance(exc, CampusSsoUnavailable) else "invalid"
-        response = RedirectResponse(f"sso/confirm?error={error}", status_code=303, headers=_HEADERS)
-        response.delete_cookie(_COOKIE, path=_confirm_path(), secure=secure, httponly=True, samesite="lax")
+        response = RedirectResponse(f"{confirm}?error={error}", status_code=303, headers=_HEADERS)
+        response.delete_cookie(_COOKIE, path=_confirm_path(request), secure=secure, httponly=True, samesite="lax")
         return response
 
     ticket = secrets.token_urlsafe(32)
     store.set(f"campus-sso:pending:{ticket}", json.dumps(asdict(profile)), ttl_seconds=_PENDING_SECONDS)
-    response = RedirectResponse("sso/confirm", status_code=303, headers=_HEADERS)
+    response = RedirectResponse(confirm, status_code=303, headers=_HEADERS)
     response.set_cookie(
-        _COOKIE, ticket, max_age=_PENDING_SECONDS, path=_confirm_path(),
+        _COOKIE, ticket, max_age=_PENDING_SECONDS, path=_confirm_path(request),
         secure=secure, httponly=True, samesite="lax",
     )
     return response
 
 
-@router.get("/confirm", include_in_schema=False)
+@router.get("/sso/confirm", include_in_schema=False)
+@router.get("/api/auth/campus/confirm", include_in_schema=False)
 def campus_confirmation(request: Request) -> HTMLResponse:
     if not _can_accept(request, get_settings()):
         return _unavailable()
@@ -95,29 +102,40 @@ def campus_confirmation(request: Request) -> HTMLResponse:
     ticket = request.cookies.get(_COOKIE, "")
     pending = store.get(f"campus-sso:pending:{ticket}") if ticket else None
     if not pending or request.query_params.get("error"):
-        return _page("<p>登录请求已失效，请从中台重新打开 StudyAgent。</p>", status_code=401)
+        return _page(f"<p>{link.CAMPUS_REOPEN}</p>", status_code=401)
 
     name = escape(json.loads(pending)["name"])
+    nonce = secrets.token_urlsafe(24)
     return _page(
         f"<p>以 <strong>{name}</strong> 的身份进入 StudyAgent。</p>"
         '<form method="post">'
         f'<input type="hidden" name="confirmation" value="{escape(ticket, quote=True)}">'
-        '<button type="submit">进入 StudyAgent</button></form>'
+        '<input type="hidden" name="refresh_token"><button type="submit">进入 StudyAgent</button></form>'
+        f'<script nonce="{nonce}">'
+        'const form = document.forms[0];'
+        'form.addEventListener("submit", () => {'
+        'try { form.elements.refresh_token.value = localStorage.getItem("studyagent-refresh-token") || ""; }'
+        'catch (_) {} });</script>',
+        nonce=nonce,
     )
 
 
-@router.post("/confirm", include_in_schema=False)
-def campus_complete(request: Request, db: DbSession, confirmation: Annotated[str, Form()] = "") -> HTMLResponse:
+@router.post("/sso/confirm", include_in_schema=False)
+@router.post("/api/auth/campus/confirm", include_in_schema=False)
+def campus_complete(
+    request: Request, db: DbSession, confirmation: Annotated[str, Form()] = "",
+    refresh_token: Annotated[str, Form()] = "",
+) -> HTMLResponse:
     settings = get_settings()
     if not _can_accept(request, settings):
         return _unavailable()
     ticket = request.cookies.get(_COOKIE, "")
     if not ticket or not secrets.compare_digest(ticket.encode(), confirmation.encode()):
-        return _page("<p>请从中台重新打开 StudyAgent。</p>", status_code=403)
+        return _page(f"<p>{link.CAMPUS_REOPEN}</p>", status_code=403)
     key = f"campus-sso:pending:{ticket}"
     pending = store.take(key)
     if not pending:
-        return _page("<p>登录请求已失效，请从中台重新打开 StudyAgent。</p>", status_code=401)
+        return _page(f"<p>{link.CAMPUS_REOPEN}</p>", status_code=401)
     record = json.loads(pending)
     profile = CampusProfile(**{**record, "role": UserRole(record["role"])})
     try:
@@ -133,25 +151,44 @@ def campus_complete(request: Request, db: DbSession, confirmation: Annotated[str
     except CampusSsoError as exc:
         response = _page(f"<p>{escape(str(exc))}</p>", status_code=403)
     else:
-        from backend.services.integration_identity import login_claims
-        from backend.services.integration_service import reset_browser
-        tokens = auth_service.issue_token_pair(user, **login_claims("campus", profile.external_id))
+        tag = campus_principal_tag(profile.school_id, profile.external_id)
+        epoch = link.request_campus_epoch(request)
+        switched = link.extract_campus_epoch_tag(epoch) != tag
+        if switched:
+            auth_service.revoke_presented_tokens(db, request, refresh_token)
+            epoch = secrets.token_hex(16) + tag
+        tokens = auth_service.issue_token_pair(user, **login_claims("campus", profile.external_id, campus_epoch=epoch))
         target = f"{_base()}/{'student' if user.role == UserRole.STUDENT else 'admin'}"
         nonce = secrets.token_urlsafe(24)
+        generation = secrets.token_hex(16)
+        boundary = (
+            'const boundary = "studyagent-auth-boundary-seq";'
+            'localStorage.setItem(boundary, String(Number(localStorage.getItem(boundary)) + 1));'
+            'sessionStorage.removeItem("campus_learning_nav_stack");'
+            'sessionStorage.removeItem("campus_learning_nav_owner");'
+            'sessionStorage.removeItem("studyagent-nav-owner");'
+            'sessionStorage.setItem("campus_learning_nav_boundary_seq", localStorage.getItem(boundary));'
+            if switched else ""
+        )
         response = _page(
             '<p>正在进入 StudyAgent…</p>'
             f'<script nonce="{nonce}">'
             f'localStorage.setItem("studyagent-access-token", {json.dumps(tokens["access_token"])});'
             f'localStorage.setItem("studyagent-refresh-token", {json.dumps(tokens["refresh_token"])});'
-            'localStorage.setItem("studyagent-login-generation", String(Date.now()));'
+            f'{boundary}'
+            f'localStorage.setItem("studyagent-login-generation", {json.dumps(generation)});'
             'localStorage.removeItem("studyagent-id-token-hint");'
             'localStorage.removeItem("studyagent-sso-session");'
             'localStorage.setItem("studyagent-campus-sso-session", "1");'
             f'location.replace({json.dumps(target)});</script>',
             nonce=nonce,
         )
-        reset_browser(request, response, db)
+        link.reset_browser(request, response, db, clear_epoch=False)
+        secure = link.browser_is_secure(request)
+        link.cookie(response, link.EPOCH, epoch, None, secure=secure)
+        for name in ("studyagent_oidc_state", "studyagent_oidc_verifier"):
+            response.delete_cookie(name, path="/", secure=secure, httponly=True, samesite="lax")
     response.delete_cookie(
-        _COOKIE, path=_confirm_path(), secure=request.url.scheme == "https", httponly=True, samesite="lax",
+        _COOKIE, path=_confirm_path(request), secure=link.browser_is_secure(request), httponly=True, samesite="lax",
     )
     return response

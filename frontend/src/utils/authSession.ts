@@ -6,6 +6,8 @@ export const ID_TOKEN_HINT_STORAGE_KEY = 'studyagent-id-token-hint'
 export const SSO_SESSION_STORAGE_KEY = 'studyagent-sso-session'
 export const CAMPUS_SSO_SESSION_STORAGE_KEY = 'studyagent-campus-sso-session'
 export const SESSION_EXPIRED_EVENT = 'studyagent:session-expired'
+export const CAMPUS_REOPEN = '请从学校中控重新打开'
+const CAMPUS_REOPEN_KEY = 'studyagent-campus-reopen'
 
 function buildSsoLogoutUrl(idTokenHint = ''): string {
   const origin = window.location.origin
@@ -97,6 +99,14 @@ export function redirectToSsoLogoutIfNeeded(idTokenHint = ''): boolean {
 }
 
 export function notifySessionExpired(message = '登录已过期，请重新登录') {
+  if (isCampusSsoSession()) message = CAMPUS_REOPEN
+  if (message === CAMPUS_REOPEN) {
+    rememberCampusReopen()
+    if (!sessionExpiredNotified) newGeneration('switch')
+    clearNavigation(String(authBoundarySeq()))
+    if (history.state?.campusNav || history.state?.campusReturn) history.replaceState(null, '')
+    localStorage.removeItem(SSO_SESSION_STORAGE_KEY)
+  }
   const idTokenHint = getStoredIdTokenHint()
   clearStoredAuthTokens()
   if (typeof window === 'undefined' || sessionExpiredNotified) {
@@ -106,6 +116,22 @@ export function notifySessionExpired(message = '登录已过期，请重新登�
   window.dispatchEvent(new CustomEvent<{ message: string; idTokenHint: string }>(SESSION_EXPIRED_EVENT, {
     detail: { message, idTokenHint },
   }))
+}
+
+export function isCampusSessionInvalidated(data: any): boolean {
+  return (data?.detail?.error || data?.error) === 'campus_session_invalidated'
+}
+
+export function rememberCampusReopen() {
+  try { sessionStorage.setItem(CAMPUS_REOPEN_KEY, '1') } catch { /* Optional. */ }
+}
+
+export function takeCampusReopen(): boolean {
+  try {
+    const show = sessionStorage.getItem(CAMPUS_REOPEN_KEY) === '1'
+    sessionStorage.removeItem(CAMPUS_REOPEN_KEY)
+    return show
+  } catch { return false }
 }
 
 export const GENERATION_KEY = 'studyagent-login-generation'

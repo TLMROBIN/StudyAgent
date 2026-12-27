@@ -3,7 +3,7 @@ import type { Pinia } from 'pinia'
 import type { Router } from 'vue-router'
 
 import { useAuthStore } from '../stores/auth'
-import { SESSION_EXPIRED_EVENT, redirectToSsoLogoutIfNeeded } from './authSession'
+import { CAMPUS_REOPEN, SESSION_EXPIRED_EVENT, redirectToSsoLogoutIfNeeded } from './authSession'
 import { forceLoginRedirect, isLoginPath } from './navigation'
 
 let installed = false
@@ -18,6 +18,10 @@ export function installSessionLifecycle(pinia: Pinia, router: Router) {
     const auth = useAuthStore(pinia)
     auth.clearSession()
     const detail = (event as CustomEvent<{ message?: string; idTokenHint?: string }>).detail
+    if (detail?.message === CAMPUS_REOPEN) {
+      forceLoginRedirect()
+      return
+    }
     // SSO 登录的用户在会话被强制清除时同样联动登出 Keycloak
     if (redirectToSsoLogoutIfNeeded(detail?.idTokenHint || '')) {
       return

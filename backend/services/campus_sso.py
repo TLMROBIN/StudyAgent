@@ -106,6 +106,25 @@ def _bound_user(db: Session, identity: CampusIdentity, profile: CampusProfile) -
     return user
 
 
+def campus_student_username(school_id: str, external_id: str) -> str:
+    identifier = json.dumps([school_id, external_id], ensure_ascii=False)
+    return "campus-" + hashlib.sha256(identifier.encode()).hexdigest()[:48]
+
+
+def new_campus_user(username: str, name: str, role: UserRole, classroom=None) -> User:
+    user = User(
+        username=username,
+        full_name=name,
+        role=role,
+        password_hash="!campus-sso:" + secrets.token_urlsafe(32),
+    )
+    if classroom is not None:
+        user.classroom = classroom
+        user.grade = classroom.grade
+        user.last_grade_promotion_year = effective_promotion_year()
+    return user
+
+
 def _provision_roster_user(
     db: Session, profile: CampusProfile, *, auto_create_students: bool, auto_create_teachers: bool,
     allow_unlisted_students: bool, blocked_student_numbers: frozenset[str],
@@ -152,8 +171,7 @@ def _provision_roster_user(
         student_classroom = roster_student.classroom if roster_student is not None else None
         if student_classroom is None:
             raise CampusSsoError("开通名册缺少年级或班级，请联系管理员")
-        identifier = json.dumps([profile.school_id, profile.external_id], ensure_ascii=False)
-        username = "campus-" + hashlib.sha256(identifier.encode()).hexdigest()[:48]
+        username = campus_student_username(profile.school_id, profile.external_id)
     elif auto_create_teachers and profile.role == UserRole.TEACHER:
         roster_teacher = db.get(CampusRosterTeacher, key)
         if roster_teacher is None or roster_teacher.full_name != name:
@@ -179,16 +197,7 @@ def _provision_roster_user(
             return user
     else:
         raise CampusSsoError("账号尚未完成绑定，请联系管理员")
-    user = User(
-        username=username,
-        full_name=name,
-        role=profile.role,
-        password_hash="!campus-sso:" + secrets.token_urlsafe(32),
-    )
-    if student_classroom is not None:
-        user.classroom = student_classroom
-        user.grade = student_classroom.grade
-        user.last_grade_promotion_year = effective_promotion_year()
+    user = new_campus_user(username, name, profile.role, student_classroom)
     db.add(user)
     db.flush()
     return user

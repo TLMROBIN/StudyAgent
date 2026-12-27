@@ -8,6 +8,7 @@ import re
 from urllib.parse import quote
 from uuid import uuid4
 
+from fastapi import HTTPException
 from PIL import Image, UnidentifiedImageError
 
 from backend.config import get_settings
@@ -16,7 +17,9 @@ from backend.models.integration import execute, immediate, one
 from backend.services import integration_protocol as wire
 from backend.services.auth_service import auth_service
 from backend.services.integration_identity import (
+    campus_principal_tag,
     login_claims,
+    lookup_binding,
     resolve,
     session_identity,
     user_key,
@@ -45,7 +48,23 @@ from backend.services.integration_protocol import (
 EPOCH = "campus_handoff_epoch"
 FLOW = "campus_flow_studyagent"
 PREFIX = "campus_handoff_proof_"
+CAMPUS_REOPEN = "请从学校中控重新打开"
+CAMPUS_INVALIDATED = "campus_session_invalidated"
 logger = logging.getLogger(__name__)
+
+
+def extract_campus_epoch_tag(epoch: str | None) -> str | None:
+    return epoch[32:48] if isinstance(epoch, str) and re.fullmatch(r"[0-9a-f]{48}", epoch) else None
+
+
+def request_campus_epoch(request):
+    epochs = []
+    for header in request.headers.getlist("cookie"):
+        for item in header.split(";"):
+            key, _, value = item.strip().partition("=")
+            if key == EPOCH:
+                epochs.append(value)
+    return epochs[0] if len(epochs) == 1 else None
 
 
 def cookies(request):
@@ -57,11 +76,11 @@ def cookies(request):
                 require(k not in result, "invalid_request")
                 if k.startswith(PREFIX):
                     validate("Uuid", k[len(PREFIX) :])
-                result[k] = validate("Opaque", v)
+                result[k] = v if k == EPOCH else validate("Opaque", v)
     return result
 
 
-def cookie(response, k, v="", ttl=0):
+def cookie(response, k, v="", ttl=0, *, secure=False):
     response.set_cookie(
         k,
         v,
@@ -69,14 +88,22 @@ def cookie(response, k, v="", ttl=0):
         max_age=ttl,
         httponly=True,
         samesite="lax",
-        secure=env("PUBLIC_ORIGIN").startswith("https://"),
+        secure=secure or env("PUBLIC_ORIGIN").startswith("https://"),
     )
 
 
-def reset_browser(request, response, db, *, logout=False):
+def clear_browser_cookies(request, response, *, clear_epoch=True):
+    secure = browser_is_secure(request)
     for k in request.cookies:
-        if k.startswith(PREFIX) and wire.VALIDATORS["Uuid"].is_valid(k[len(PREFIX) :]):
-            cookie(response, k)
+        if k.startswith(PREFIX) and re.fullmatch(r"[a-zA-Z0-9_-]+", k):
+            cookie(response, k, secure=secure)
+    cookie(response, FLOW, secure=secure)
+    if clear_epoch:
+        cookie(response, EPOCH, secure=secure)
+
+
+def reset_browser(request, response, db, *, clear_epoch=True):
+    clear_browser_cookies(request, response, clear_epoch=clear_epoch)
     browser = request.cookies.get(FLOW)
     if browser:
         execute(
@@ -86,23 +113,49 @@ def reset_browser(request, response, db, *, logout=False):
             t=now(),
         )
         db.commit()
-        cookie(response, FLOW)
-    if flag("CAMPUS_BRIDGE_ENABLED") or EPOCH in request.cookies:
-        if logout:
-            cookie(response, EPOCH)
-        else:
-            cookie(response, EPOCH, opaque(), None)
 
 
 def gateway(request):
-    # The inner nginx overwrites this header from its socket peer, never from XFF.
-    return request.headers.get("x-studyagent-entry") == "gateway" and request.headers.get(
-        "origin", env("PUBLIC_ORIGIN")
-    ) == env("PUBLIC_ORIGIN")
+    return request.scope.get("studyagent.trusted_gateway", False)
+
+
+def browser_is_secure(request):
+    return request.scope.get("scheme") == "https" or (
+        gateway(request) and request.headers.getlist("x-forwarded-proto") == ["https"]
+    )
+
+
+def validate_browser_epoch(request, db, user, claims):
+    if not gateway(request):
+        return
+    epoch = request_campus_epoch(request)
+    tag = extract_campus_epoch_tag(epoch)
+    if "ceh" in claims:
+        invalid = not tag or not hmac.compare_digest(sha(epoch), claims["ceh"])
+    elif tag and (claims.get("integration_auth") == "campus" or claims.get("auth_source") == "campus_sso"):
+        try:
+            binding = lookup_binding(db, "campus", uid=user.id)
+        except Fault:
+            binding = None
+        school = get_settings().campus_sso_school_id
+        invalid = (
+            not binding
+            or claims.get("integration_sub", binding[1]) != binding[1]
+            or not hmac.compare_digest(tag, campus_principal_tag(school, binding[1]))
+        )
+    else:
+        invalid = False
+    if invalid:
+        if claims.get("family_id"):
+            auth_service.revoke_family(user.id, claims["family_id"])
+        raise HTTPException(401, detail={"error": CAMPUS_INVALIDATED, "message": CAMPUS_REOPEN})
 
 
 def bridge(request):
-    return enabled() and flag("CAMPUS_BRIDGE_ENABLED") and gateway(request)
+    return (
+        enabled() and flag("CAMPUS_BRIDGE_ENABLED") and gateway(request)
+        and request.headers.get("origin", env("PUBLIC_ORIGIN")) == env("PUBLIC_ORIGIN")
+    )
 
 
 def check_switch(peer):
@@ -114,6 +167,13 @@ def check_frozen(db, row, **kwargs):
     user, _ = resolve(db, parse(row["identity_json"]), **kwargs)
     require(user_key(user.id) == row["user_key"], "identity_unbound")
     return user
+
+
+def require_oidc_recovery(db, row, user):
+    if not parse(row["identity_json"])["expected_subject"]:
+        settings = get_settings()
+        require(settings.oidc_enabled and settings.oidc_issuer and lookup_binding(db, "oidc", uid=user.id),
+                "sso_expired")
 
 
 def check_data(create):
@@ -365,13 +425,16 @@ def proof_valid(request, row, t):
     c = cookies(request)
     p = c.get(PREFIX + row["nav_id"])
     epoch = c.get(EPOCH)
+    identity = parse(row["identity_json"])
     return bool(
         bridge(request)
         and row["proof_hash"]
         and p
-        and epoch
+        and identity["integration_auth"] == "campus"
+        and extract_campus_epoch_tag(epoch) == campus_principal_tag(
+            identity["campus_school_id"], identity["campus_external_id"]
+        )
         and t < row["proof_expires_ms"]
-        and parse(row["identity_json"])["integration_auth"] == "campus"
         and hmac.compare_digest(sha(p), row["proof_hash"])
         and hmac.compare_digest(sha(epoch), row["epoch_hash"])
     )
@@ -608,7 +671,7 @@ def retry_family_cleanup(db):
             break
 
 
-def _issue_delivery(db, user, external_id):
+def _issue_delivery(db, user, external_id, epoch):
     family = str(uuid4())
     uid, scope = user.id, auth_service.family_store_scope()
     access_jti = None
@@ -627,7 +690,7 @@ def _issue_delivery(db, user, external_id):
 
     try:
         tokens = auth_service.issue_token_pair(
-            user, family_id=family, prepare_delivery=prepare, **login_claims("campus", external_id)
+            user, family_id=family, prepare_delivery=prepare, **login_claims("campus", external_id, campus_epoch=epoch)
         )
         delivery = validate("Delivery", dict(app=APP, **tokens))
         with immediate(db):
@@ -657,12 +720,7 @@ async def consume(db, request, response, uid, claims, token, body):
         session_identity(db, uid, claims)
     replay = row["consumed_ms"] is not None
     if not same and (replay or not proof_valid(request, row, now())):
-        frozen = parse(row["identity_json"])
-        if not frozen["expected_subject"]:
-            # An extra directory mapping alone does not grant silent OIDC.
-            from backend.services.integration_identity import lookup_binding
-
-            require(lookup_binding(db, "oidc", uid=user.id), "identity_unbound")
+        require_oidc_recovery(db, row, user)
         dest = parse(row["result_json"])["path"] if replay else STUDENT
         resume = new_flow(
             db,
@@ -719,7 +777,7 @@ async def consume(db, request, response, uid, claims, token, body):
         try:
             if uid:
                 auth_service.revoke_family(uid, claims["family_id"])
-            result["session"] = _issue_delivery(db, user, create["identity"]["campus_external_id"])
+            result["session"] = _issue_delivery(db, user, create["identity"]["campus_external_id"], cookies(request)[EPOCH])
         except Exception:
             raise Fault("login_required") from None
     return result
@@ -750,7 +808,9 @@ async def open_link(db, request, response, uid, claims, body):
     )
     c = cookies(request)
     epoch = c.get(EPOCH)
-    can_prove = bool(epoch and bridge(request) and identity["integration_auth"] == "campus")
+    can_prove = bool(bridge(request) and identity["integration_auth"] == "campus"
+                     and extract_campus_epoch_tag(epoch) == campus_principal_tag(
+                         identity["campus_school_id"], identity["campus_external_id"]))
     require(auth_service.is_active_session(db, uid, claims), "login_required")
     with immediate(db):
         require(source(db, uid, ref)[0], "subject_denied")

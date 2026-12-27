@@ -40,6 +40,14 @@ def route_key(i):
     return "auto:" + sha(jcs([i["school_id"], i["integration_auth"], *pair]))
 
 
+def campus_principal_tag(school_id: str, external_id: str) -> str:
+    key = route_key(dict(
+        school_id=env("SCHOOL_ID"), integration_auth="campus",
+        campus_school_id=school_id, campus_external_id=external_id,
+    ))
+    return sha(f"campus-epoch-tag-v1:{key}")[:16]
+
+
 def _directory():
     name = env("IDENTITY_FILE")
     if not name:
@@ -268,20 +276,24 @@ def session_identity(db, uid, claims, *, allowlist=True):
     return i
 
 
-def login_claims(channel, sub):
-    return dict(
+def login_claims(channel, sub, *, campus_epoch=None):
+    claims = dict(
         integration_auth=channel,
         integration_sub=sub,
         integration_authority=get_settings().oidc_issuer
         if channel == "oidc"
         else get_settings().campus_sso_school_id,
     )
+    if campus_epoch is not None:
+        claims.update(auth_source="campus_sso", ceh=sha(campus_epoch))
+    return claims
 
 
 def refresh_claims(db, user, claims):
     extra = {
         k: claims[k]
-        for k in ("local_user_id", "integration_auth", "integration_sub", "integration_authority", "handoff_delivery")
+        for k in ("local_user_id", "integration_auth", "integration_sub", "integration_authority",
+                  "handoff_delivery", "auth_source", "ceh")
         if k in claims
     }
     if "integration_auth" in extra and user.role == UserRole.STUDENT and env("SCHOOL_ID"):

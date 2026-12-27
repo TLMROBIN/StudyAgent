@@ -3,6 +3,8 @@ import axios from 'axios'
 import {
   getStoredAccessToken,
   getStoredRefreshToken,
+  CAMPUS_REOPEN,
+  isCampusSessionInvalidated,
   notifySessionExpired,
   storeAuthTokens,
   generation,
@@ -444,6 +446,7 @@ function isAuthBypassRequest(requestUrl: string): boolean {
   return requestUrl.endsWith('/auth/student/login')
     || requestUrl.endsWith('/auth/staff/login')
     || requestUrl.endsWith('/auth/refresh')
+    || requestUrl.endsWith('/auth/logout')
 }
 
 async function refreshAccessToken(): Promise<string> {
@@ -465,9 +468,11 @@ async function refreshAccessToken(): Promise<string> {
         requireGeneration(gen)
         storeAuthTokens(data.access_token, data.refresh_token)
         return data.access_token
-      } catch {
+      } catch (error) {
         requireGeneration(gen)
-        notifySessionExpired()
+        notifySessionExpired(
+          axios.isAxiosError(error) && isCampusSessionInvalidated(error.response?.data) ? CAMPUS_REOPEN : undefined,
+        )
         throw createSessionExpiredError()
       } finally {
         refreshPromise = null
@@ -495,6 +500,10 @@ api.interceptors.response.use(
   async (error) => {
     if (error.config) requireGeneration(error.config._generation || '')
     if (axios.isAxiosError(error) && error.response?.status === 401) {
+      if (isCampusSessionInvalidated(error.response.data)) {
+        notifySessionExpired(CAMPUS_REOPEN)
+        return Promise.reject(error)
+      }
       const requestConfig = error.config
       const requestUrl = requestConfig?.url || ''
       const skipAuthRedirect = requestConfig?.skipAuthRedirect || isAuthBypassRequest(requestUrl)
@@ -881,6 +890,12 @@ export async function streamChat(
       requireGeneration(gen)
       if (!response.ok || !response.body) {
         if (response.status === 401) {
+          const error = await response.json().catch(() => null)
+          requireGeneration(gen)
+          if (isCampusSessionInvalidated(error)) {
+            notifySessionExpired(CAMPUS_REOPEN)
+            throw createSessionExpiredError()
+          }
           try {
             await refreshAccessToken()
             continue

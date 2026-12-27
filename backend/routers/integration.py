@@ -60,24 +60,23 @@ class Boundary:
         internal = re.match(r"^/(?:studyagent/|physics/|edusimu/)?api/internal(?:/|$)", p, re.I)
         browser = p.startswith((V1, HINT))
         logout = p == "/api/auth/logout" and scope["method"] == "POST"
-        if not (internal or browser or logout or p.startswith(("/api/auth/oidc", "/sso"))):
-            return await self.app(scope, receive, send)
         request = Request(scope)
+        try:
+            peer = ipaddress.ip_address(request.client.host)
+        except (ValueError, AttributeError):
+            peer = None
+        entry_values = request.headers.getlist("x-studyagent-entry")
+        trusted_peer = peer is not None and any(peer in net for net in self.proxies)
+        scope["studyagent.trusted_gateway"] = trusted_peer and entry_values == ["gateway"]
+        if not (internal or browser or logout or p.startswith(("/api/auth/oidc", "/api/auth/campus", "/sso"))):
+            return await self.app(scope, receive, send)
         if browser and not valid_source_headers(request):
             return await failure(request, Fault("origin_denied"))(scope, receive, send)
         bad_path = (
             scope.get("raw_path", p.encode()) != p.encode() or p.endswith("/") or bool(scope["query_string"])
         )
-        try:
-            peer = ipaddress.ip_address(request.client.host)
-        except (ValueError, AttributeError):
-            peer = None
-        if browser and ("x-studyagent-entry" in request.headers):
-            if (
-                not peer
-                or not any(peer in net for net in self.proxies)
-                or request.headers.getlist("x-studyagent-entry") not in (["gateway"], ["direct"])
-            ):
+        if browser and entry_values:
+            if not trusted_peer or entry_values not in (["gateway"], ["direct"]):
                 return await failure(request, Fault("origin_denied"))(scope, receive, send)
         if browser:
             # Only a verified proxy may label its entry. Never infer the peer from XFF.
@@ -124,21 +123,9 @@ class Boundary:
 
                 h = MutableHeaders(scope=message)
                 h.update(SECURE)
-                # A deferred logout may arrive after access expiration. Clear
-                # browser grants even when the ordinary JWT dependency denied it.
-                if (
-                    logout
-                    and message["status"] == 401
-                    and request.headers.get("authorization", "").startswith("Bearer ")
-                    and request.headers.get("origin") in (env("PUBLIC_ORIGIN"), env("DIRECT_ORIGIN"))
-                ):
+                if logout and message["status"] == 422:
                     expired = Response()
-                    for name in request.cookies:
-                        if name in (link.EPOCH, link.FLOW) or (
-                            name.startswith(link.PREFIX)
-                            and wire.VALIDATORS["Uuid"].is_valid(name[len(link.PREFIX) :])
-                        ):
-                            link.cookie(expired, name)
+                    link.clear_browser_cookies(request, expired)
                     for value in expired.headers.getlist("set-cookie"):
                         h.append("set-cookie", value)
                 for k in list(h):
@@ -189,10 +176,13 @@ def auth(request, db, optional):
     scheme, _, token = request.headers.get("authorization", "").partition(" ")
     try:
         if scheme.lower() == "bearer" and token:
-            user = get_current_user(db, token)
+            user = get_current_user(db, token, request)
             student(db, user.id, chat=False)
             return user.id, decode_token(token)
-    except (HTTPException, ValueError):
+    except HTTPException as exc:
+        if isinstance(exc.detail, dict) and exc.detail.get("error") == link.CAMPUS_INVALIDATED:
+            raise
+    except ValueError:
         pass
     require(optional, "login_required")
     return None, {}
@@ -291,8 +281,9 @@ async def browser(request: Request, db: DbSession):
             if n:
                 row, where, expires, out = link.frame(db, n)
                 require(out == bool(body["back_id"]) and where == body["target_path"], "state_invalid")
-                link.check_frozen(db, row, allowlist=False)
+                user = link.check_frozen(db, row, allowlist=False)
                 require(row["user_key"] != u, "invalid_transition")
+                link.require_oidc_recovery(db, row, user)
             else:
                 require(not uid, "invalid_transition")
             data = dict(resume=link.new_flow(db, request, response, row=row, expiry=expires, **body))
@@ -314,8 +305,6 @@ async def browser(request: Request, db: DbSession):
                 receipts=active and flag("RECEIPTS_ENABLED"),
                 auto_expand=bool(pref and pref["auto_expand"]),
             )
-            if active and link.bridge(request) and link.EPOCH not in link.cookies(request):
-                link.cookie(response, link.EPOCH, wire.opaque(), None)
         elif "hint_id" in params:
             data = receipts.shown(db, uid, params["hint_id"], body)
         else:
@@ -350,6 +339,8 @@ async def browser(request: Request, db: DbSession):
             )
             if stored:
                 link.cookie(response, link.PREFIX + stored["nav_id"])
+    except HTTPException:
+        raise
     except Exception:
         db.rollback()
         return failure(request, Fault("internal_error"))

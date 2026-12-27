@@ -65,7 +65,8 @@ class Fault(Exception):
             "message": {
                 "login_required": "请确认本人身份继续",
                 "identity_mismatch": "请重新确认本人身份",
-                "identity_unbound": "请先完成校园账号绑定",
+                "identity_unbound": "请先从学校中控打开一次目标应用完成首次确认，之后即可免登互通",
+                "sso_expired": "请从学校中控重新打开",
                 "resource_withdrawn": "资源已撤回",
                 "handoff_expired": "链接已过期，请回原页重新打开",
                 "version_changed": "内容已更新，请刷新页面",

@@ -74,9 +74,10 @@ def create_refresh_token(subject: str, role: str, family_id: str, *, bindings: d
     return token, jti
 
 
-def decode_token(token: str) -> dict:
+def decode_token(token: str, *, verify_exp: bool = True) -> dict:
     settings = get_settings()
     try:
-        return jwt.decode(token, settings.jwt_secret_key, algorithms=[settings.jwt_algorithm])
-    except JWTError as exc:
+        return jwt.decode(token, settings.jwt_secret_key, algorithms=[settings.jwt_algorithm],
+                          options={"verify_exp": verify_exp})
+    except (JWTError, TypeError, ValueError) as exc:
         raise ValueError("Invalid token") from exc

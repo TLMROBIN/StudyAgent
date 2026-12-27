@@ -32,6 +32,7 @@ def test_integration_proxy_preserves_public_authority_including_port() -> None:
     assert "~^/api/(integration/v1|chat/hints)/ $http_host;" in mapping
     api = config.split("location /api/ {", 1)[1].split("}", 1)[0]
     assert "proxy_set_header Host $studyagent_api_host;" in api
+    assert "proxy_set_header X-Forwarded-Proto $campus_sso_proto;" in api
 
 
 def test_internal_tls_only_forwards_signed_handoffs_from_school_gateway() -> None:
