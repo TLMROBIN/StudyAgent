@@ -481,28 +481,42 @@ async function syncDisabledStateAfterRead(
   opEpoch: number,
   opGen: string,
   opUserId: number | undefined,
-  subject?: string,
-  viewEpoch?: number,
-) {
+  subject: string,
+  viewEpoch: number,
+): Promise<boolean> {
+  if (!isSameSubjectContext(opEpoch, opGen, opUserId, subject, viewEpoch)) {
+    return false
+  }
   clearLocalProfileView('pilot_disabled')
+  const syncReadEpoch = subjectReadEpoch
+  const isStillCurrent = () => isSubjectReadValid({
+    opEpoch,
+    opGen,
+    opUserId,
+    subject,
+    viewEpoch,
+    subEpoch: syncReadEpoch,
+    requireReadable: false,
+  })
   try {
     const refreshed = await fetchQuestionProfilePreferences()
-    if (!isSameAuthContext(opEpoch, opGen, opUserId)) return
+    if (!isStillCurrent()) return false
     preferences.value = refreshed
     available.value = shouldShowQuestionProfileCard(refreshed)
-    if (subject === undefined || isSameSubjectContext(opEpoch, opGen, opUserId, subject, viewEpoch)) {
-      if (!refreshed.pilot_available || (subject && !resolveAvailableSubjects(refreshed).includes(subject))) {
-        invalidateOpenItemDialogs('pilot_disabled')
-      } else if (!refreshed.record_enabled) {
-        invalidateOpenItemDialogs('recording_paused')
-      }
+    if (!refreshed.pilot_available || !resolveAvailableSubjects(refreshed).includes(subject)) {
+      invalidateOpenItemDialogs('pilot_disabled')
+    } else if (!refreshed.record_enabled) {
+      invalidateOpenItemDialogs('recording_paused')
     }
+    return true
   } catch {
-    if (!isSameAuthContext(opEpoch, opGen, opUserId)) return
+    if (!isStillCurrent()) return false
     if (preferences.value) {
       preferences.value = { ...preferences.value, pilot_available: false, available_subjects: [] }
       available.value = shouldShowQuestionProfileCard(preferences.value)
     }
+    invalidateOpenItemDialogs('pilot_disabled')
+    return true
   }
 }
 
@@ -550,8 +564,8 @@ async function fetchSubjectRange(
       return 'aborted'
     }
     if (summaryData.status === 'disabled') {
-      await syncDisabledStateAfterRead(opEpoch, opGen, opUserId, subject, viewEpoch)
-      return 'disabled'
+      const synced = await syncDisabledStateAfterRead(opEpoch, opGen, opUserId, subject, viewEpoch)
+      return synced ? 'disabled' : 'aborted'
     }
 
     const loadedItems: QuestionProfileEvidenceItem[] = [...(evidenceData.items || [])]
@@ -650,8 +664,8 @@ async function fetchSubjectRange(
     }
     const status = extractHttpStatus(error)
     if (status === 403 || status === 404) {
-      await syncDisabledStateAfterRead(opEpoch, opGen, opUserId, subject, viewEpoch)
-      return 'disabled'
+      const synced = await syncDisabledStateAfterRead(opEpoch, opGen, opUserId, subject, viewEpoch)
+      return synced ? 'disabled' : 'aborted'
     }
     if (opts.isOperationActive && !opts.isOperationActive()) {
       return 'aborted'
@@ -1207,8 +1221,9 @@ async function findLatestEvidenceItemById(
     }
     const status = extractHttpStatus(error)
     if (status === 403 || status === 404) {
-      await syncDisabledStateAfterRead(ctx.opEpoch, ctx.opGen, ctx.opUserId, subject, ctx.viewEpoch)
-      return { status: 'disabled', reason: 'pilot_disabled' }
+      const synced = await syncDisabledStateAfterRead(ctx.opEpoch, ctx.opGen, ctx.opUserId, subject, ctx.viewEpoch)
+      if (!synced || !ctx.stillOpen()) return { status: 'aborted' }
+      return { status: 'disabled', reason: preferences.value?.pilot_available ? 'recording_paused' : 'pilot_disabled' }
     }
     if (!ctx.stillOpen()) {
       return { status: 'aborted' }

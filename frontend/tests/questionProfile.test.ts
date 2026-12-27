@@ -439,6 +439,7 @@ assert.match(cardSource, /isSameSubjectContext/, 'async mutation and read handle
 assert.match(cardSource, /verifySubjectVisibility/, 'empty continuation tails and end-of-lookup paths must run bounded visibility check')
 assert.match(cardSource, /clearLocalProfileView\('prefs_failed'\)\s*\n\s*subjectError\.value =/, '503 visibility check failure must fail closed and hide stale summary/evidence/cursor')
 assert.match(cardSource, /invalidateOpenItemDialogs/, 'protective clear must invalidate stale ETags on open single-item dialogs in the same scope')
+assert.match(cardSource, /syncDisabledStateAfterRead[\s\S]*?syncReadEpoch[\s\S]*?isSubjectReadValid[\s\S]*?if \(!isStillCurrent\(\)\) return false[\s\S]*?catch[\s\S]*?if \(!isStillCurrent\(\)\) return false/, 'syncDisabledStateAfterRead must isolate stale success and error write-backs with subject view and read epoch guards')
 assert.match(cardSource, /isSubjectReadValid/, 'initial reads, pagination, and dialog lookups must share unified commit validity checks')
 assert.match(cardSource, /retryLoadSubjectData[\s\S]*?verifySubjectVisibility/, 'manual read retry must re-verify visibility before reading subject details')
 assert.match(cardSource, /type EvidenceTargetRef = \{ id: number; etag: string \| null \}/, 'dialogs must keep minimal id+etag target refs instead of full evidence objects')

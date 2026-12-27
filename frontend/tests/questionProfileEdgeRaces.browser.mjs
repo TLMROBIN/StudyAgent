@@ -44,7 +44,7 @@ const MIME = {
 function createGate() {
   let resolveGate
   const promise = new Promise((res) => { resolveGate = res })
-  return { promise, release: () => resolveGate() }
+  return { promise, release: (value) => resolveGate(value) }
 }
 
 function parseIfMatch(header) {
@@ -121,6 +121,8 @@ function createState() {
     failNextPatch409: false,
     failNextDelete409: false,
     failNextPrefs503: false,
+    failNextPhysicsPage1Status: 0,
+    failNextPhysicsPage2Status: 0,
     gates: {
       patch: null,
       deleteItem: null,
@@ -187,7 +189,10 @@ const server = createServer(async (req, res) => {
       if (state.gates.prefsGet) {
         const g = state.gates.prefsGet
         state.gates.prefsGet = null
-        await g.promise
+        const override = await g.promise
+        if (override && typeof override === 'object' && 'status' in override) {
+          return sendJson(override.status, override.data ?? { detail: '偏好服务暂时不可用' }, override.headers || {})
+        }
       }
       if (state.failNextPrefs503) {
         state.failNextPrefs503 = false
@@ -229,10 +234,20 @@ const server = createServer(async (req, res) => {
         state.gates.physicsPage1 = null
         await g.promise
       }
+      if (subject === '物理' && !cursor && state.failNextPhysicsPage1Status) {
+        const status = state.failNextPhysicsPage1Status
+        state.failNextPhysicsPage1Status = 0
+        return sendJson(status, { detail: '当前暂无访问权限' })
+      }
       if (subject === '物理' && cursor === 'cursor-page-2' && state.gates.physicsPage2) {
         const g = state.gates.physicsPage2
         state.gates.physicsPage2 = null
         await g.promise
+      }
+      if (subject === '物理' && cursor === 'cursor-page-2' && state.failNextPhysicsPage2Status) {
+        const status = state.failNextPhysicsPage2Status
+        state.failNextPhysicsPage2Status = 0
+        return sendJson(status, { detail: '当前暂无访问权限' })
       }
       // Real backend contract: disabled/opted-out returns HTTP 200 with empty items and null cursor
       if (!state.preferences.pilot_available || !state.preferences.record_enabled) {
@@ -1174,6 +1189,174 @@ try {
     await expect(page.getByText('语文独立记录601')).toBeVisible()
     await expect(corrDialog.getByRole('button', { name: '保存更正' })).toBeEnabled()
     await expect(corrDialog).not.toContainText('刷新最新版本失败')
+    assert.deepEqual(errors, [])
+    await context.close()
+  })
+
+  // X6a: Physics 403 -> suspended syncDisabledStateAfterRead prefs check -> switch to Chinese (late 503 AND late stale 200 disabled) + switch away-and-back to Physics -> never wipes current view or misreports paused
+  await runCase('X6a stale syncDisabledStateAfterRead prefs 503 and 200 after subject switch or away-and-back never wipe active view', async () => {
+    state = createState()
+    const { context, page, errors } = await openContext({ width: 1024, height: 768 }, true)
+    await page.goto('/student/growth')
+    await page.getByRole('button', { name: /展开核对逐条记录/ }).tap()
+    await expect(page.locator('.qp-evidence-card')).toHaveCount(10)
+
+    // Part 1: Exact review.md repro — Physics loadMoreEvidence gets 403 -> suspend prefs recheck -> switch to Chinese -> old recheck returns 503
+    const prefs503Gate = createGate()
+    state.failNextPhysicsPage2Status = 403
+    state.gates.prefsGet = prefs503Gate
+    const patchesBefore = state.patchCount
+    const deletesBefore = state.deleteCount
+    await page.getByRole('button', { name: '加载更多记录' }).tap()
+    await page.waitForTimeout(100)
+    await page.getByRole('tab', { name: '语文' }).tap()
+    await page.getByRole('button', { name: /展开核对逐条记录/ }).tap()
+    await expect(page.getByText('语文独立记录601')).toBeVisible()
+    prefs503Gate.release({ status: 503, data: { detail: '偏好服务暂时不可用' } })
+    await page.waitForTimeout(200)
+    await expect(page.locator('.qp-panel')).toContainText('● 记录已开启')
+    await expect(page.locator('.qp-panel')).not.toContainText('○ 试点已暂停')
+    await expect(page.getByText('语文独立记录601')).toBeVisible()
+    await shot(page, 'x6a-tablet-1024-403-switch-chinese-preserved')
+
+    // Part 2: Switch back to Physics -> Physics loadMoreEvidence gets 403 -> suspend prefs recheck -> switch to Chinese -> old recheck returns late 200 pilot_available=false
+    await page.getByRole('tab', { name: '物理' }).tap()
+    await expect(page.locator('.qp-evidence-card')).toHaveCount(10)
+    const prefsStale200Gate = createGate()
+    state.failNextPhysicsPage2Status = 403
+    state.gates.prefsGet = prefsStale200Gate
+    await page.getByRole('button', { name: '加载更多记录' }).tap()
+    await page.waitForTimeout(100)
+    await page.getByRole('tab', { name: '语文' }).tap()
+    await page.getByRole('button', { name: /展开核对逐条记录/ }).tap()
+    await expect(page.getByText('语文独立记录601')).toBeVisible()
+    prefsStale200Gate.release({
+      status: 200,
+      data: { ...state.preferences, pilot_available: false, available_subjects: [] },
+      headers: { ETag: `"${state.preferences.revision}"` },
+    })
+    await page.waitForTimeout(200)
+    await expect(page.locator('.qp-panel')).toContainText('● 记录已开启')
+    await expect(page.getByText('语文独立记录601')).toBeVisible()
+
+    // Part 3: Same-subject away-and-back — Physics fetchSubjectRange gets 403 -> suspend prefs recheck -> switch to Chinese -> switch BACK to Physics (loads cleanly) -> old recheck returns 503
+    const prefsAwayBackGate = createGate()
+    state.failNextPhysicsPage1Status = 403
+    state.gates.prefsGet = prefsAwayBackGate
+    await page.getByRole('tab', { name: '物理' }).tap()
+    await page.waitForTimeout(100)
+    await page.getByRole('tab', { name: '语文' }).tap()
+    await page.getByRole('button', { name: /展开核对逐条记录/ }).tap()
+    await expect(page.getByText('语文独立记录601')).toBeVisible()
+    await page.getByRole('tab', { name: '物理' }).tap()
+    await expect(page.getByText('物理第1条待撤回记录')).toBeVisible()
+    await expect(page.locator('.qp-evidence-card')).toHaveCount(10)
+    prefsAwayBackGate.release({ status: 503, data: { detail: '偏好服务暂时不可用' } })
+    await page.waitForTimeout(200)
+    await expect(page.locator('.qp-panel')).toContainText('● 记录已开启')
+    await expect(page.getByText('物理第1条待撤回记录')).toBeVisible()
+    await expect(page.locator('.qp-evidence-card')).toHaveCount(10)
+    assert.equal(state.patchCount, patchesBefore)
+    assert.equal(state.deleteCount, deletesBefore)
+    assert.deepEqual(errors, [])
+    await context.close()
+  })
+
+  // X6b: Conflict lookup 403 isolated on subject switch; true current-view 403+503 still fail-closed & invalidates open item dialog ETag while keeping opt-out/delete-all usable; account switch isolated
+  await runCase('X6b conflict-lookup 403 switch isolation, current-view 403 fail-closed with legal delete-all, and auth-boundary contrast', async () => {
+    state = createState()
+    const { context, page, errors } = await openContext({ width: 360, height: 780 }, true)
+    await page.goto('/student/growth')
+    await page.getByRole('button', { name: /展开核对逐条记录/ }).tap()
+    await page.getByRole('button', { name: '加载更多记录' }).tap()
+    await expect(page.locator('.qp-evidence-card')).toHaveCount(11)
+
+    // Part 1: Conflict lookup (findLatestEvidenceItemById Page 2) gets 403 -> suspend prefs recheck -> cancel & switch to Chinese -> late 503 must not touch Chinese
+    state.failNextPatch409 = true
+    await page.locator('.qp-evidence-card').filter({ hasText: '第11条物理第二页记录' }).getByRole('button', { name: '纠正这条记录' }).tap()
+    const corrDialog = page.getByRole('dialog', { name: '纠正这条提问记录' })
+    await corrDialog.getByRole('button', { name: '保存更正' }).tap()
+    await expect(corrDialog).toContainText('这条记录的版本已变化')
+    const p2LookupGate = createGate()
+    const lookupPrefs503Gate = createGate()
+    state.gates.physicsPage2 = p2LookupGate
+    state.failNextPhysicsPage2Status = 403
+    const patchesAfter409 = state.patchCount
+    await corrDialog.getByRole('button', { name: '刷新最新版本' }).tap()
+    await page.waitForTimeout(120)
+    state.gates.prefsGet = lookupPrefs503Gate
+    p2LookupGate.release()
+    await page.waitForTimeout(100)
+    await corrDialog.getByRole('button', { name: '取消' }).tap()
+    await page.getByRole('tab', { name: '语文' }).tap()
+    await page.getByRole('button', { name: /展开核对逐条记录/ }).tap()
+    await expect(page.getByText('语文独立记录601')).toBeVisible()
+    lookupPrefs503Gate.release({ status: 503, data: { detail: '偏好服务暂时不可用' } })
+    await page.waitForTimeout(200)
+    await expect(page.locator('.qp-panel')).toContainText('● 记录已开启')
+    await expect(page.getByText('语文独立记录601')).toBeVisible()
+    assert.equal(state.patchCount, patchesAfter409)
+
+    // Part 2: Current view TRUE loss of permission — stay on Physics with open single-item correction dialog while Page 2 returns 403 -> prefs recheck returns 503 -> protective clear + old ETag invalidated + legal opt-out/delete-all still usable!
+    await page.getByRole('tab', { name: '物理' }).tap()
+    await expect(page.locator('.qp-evidence-card')).toHaveCount(10)
+    const p2Gate = createGate()
+    const currentPrefs503Gate = createGate()
+    state.gates.physicsPage2 = p2Gate
+    state.failNextPhysicsPage2Status = 403
+    state.gates.prefsGet = currentPrefs503Gate
+    await page.getByRole('button', { name: '加载更多记录' }).tap()
+    await page.waitForTimeout(80)
+    // Open single-item correction dialog on item #2 while Page 2 is in flight
+    await page.locator('.qp-evidence-card').filter({ hasText: '物理普通记录2' }).getByRole('button', { name: '纠正这条记录' }).tap()
+    await corrDialog.getByText('提问动作归类不准确').tap()
+    await expect(corrDialog.getByRole('button', { name: '保存更正' })).toBeEnabled()
+    const deletesBefore = state.deleteCount
+    p2Gate.release()
+    await page.waitForTimeout(100)
+    currentPrefs503Gate.release({ status: 503, data: { detail: '偏好服务暂时不可用' } })
+    await expect(page.locator('.qp-evidence-card')).toHaveCount(0)
+    await expect(corrDialog).toContainText('试点已暂停')
+    await expect(corrDialog.locator('input[value="wrong_action"]')).toBeChecked()
+    await expect(corrDialog.getByRole('button', { name: '保存更正' })).toBeDisabled()
+    assert.equal(state.patchCount, patchesAfter409, 'no write replay on 403/503 fail-closed')
+    await shot(page, 'x6b-mobile-360-403-current-view-fail-closed')
+    await corrDialog.getByRole('button', { name: '取消' }).tap()
+    await expect(page.locator('.qp-panel')).toContainText('○ 试点已暂停')
+    await expect(page.getByRole('button', { name: '关闭我的记录' })).toBeVisible()
+    await expect(page.getByRole('button', { name: '删除我的提问记录' })).toBeVisible()
+    // Legal delete-all remains executable under fail-closed global paused view
+    await page.getByRole('button', { name: '删除我的提问记录' }).tap()
+    const delAllDialog = page.getByRole('dialog', { name: '删除我的全部提问记录' })
+    await delAllDialog.getByText('我确认删除全部提问记录').tap()
+    await delAllDialog.getByRole('button', { name: '确认删除' }).tap()
+    await expect(delAllDialog).toBeHidden()
+    assert.equal(state.deleteCount, deletesBefore + 1)
+
+    // Part 3: Auth-boundary / account-switch contrast during suspended syncDisabledStateAfterRead prefs recheck
+    state.evidenceBySubject['物理'] = make11PhysicsItems()
+    state.evidenceBySubject['语文'] = makeChineseItems()
+    await page.goto('/student/growth')
+    await page.getByRole('button', { name: /展开核对逐条记录/ }).tap()
+    await expect(page.locator('.qp-evidence-card')).toHaveCount(10)
+    const authPrefsGate = createGate()
+    state.failNextPhysicsPage2Status = 403
+    state.gates.prefsGet = authPrefsGate
+    await page.getByRole('button', { name: '加载更多记录' }).tap()
+    await page.waitForTimeout(100)
+    await page.evaluate(() => {
+      localStorage.removeItem('studyagent-access-token')
+      localStorage.setItem('studyagent-auth-generation', String(Date.now()))
+      window.dispatchEvent(new CustomEvent('studyagent:auth-boundary'))
+    })
+    authPrefsGate.release({
+      status: 200,
+      data: { ...state.preferences, pilot_available: true, record_enabled: true },
+      headers: { ETag: `"${state.preferences.revision}"` },
+    })
+    await page.waitForTimeout(200)
+    await expect(page.locator('.qp-panel')).toHaveCount(0)
+    assert.equal(state.patchCount, patchesAfter409)
     assert.deepEqual(errors, [])
     await context.close()
   })
