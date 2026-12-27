@@ -1932,7 +1932,7 @@ onBeforeUnmount(() => {
       <!-- Default-off or globally paused compact view -->
       <div v-if="!recordEnabled || !pilotAvailable" class="qp-compact-body">
         <p v-if="pilotAvailable" class="qp-trial-banner" role="note">
-          {{ QUESTION_PROFILE_TRIAL_DISCLAIMER }}
+          {{ QUESTION_PROFILE_TRIAL_DISCLAIMER }} 欢迎反馈，也可随时关闭或删除记录。
         </p>
         <p class="panel-subcopy qp-copy">{{ summaryHeadlineCopy }}</p>
         <label v-if="!recordEnabled && canEnableRecord" class="qp-ai-optin">
@@ -1970,10 +1970,10 @@ onBeforeUnmount(() => {
         <p class="qp-trial-banner" role="note">
           {{ QUESTION_PROFILE_TRIAL_DISCLAIMER }}
           <template v-if="isLegacyNotice">
-            当前为旧版仅本人本地授权，未向管理员或学校 AI 开放。
+            当前为旧版仅本人本地授权，未向管理员或学校 AI 开放；可随时关闭或删除记录。
           </template>
           <template v-else>
-            摘要仅本人和管理员可见，教师暂不可见；评价反馈不影响成绩。
+            欢迎反馈或随时关闭、删除记录；摘要仅本人和管理员可见，教师暂不可见，评价反馈不影响成绩。
           </template>
         </p>
 
@@ -2225,6 +2225,10 @@ onBeforeUnmount(() => {
       append-to-body
     >
       <div v-if="preferences" class="qp-dialog-stack">
+        <p class="qp-trial-banner" role="note">
+          {{ QUESTION_PROFILE_TRIAL_DISCLAIMER }} 欢迎反馈，也可随时在此关闭或删除记录。
+        </p>
+
         <p v-if="settingsConflictError" class="qp-error-banner" role="alert">
           {{ settingsConflictError }}
           <button type="button" class="ghost-button qp-action-btn" @click="loadProfile()">刷新最新设置</button>

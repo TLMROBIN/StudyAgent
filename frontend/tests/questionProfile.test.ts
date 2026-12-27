@@ -38,7 +38,7 @@ import {
 // 1. Pure helper positive & negative checks (sa225 trial v2 contract)
 assert.equal(QUESTION_PROFILE_NOTICE_VERSION, 'question-profile-trial-v2')
 assert.equal(LEGACY_QUESTION_PROFILE_NOTICE_VERSION, 'question-profile-p1')
-assert.equal(QUESTION_PROFILE_TRIAL_DISCLAIMER, '提问画像目前为试行版，判断可能不准。')
+assert.equal(QUESTION_PROFILE_TRIAL_DISCLAIMER, '试行版：新功能刚上线，可能还不稳定，判断也可能不准。')
 assert.equal(normalizeFeedbackRating('accurate'), 'accurate')
 assert.equal(normalizeFeedbackRating('inaccurate'), 'inaccurate')
 assert.equal(normalizeFeedbackRating('other'), null)
@@ -679,6 +679,13 @@ assert.match(growthSource, /<QuestionProfileCard v-if="isStudent" \/>/, 'teacher
 assert.doesNotMatch(cardSource, /localStorage\.setItem|sessionStorage\.setItem/, 'question profile UI must not persist profile data offline')
 assert.doesNotMatch(adminDialogSource, /localStorage\.setItem|sessionStorage\.setItem/, 'admin profile dialog must not persist profile data offline')
 assert.match(cardSource, /QUESTION_PROFILE_TRIAL_DISCLAIMER/, 'student card must render trial disclaimer')
+assert.equal(
+  (cardSource.match(/\{\{\s*QUESTION_PROFILE_TRIAL_DISCLAIMER\s*\}\}/g) || []).length,
+  3,
+  'student card must render trial disclaimer in opt-in view, active view, and settings dialog',
+)
+assert.match(cardSource, /欢迎反馈，也可随时关闭或删除记录/, 'opt-in trial banner must mention feedback and closing/deleting anytime')
+assert.match(cardSource, /欢迎反馈，也可随时在此关闭或删除记录/, 'settings dialog trial banner must mention feedback and closing/deleting anytime')
 assert.match(adminDialogSource, /QUESTION_PROFILE_TRIAL_DISCLAIMER/, 'admin dialog must render trial disclaimer')
 assert.match(cardSource, /学校 AI 分析新文字提问/, 'student settings must expose independent school AI switch')
 assert.match(cardSource, /const optInAiEnabled = ref\(false\)/, 'AI opt-in checkbox must default to false')

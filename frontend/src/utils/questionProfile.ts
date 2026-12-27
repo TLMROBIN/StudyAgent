@@ -1,7 +1,7 @@
 export const DEFAULT_PILOT_SUBJECTS = ['物理', '语文'] as const
 export const LEGACY_QUESTION_PROFILE_NOTICE_VERSION = 'question-profile-p1' as const
 export const QUESTION_PROFILE_NOTICE_VERSION = 'question-profile-trial-v2' as const
-export const QUESTION_PROFILE_TRIAL_DISCLAIMER = '提问画像目前为试行版，判断可能不准。' as const
+export const QUESTION_PROFILE_TRIAL_DISCLAIMER = '试行版：新功能刚上线，可能还不稳定，判断也可能不准。' as const
 
 export interface QuestionInputOrigin {
   assistant_message_id: number
