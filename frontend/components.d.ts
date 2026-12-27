@@ -12,6 +12,7 @@ export {}
 declare module 'vue' {
   export interface GlobalComponents {
     AdminStudentQuestionProfileDialog: typeof import('./src/components/AdminStudentQuestionProfileDialog.vue')['default']
+    CampusTrialNotice: typeof import('./src/components/CampusTrialNotice.vue')['default']
     ElAutocomplete: typeof import('element-plus/es')['ElAutocomplete']
     ElButton: typeof import('element-plus/es')['ElButton']
     ElCheckbox: typeof import('element-plus/es')['ElCheckbox']

@@ -49,6 +49,19 @@ def verified_text(value, limit, *, normalize_label=False):
     return value
 
 
+def _is_redundant_inactive_campus_user(db, candidate, campus_username):
+    return (
+        candidate.is_active is False
+        and candidate.grade is None
+        and candidate.classroom_id is None
+        and bool(candidate.username)
+        and candidate.username.lower() == campus_username.lower()
+        and db.scalar(
+            select(func.count(CampusIdentity.id)).where(CampusIdentity.user_id == candidate.id)
+        ) == 0
+    )
+
+
 def sync_student(db, entry, grade):
     school = entry["campus_school_id"]
     external = entry["external_id"]
@@ -70,11 +83,22 @@ def sync_student(db, entry, grade):
 
     user_matches = [
         User.student_no == number,
-        func.lower(User.username).in_([number.lower(), username]),
+        func.lower(User.username).in_([number.lower(), username.lower()]),
     ]
     if binding:
         user_matches.append(User.id == binding.user_id)
-    users = db.scalars(select(User).where(or_(*user_matches)).limit(2)).all()
+    users = db.scalars(select(User).where(or_(*user_matches))).all()
+    if len(users) > 1 and binding and binding.external_id == external:
+        bound_user = next((candidate for candidate in users if candidate.id == binding.user_id), None)
+        others = [candidate for candidate in users if bound_user is not None and candidate.id != bound_user.id]
+        if (
+            bound_user is not None
+            and bound_user.role == UserRole.STUDENT
+            and bound_user.is_active is True
+            and others
+            and all(_is_redundant_inactive_campus_user(db, other, username) for other in others)
+        ):
+            users = [bound_user]
     if len(users) > 1 or (binding and not users):
         raise ValueError
     user = users[0] if users else None

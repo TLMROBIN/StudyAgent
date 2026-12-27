@@ -8,8 +8,10 @@ from sqlalchemy import create_engine, select
 from sqlalchemy.orm import Session
 
 from backend.database import Base
+from backend.grade_utils import effective_promotion_year
 from backend.models.user import CampusIdentity, CampusRosterStudent, Classroom, User, UserRole
 from backend.scripts import sync_campus_bindings as sync
+from backend.services.campus_sso import campus_student_username
 
 
 @pytest.fixture
@@ -252,3 +254,145 @@ def test_failed_commit_removes_only_new_snapshot(database, tmp_path, monkeypatch
     with pytest.raises(FileExistsError):
         sync.sync_bindings([row()], path, apply=True, rollback_out=snapshot)
     assert snapshot.read_bytes() == b"existing"
+
+
+@pytest.mark.parametrize("uppercase_redundant_username", [False, True])
+def test_redundant_inactive_campus_user_is_ignored_without_mutation(database, uppercase_redundant_username):
+    path, engine = database
+    campus_username = campus_student_username("synthetic", "test-id")
+    redundant_username = campus_username.upper() if uppercase_redundant_username else campus_username
+    promotion_year = effective_promotion_year()
+    with Session(engine) as db, db.begin():
+        room = Classroom(grade=3, name="1班")
+        db.add(room)
+        db.flush()
+        bound_user = User(
+            username="existing-001",
+            student_no="001",
+            full_name="合成学生",
+            role=UserRole.STUDENT,
+            password_hash="inert-bound",
+            grade=3,
+            last_grade_promotion_year=promotion_year,
+            classroom=room,
+            is_active=True,
+        )
+        redundant_user = User(
+            username=redundant_username,
+            full_name="冗余旧号",
+            role=UserRole.STUDENT,
+            password_hash="inert-redundant",
+            grade=None,
+            classroom_id=None,
+            is_active=False,
+        )
+        db.add_all([bound_user, redundant_user])
+        db.flush()
+        db.add(CampusIdentity(school_id="synthetic", external_id="test-id", number="001", user_id=bound_user.id))
+        db.add(CampusRosterStudent(school_id="synthetic", number="001", full_name="合成学生", classroom=room))
+        bound_id = bound_user.id
+        redundant_id = redundant_user.id
+
+    report = sync.sync_bindings([row(grade_level=3, class_name="高三1班")], path, apply=True)
+    assert report[3]["conflicts"] == 0
+    assert report[3]["skipped"] == 1
+    assert all(report[3][k] == 0 for k in sync.COUNTS if k != "skipped")
+    with Session(engine) as db:
+        kept_redundant = db.get(User, redundant_id)
+        assert kept_redundant is not None
+        assert kept_redundant.username == redundant_username
+        assert kept_redundant.full_name == "冗余旧号"
+        assert kept_redundant.password_hash == "inert-redundant"
+        assert kept_redundant.is_active is False
+        assert kept_redundant.grade is None
+        assert kept_redundant.classroom_id is None
+        identities = db.scalars(select(CampusIdentity)).all()
+        assert len(identities) == 1 and identities[0].user_id == bound_id
+
+
+@pytest.mark.parametrize("case", [
+    "extra_active",
+    "extra_has_identity",
+    "extra_has_grade",
+    "extra_has_classroom",
+    "extra_wrong_username",
+    "bound_inactive",
+    "bound_not_student",
+    "binding_external_none",
+    "binding_external_mismatch",
+    "third_conflicting_user",
+    "downstream_roster_mismatch",
+])
+def test_redundant_user_ambiguity_fails_closed_and_rolls_back(database, tmp_path, case):
+    path, engine = database
+    campus_username = campus_student_username("synthetic", "test-id")
+    promotion_year = effective_promotion_year()
+    with Session(engine) as db, db.begin():
+        room = Classroom(grade=3, name="1班")
+        db.add(room)
+        db.flush()
+        bound_user = User(
+            username="existing-001",
+            student_no="001",
+            full_name="合成学生",
+            role=UserRole.TEACHER if case == "bound_not_student" else UserRole.STUDENT,
+            password_hash="inert-bound",
+            grade=3,
+            last_grade_promotion_year=promotion_year,
+            classroom=room,
+            is_active=(case != "bound_inactive"),
+        )
+        redundant_user = User(
+            username="001" if case == "extra_wrong_username" else campus_username,
+            full_name="冗余旧号",
+            role=UserRole.STUDENT,
+            password_hash="inert-redundant",
+            grade=3 if case == "extra_has_grade" else None,
+            classroom_id=room.id if case == "extra_has_classroom" else None,
+            is_active=(case == "extra_active"),
+        )
+        db.add_all([bound_user, redundant_user])
+        db.flush()
+        if case == "third_conflicting_user":
+            db.add(User(
+                username="001",
+                full_name="第三方冲突号",
+                role=UserRole.STUDENT,
+                password_hash="inert-third",
+                is_active=True,
+            ))
+        binding_external = (
+            None if case == "binding_external_none"
+            else "other-external-id" if case == "binding_external_mismatch"
+            else "test-id"
+        )
+        db.add(CampusIdentity(
+            school_id="synthetic",
+            external_id=binding_external,
+            number="001",
+            user_id=bound_user.id,
+        ))
+        if case == "extra_has_identity":
+            db.add(CampusIdentity(
+                school_id="other-school",
+                external_id="unrelated-ext",
+                number="888",
+                user_id=redundant_user.id,
+            ))
+        db.add(CampusRosterStudent(
+            school_id="synthetic",
+            number="001",
+            full_name="名册姓名不匹配" if case == "downstream_roster_mismatch" else "合成学生",
+            classroom=room,
+        ))
+
+    before = path.read_bytes()
+    backup = tmp_path / "blocked.sqlite"
+    report = sync.sync_bindings([
+        row(number="002", external_id="valid-other", name="合成乙", grade_level=1, class_name="1班"),
+        row(grade_level=3, class_name="高三1班"),
+    ], path, apply=True, rollback_out=backup)
+    assert report[3]["conflicts"] == 1
+    assert report[3]["skipped"] == 0
+    assert not backup.exists()
+    assert path.read_bytes() == before

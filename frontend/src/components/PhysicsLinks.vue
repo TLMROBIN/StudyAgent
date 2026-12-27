@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { onMounted, ref } from 'vue'
+import CampusTrialNotice from './CampusTrialNotice.vue'
 import { link, openResource } from '../utils/integration'
 
 const props = defineProps<{ conversation: number; message: number; scroll: () => number }>()
@@ -49,6 +50,7 @@ async function preference() {
       {{ expanded ? '收起' : '展开' }}
     </button>
     <template v-if="expanded">
+      <CampusTrialNotice compact />
       <button v-for="q in questions" :key="q.question_id" @click="choose(q)">
         {{ q.child_label }} {{ q.preview }}
       </button>

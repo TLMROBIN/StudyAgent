@@ -6,6 +6,8 @@ import { useRoute, useRouter } from 'vue-router'
 import { rememberConversation, recalledConversation } from '../utils/chatSession'
 
 import PhysicsLinks from '../components/PhysicsLinks.vue'
+import CampusTrialNotice from '../components/CampusTrialNotice.vue'
+import { shouldShowCampusInteropNotice } from '../utils/campusTrialNotice'
 import { link, contextETag, leaveEntry, initialChat, restorePosition, returnLink } from '../utils/integration'
 import { observeHints } from '../utils/hintVisibility'
 import FormulaEditor from '../components/FormulaEditor.vue'
@@ -138,6 +140,13 @@ const messages = ref<ChatMessageRead[]>([])
 const material = ref<any>(null)
 const pictures = ref<string[]>([])
 const contextUnavailable = ref(false)
+const showCampusTrialNotice = computed(() =>
+  shouldShowCampusInteropNotice({
+    returnLink: returnLink.value,
+    hasMaterial: Boolean(material.value),
+    contextUnavailable: contextUnavailable.value,
+  }),
+)
 let reading = 0
 let stopObserving: (() => void) | undefined
 const scrollPosition = () => chatStreamRef.value?.scrollTop || 0
@@ -3149,6 +3158,7 @@ onMounted(async () => {
         aria-relevant="additions"
         :aria-busy="sending"
       >
+        <CampusTrialNotice v-if="showCampusTrialNotice" />
         <section v-if="contextUnavailable" class="campus-material">原资源暂时不可用，请刷新重试或开启新会话。</section>
         <section v-else-if="material" class="campus-material">
           <template v-if="material.kind === 'question'">

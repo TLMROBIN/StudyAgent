@@ -4948,3 +4948,100 @@ html[data-short-viewport="true"] .student-feedback-page .feedback-form {
 html[data-short-viewport="true"] .student-feedback-page textarea {
   min-height: 84px;
 }
+
+/* Campus cross-system trial notice: Ponytail lite, Chrome 80 compatible, high contrast on light/dark surfaces. */
+.campus-trial-notice {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: flex-start;
+  flex-wrap: nowrap;
+  width: 100%;
+  max-width: 54rem;
+  margin: 0 auto 4px;
+  padding: 8px 12px;
+  border: 1px solid #bfd7d3;
+  border-radius: 10px;
+  background: #f2f8f7;
+  color: var(--ink, #202a26);
+  font-size: 12.5px;
+  line-height: 1.5;
+  box-sizing: border-box;
+}
+
+.campus-trial-notice--compact {
+  max-width: 100%;
+  margin: 8px 0 4px;
+  padding: 6px 10px;
+  border-radius: 8px;
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.campus-trial-notice__badge {
+  flex: 0 0 auto;
+  display: inline-block;
+  margin: 1px 8px 0 0;
+  padding: 1px 8px;
+  border: 1px solid #96c2bc;
+  border-radius: 999px;
+  background: var(--study-surface, #ffffff);
+  color: var(--brand, #0f766e);
+  font-size: 11.5px;
+  font-weight: 700;
+  line-height: 1.45;
+  white-space: nowrap;
+}
+
+.campus-trial-notice__text {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow-wrap: break-word;
+  overflow-wrap: anywhere;
+}
+
+.campus-trial-notice--dark,
+.dark .campus-trial-notice,
+[data-theme="dark"] .campus-trial-notice {
+  border-color: #355a56;
+  background: #172927;
+  color: #e4f2f0;
+}
+
+.campus-trial-notice--dark .campus-trial-notice__badge,
+.dark .campus-trial-notice .campus-trial-notice__badge,
+[data-theme="dark"] .campus-trial-notice .campus-trial-notice__badge {
+  border-color: #4f8a83;
+  background: #203c39;
+  color: #a9e8df;
+}
+
+@media (max-width: 640px) {
+  .campus-trial-notice {
+    margin-bottom: 4px;
+    padding: 6px 10px;
+    font-size: 12px;
+  }
+
+  .campus-trial-notice__badge {
+    margin-right: 6px;
+    padding: 1px 6px;
+    font-size: 11px;
+  }
+}
+
+html[data-short-viewport="true"] .campus-trial-notice,
+html[data-tight-viewport="true"] .campus-trial-notice {
+  margin-bottom: 2px;
+  padding: 5px 8px;
+  font-size: 11.5px;
+  line-height: 1.4;
+}
+
+@media (forced-colors: active) {
+  .campus-trial-notice,
+  .campus-trial-notice__badge {
+    border-color: CanvasText;
+    background: Canvas;
+    color: CanvasText;
+  }
+}
