@@ -103,14 +103,13 @@ KEY_TABLES = {
 def alembic_ctx(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     """返回 (alembic Config, sqlite 文件路径)，并把 env.py 的 DB URL 指向临时库。"""
 
+    from backend.config import get_settings
+
     db_path = tmp_path / "migration_test.db"
-    monkeypatch.setenv("DATABASE_URL", f"sqlite:///{db_path}")
-
-    # env.py 里 settings = get_settings() 是 lru_cache 的，必须清缓存才能
-    # 让本测试的 DATABASE_URL 生效（跨用例复用同一进程时尤其重要）。
-    import backend.config as backend_config
-
-    backend_config.get_settings.cache_clear()
+    url = f"sqlite:///{db_path}"
+    # Keep the shared Settings instance seen by the app's long-lived OIDC service.
+    monkeypatch.setattr(get_settings(), "database_url", url)
+    monkeypatch.setenv("DATABASE_URL", url)
 
     cfg = Config(str(ALEMBIC_INI))
     # ini 里 script_location 是相对 cwd 的相对路径，这里改成绝对路径，
@@ -120,9 +119,7 @@ def alembic_ctx(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     # the application's loggers for later tests in this pytest process.
     cfg.config_file_name = None
 
-    yield cfg, db_path
-
-    backend_config.get_settings.cache_clear()
+    return cfg, db_path
 
 
 def _script(cfg: Config) -> ScriptDirectory:
@@ -366,6 +363,10 @@ def test_upgrade_downgrade_upgrade(alembic_ctx) -> None:
     with engine.begin() as connection:
         connection.execute(text("INSERT INTO llm_provider_configs (id,name,base_url,api_key,model,is_active,is_fallback) VALUES (1,'synthetic','https://example.invalid',:key,'synthetic',1,0)"), {"key": encrypt_secret(secret)})
 
+    command.downgrade(cfg, "-1")
+    assert _current_revision(db_path) == "20261227_0035_qp"
+    assert "chat_teach_back_state" not in _table_names(db_path)
+    assert "chat_teach_back_turn" not in _table_names(db_path)
     command.downgrade(cfg, "20261221_0032")
     assert _current_revision(db_path) == "20261221_0032"
     assert not {"question_profile_preferences", "question_profile_evidence", "question_profile_feedback"} & _table_names(db_path)
@@ -375,6 +376,9 @@ def test_upgrade_downgrade_upgrade(alembic_ctx) -> None:
     assert "ix_qp_student_subject_source" in {
         index["name"] for index in inspect(engine).get_indexes("question_profile_evidence")
     }
+    command.upgrade(cfg, "head")
+    assert _current_revision(db_path) == "20261226_0033"
+    assert {"chat_teach_back_state", "chat_teach_back_turn"} <= _table_names(db_path)
     command.downgrade(cfg, "20261216_0031")
     assert _current_revision(db_path) == "20261216_0031"
     assert "archived_at" not in _column_names(db_path, "llm_model_configs")
@@ -407,6 +411,7 @@ def test_upgrade_downgrade_upgrade(alembic_ctx) -> None:
 
     command.upgrade(cfg, "head")
     assert _current_revision(db_path) == head
+    assert {"chat_teach_back_state", "chat_teach_back_turn"} <= _table_names(db_path)
     assert "campus_roster_teachers" in _table_names(db_path)
     assert "classroom_id" in _column_names(db_path, "campus_roster_students")
     assert "user_notice_accepted_version" in _column_names(db_path, "users")
@@ -426,4 +431,27 @@ def test_upgrade_downgrade_upgrade(alembic_ctx) -> None:
         cipher = connection.scalar(text("SELECT api_key FROM llm_provider_configs WHERE id=1"))
         assert cipher.startswith(PREFIX)
         assert decrypt_secret(cipher) == secret
+    engine.dispose()
+
+
+def test_teach_back_head_accepts_runtime_created_tables_and_preserves_old_rows(alembic_ctx):
+    from backend.models.teach_back import TeachBackState, TeachBackTurn
+
+    cfg, db_path = alembic_ctx
+    _stepwise_upgrade_to_head(cfg)
+    command.downgrade(cfg, "20261221_0032")
+    engine = create_engine(f"sqlite:///{db_path}")
+    with engine.begin() as conn:
+        TeachBackState.__table__.create(conn)
+        TeachBackTurn.__table__.create(conn)
+        conn.execute(text("INSERT INTO chat_teach_back_state "
+                          "(conversation_id, version, mode, probe_count) VALUES (10, 4, 'ordinary', 0)"))
+    command.upgrade(cfg, "head")
+    with engine.connect() as conn:
+        assert conn.scalar(text("SELECT version FROM chat_teach_back_state WHERE conversation_id=10")) == 4
+    command.downgrade(cfg, "20261221_0032")
+    assert {"chat_request_attempts", "llm_usage_events", "messages"} <= _table_names(db_path)
+    assert not ({"chat_teach_back_state", "chat_teach_back_turn"} & _table_names(db_path))
+    command.upgrade(cfg, "head")
+    assert _current_revision(db_path) == "20261226_0033"
     engine.dispose()

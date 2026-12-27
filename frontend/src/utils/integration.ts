@@ -26,6 +26,7 @@ import {
 } from './authSession'
 import { frames, saveFrames, idPattern, newId, withNavigation, leaveChat, planChatLanding } from './navigation'
 import { api as sessionApi } from './api'
+import { clearAllTeachBackStorage } from './teachBack'
 
 const api = import.meta.env.BASE_URL + 'api'
 const root = '/studyagent/student'
@@ -354,7 +355,10 @@ export function installIsolation() {
     const first = !boundaryCrossed
     boundaryCrossed = true
     ++revision
-    if (first) stop()
+    if (first) {
+      stop()
+      clearAllTeachBackStorage()
+    }
     saveFrames([])
     returnLink.value = ''
     returnNav = null

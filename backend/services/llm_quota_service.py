@@ -15,6 +15,18 @@ from backend.services.metrics_service import llm_quota_denied_total, llm_quota_r
 from backend.services.store_service import BaseStore, QuotaCounterKey, store
 
 
+def valid_request_limit(limit: int | None) -> bool:
+    # Redis Lua compares counters as exact integers within this range.
+    return type(limit) is int and 0 < limit < 2**53
+
+
+def valid_provider_request_limits(policy: LLMQuotaPolicy | None) -> bool:
+    return policy is not None and all(
+        limit is None or valid_request_limit(limit)
+        for limit in (policy.provider_rolling_5h_request_limit, policy.provider_weekly_request_limit)
+    )
+
+
 @dataclass
 class QuotaReservation:
     allowed: Literal[True]

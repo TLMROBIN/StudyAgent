@@ -50,6 +50,7 @@ declare module 'vue' {
     RouterLink: typeof import('vue-router')['RouterLink']
     RouterView: typeof import('vue-router')['RouterView']
     SubjectAvailabilityPanel: typeof import('./src/components/SubjectAvailabilityPanel.vue')['default']
+    TeachBackPanel: typeof import('./src/components/TeachBackPanel.vue')['default']
     UserNoticeModal: typeof import('./src/components/UserNoticeModal.vue')['default']
   }
   export interface GlobalDirectives {
