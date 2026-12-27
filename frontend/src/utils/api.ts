@@ -10,6 +10,41 @@ import {
   generation,
   requireGeneration,
 } from './authSession'
+import {
+  isValidQuestionInputOrigin,
+  normalizeFeedbackRating,
+  normalizeObservationUnit,
+  resolveRevisionTag,
+  sanitizeAdminQuestionProfileSummary,
+  serializeQuestionInputOrigin,
+  type AdminQuestionProfileObservation,
+  type AdminQuestionProfileSummary,
+  type QuestionInputOrigin,
+  type QuestionProfileCorrectionPayload,
+  type QuestionProfileEvidenceItem,
+  type QuestionProfileEvidencePage,
+  type QuestionProfileFeedbackPayload,
+  type QuestionProfileFeedbackRating,
+  type QuestionProfileFeedbackResult,
+  type QuestionProfilePreferences,
+  type QuestionProfilePreferencesUpdatePayload,
+  type QuestionProfileSummary,
+} from './questionProfile'
+
+export type {
+  AdminQuestionProfileObservation,
+  AdminQuestionProfileSummary,
+  QuestionInputOrigin,
+  QuestionProfileCorrectionPayload,
+  QuestionProfileEvidenceItem,
+  QuestionProfileEvidencePage,
+  QuestionProfileFeedbackPayload,
+  QuestionProfileFeedbackRating,
+  QuestionProfileFeedbackResult,
+  QuestionProfilePreferences,
+  QuestionProfilePreferencesUpdatePayload,
+  QuestionProfileSummary,
+} from './questionProfile'
 
 declare module 'axios' {
   interface AxiosRequestConfig<D = any> {
@@ -124,6 +159,7 @@ export interface StreamChatRequest {
   deep_reasoning?: boolean
   role_id?: number | null
   image?: File | null
+  question_input_origin?: QuestionInputOrigin | null
 }
 
 export interface ChatModelOption {
@@ -1032,6 +1068,10 @@ function buildStreamChatFormData(payload: StreamChatRequest): FormData {
     formData.append('image', payload.image)
   }
 
+  if (isValidQuestionInputOrigin(payload.question_input_origin)) {
+    formData.append('question_input_origin', serializeQuestionInputOrigin(payload.question_input_origin))
+  }
+
   return formData
 }
 
@@ -1141,4 +1181,271 @@ export async function praiseStudent(studentId: number, content: string): Promise
     content,
   })
   return data
+}
+
+function readHeaderEtag(headers: unknown): string | null {
+  if (!headers || typeof headers !== 'object') return null
+  const record = headers as Record<string, unknown>
+  const value = record.etag ?? record.ETag
+  return typeof value === 'string' && value.trim() ? value.trim() : null
+}
+
+export async function fetchQuestionProfilePreferences(signal?: AbortSignal): Promise<QuestionProfilePreferences> {
+  const response = await api.get<QuestionProfilePreferences>('/question-profile/me/preferences', {
+    signal,
+    headers: { 'Cache-Control': 'no-store' },
+  })
+  const headerEtag = readHeaderEtag(response.headers)
+  return {
+    ...response.data,
+    ai_enabled: Boolean(response.data.ai_enabled),
+    etag: headerEtag || resolveRevisionTag(response.data.etag, response.data.revision),
+  }
+}
+
+export async function updateQuestionProfilePreferences(
+  payload: QuestionProfilePreferencesUpdatePayload,
+  ifMatch: string,
+): Promise<QuestionProfilePreferences> {
+  const tag = ifMatch.trim()
+  if (!tag) {
+    throw new Error('缺少偏好修订版本，请刷新后重试')
+  }
+  const response = await api.put<QuestionProfilePreferences>('/question-profile/me/preferences', payload, {
+    headers: {
+      'If-Match': tag,
+      'Cache-Control': 'no-store',
+    },
+  })
+  const headerEtag = readHeaderEtag(response.headers)
+  return {
+    ...response.data,
+    ai_enabled: Boolean(response.data.ai_enabled),
+    etag: headerEtag || resolveRevisionTag(response.data.etag, response.data.revision),
+  }
+}
+
+export async function fetchQuestionProfileSummary(
+  subject: string,
+  signal?: AbortSignal,
+): Promise<QuestionProfileSummary> {
+  const trimmed = subject.trim()
+  if (!trimmed) {
+    throw new Error('查询提问记录摘要必须指定学科')
+  }
+  const { data } = await api.get<QuestionProfileSummary>('/question-profile/me', {
+    signal,
+    params: { subject: trimmed },
+    headers: { 'Cache-Control': 'no-store' },
+  })
+  return {
+    ...data,
+    distinct_conversations: typeof data.distinct_conversations === 'number' && Number.isFinite(data.distinct_conversations)
+      ? Math.max(0, Math.trunc(data.distinct_conversations))
+      : 0,
+    known_conversations: typeof data.known_conversations === 'number' && Number.isFinite(data.known_conversations)
+      ? Math.max(0, Math.trunc(data.known_conversations))
+      : 0,
+    observations: (data.observations || []).map((obs) => {
+      const unit = normalizeObservationUnit(obs.unit)
+      const feedbackRevision = typeof obs.feedback_revision === 'number'
+        && Number.isInteger(obs.feedback_revision)
+        && obs.feedback_revision >= 0
+        ? obs.feedback_revision
+        : 0
+      return {
+        ...obs,
+        ...(typeof obs.observation_id === 'string' && obs.observation_id.trim()
+          ? { observation_id: obs.observation_id.trim() }
+          : {}),
+        ...(unit ? { unit } : {}),
+        rating: normalizeFeedbackRating(obs.rating),
+        feedback_revision: feedbackRevision,
+      }
+    }),
+  }
+}
+
+export async function submitQuestionProfileFeedback(
+  payload: QuestionProfileFeedbackPayload,
+  options: { ifMatchRevision?: number; signal?: AbortSignal } = {},
+): Promise<QuestionProfileFeedbackResult> {
+  const subject = payload.subject.trim()
+  const observationId = payload.observation_id.trim()
+  if (!subject) {
+    throw new Error('提交画像反馈必须指定学科')
+  }
+  if (!observationId) {
+    throw new Error('缺少画像观察标识，请刷新后重试')
+  }
+  if (payload.rating !== 'accurate' && payload.rating !== 'inaccurate' && payload.rating !== null) {
+    throw new Error('无效的画像反馈取值')
+  }
+  const prevRevision = typeof options.ifMatchRevision === 'number'
+    && Number.isInteger(options.ifMatchRevision)
+    && options.ifMatchRevision >= 0
+    ? options.ifMatchRevision
+    : 0
+  const { data } = await api.put<Partial<QuestionProfileFeedbackResult>>(
+    '/question-profile/me/feedback',
+    {
+      subject,
+      observation_id: observationId,
+      rating: payload.rating,
+    },
+    {
+      signal: options.signal,
+      headers: {
+        'If-Match': String(prevRevision),
+        'Cache-Control': 'no-store',
+      },
+    },
+  )
+  const nextRevision = typeof data.feedback_revision === 'number'
+    && Number.isInteger(data.feedback_revision)
+    && data.feedback_revision >= 0
+    ? data.feedback_revision
+    : prevRevision + 1
+  return {
+    observation_id: typeof data.observation_id === 'string' && data.observation_id.trim()
+      ? data.observation_id.trim()
+      : observationId,
+    rating: normalizeFeedbackRating(data.rating),
+    feedback_revision: nextRevision,
+  }
+}
+
+export async function fetchAdminStudentQuestionProfileSummary(
+  studentId: number,
+  subject: string,
+  signal?: AbortSignal,
+): Promise<AdminQuestionProfileSummary> {
+  if (!Number.isSafeInteger(studentId) || studentId <= 0) {
+    throw new Error('无效的学生标识')
+  }
+  const trimmed = subject.trim()
+  if (!trimmed) {
+    throw new Error('查询学生提问画像必须指定学科')
+  }
+  const { data } = await api.get<unknown>(`/question-profile/admin/students/${studentId}`, {
+    signal,
+    params: { subject: trimmed },
+    headers: { 'Cache-Control': 'no-store' },
+  })
+  return sanitizeAdminQuestionProfileSummary(data)
+}
+
+export async function fetchQuestionProfileEvidence(
+  subject: string,
+  options: { cursor?: string | null; limit?: number; signal?: AbortSignal } = {},
+): Promise<QuestionProfileEvidencePage> {
+  const trimmed = subject.trim()
+  if (!trimmed) {
+    throw new Error('查询提问证据必须指定学科')
+  }
+  const limit = Math.min(30, Math.max(1, options.limit ?? 10))
+  const params: Record<string, string | number> = { subject: trimmed, limit }
+  if (options.cursor) params.cursor = options.cursor
+  const { data } = await api.get<QuestionProfileEvidencePage>('/question-profile/me/evidence', {
+    signal: options.signal,
+    params,
+    headers: { 'Cache-Control': 'no-store' },
+  })
+  return {
+    items: (data.items || []).map((item) => ({
+      ...item,
+      etag: resolveRevisionTag(item.etag, item.revision),
+    })),
+    next_cursor: typeof data.next_cursor === 'string' && data.next_cursor.trim()
+      ? data.next_cursor.trim()
+      : null,
+  }
+}
+
+export async function patchQuestionProfileEvidence(
+  evidenceId: number,
+  payload: QuestionProfileCorrectionPayload,
+  ifMatch: string,
+): Promise<QuestionProfileEvidenceItem> {
+  const tag = ifMatch.trim()
+  if (!tag) {
+    throw new Error('缺少证据修订版本，请刷新后重试')
+  }
+  const body = payload.action === 'correct'
+    ? { action: 'correct', reason_code: payload.reason_code }
+    : { action: 'undo_correction' }
+  const response = await api.patch<QuestionProfileEvidenceItem>(
+    `/question-profile/me/evidence/${evidenceId}`,
+    body,
+    {
+      headers: {
+        'If-Match': tag,
+        'Cache-Control': 'no-store',
+      },
+    },
+  )
+  const headerEtag = readHeaderEtag(response.headers)
+  return {
+    ...response.data,
+    etag: headerEtag || resolveRevisionTag(response.data.etag, response.data.revision),
+  }
+}
+
+export async function deleteQuestionProfileEvidenceItem(
+  evidenceId: number,
+  ifMatch: string,
+): Promise<void> {
+  const tag = ifMatch.trim()
+  if (!tag) {
+    throw new Error('删除单条记录需要当前修订版本，请刷新后重试')
+  }
+  await api.delete(`/question-profile/me/evidence/${evidenceId}`, {
+    headers: {
+      'If-Match': tag,
+      'Cache-Control': 'no-store',
+    },
+  })
+}
+
+export async function deleteQuestionProfileSubjectEvidence(
+  subject: string,
+  ifMatch: string,
+): Promise<string | null> {
+  const trimmed = subject.trim()
+  if (!trimmed) {
+    throw new Error('按学科删除必须指定有效学科，不能省略学科参数')
+  }
+  const tag = ifMatch.trim()
+  if (!tag) {
+    throw new Error('按学科删除需要当前偏好修订版本，请刷新后重试')
+  }
+  const response = await api.delete('/question-profile/me/evidence', {
+    params: { subject: trimmed },
+    headers: {
+      'If-Match': tag,
+      'Cache-Control': 'no-store',
+    },
+  })
+  return readHeaderEtag(response.headers)
+}
+
+export async function deleteAllQuestionProfileEvidence(
+  ifMatch: string,
+  generationValue: number,
+): Promise<string | null> {
+  const tag = ifMatch.trim()
+  if (!tag) {
+    throw new Error('全部删除需要当前偏好修订版本，请刷新后重试')
+  }
+  if (!Number.isInteger(generationValue) || generationValue < 0) {
+    throw new Error('全部删除需要有效的授权世代')
+  }
+  const response = await api.delete('/question-profile/me/evidence', {
+    params: { scope: 'all', generation: generationValue },
+    headers: {
+      'If-Match': tag,
+      'Cache-Control': 'no-store',
+    },
+  })
+  return readHeaderEtag(response.headers)
 }

@@ -5150,3 +5150,277 @@ def test_explicit_chat_model_routes_and_settles_without_cross_model_fallback(mon
         assert len(calls) == len(ledger("default-interrupted-after-output")) == 1
     finally:
         asyncio.run(service.aclose())
+
+
+def test_question_profile_only_offers_formal_ordinary_completion_and_never_replay(monkeypatch):
+    from backend.services import question_profile_collector as profile_worker, question_profile_service as profiles
+    from backend.models.question_profile import QuestionProfilePreference
+
+    session_factory = _build_session_factory()
+    current_user = _create_student(session_factory)
+    with session_factory.begin() as db:
+        timestamp = profiles.now_utc()
+        profiles.record_config(db, profiles.PilotConfig(
+            enabled=True, student_ids=[current_user.id], revision=1, changed_at=timestamp,
+        ), current_user.id)
+        db.add(QuestionProfilePreference(
+            student_id=current_user.id, record_enabled=True, generation=1, revision=1,
+            record_since=timestamp, notice_version=profiles.NOTICE_VERSION,
+        ))
+    collector = profile_worker.QuestionProfileCollector(session_factory)
+    collector.snapshot, collector.pilot_size = collector.refresh()
+    real_offer = collector.offer
+    offers = []
+    calls = []
+    unsafe = False
+
+    def checked_offer(**kwargs):
+        with session_factory() as db:
+            question = db.get(Message, kwargs["user_message_id"])
+            reply = db.get(Message, kwargs["assistant_message_id"])
+            assert question.delivery_status == reply.delivery_status == "completed"
+        offers.append(kwargs)
+        real_offer(**kwargs)
+
+    async def stream_response(messages, fallback_text):
+        calls.append(messages)
+        yield "最终答案是 A" if unsafe else "提示：先比较小球速度，再决定方向。"
+
+    async def topic(question, subject, **kwargs):
+        return chat_router.FilterDecision(True, "topic_verified", subject)
+
+    async def suggested_replies(**kwargs):
+        return ["速度方向为什么发生变化？"]
+
+    monkeypatch.setattr(collector, "offer", checked_offer)
+    monkeypatch.setattr(chat_router, "question_profile_collector", collector)
+    monkeypatch.setattr(chat_router, "_check_chat_question", topic)
+    monkeypatch.setattr(chat_router.llm_service, "stream_response", stream_response)
+    monkeypatch.setattr(chat_router.suggested_reply_service, "generate", suggested_replies)
+    monkeypatch.setattr(chat_router.rag_service, "retrieve", lambda *args, **kwargs: RetrievalResult(context="", chunks=[]))
+    monkeypatch.setattr(chat_router.question_cache_service, "is_cacheable", lambda **kwargs: False)
+    monkeypatch.setattr(chat_router.request_replay_service, "store_backend", MemoryStore())
+
+    client = _build_chat_test_client(session_factory, current_user)
+    base = {"subject": "物理", "message": "速度方向为什么发生变化？", "request_id": "qp-ordinary"}
+    first = client.post("/api/chat/stream", json=base)
+    assert first.status_code == 200 and "event: done" in first.text
+    conversation_id = _parse_sse(first.text)[0][1]["conversation_id"]
+    assert collector.queue.qsize() == 1
+    assert len(offers) == len(calls) == 1
+    assert profile_worker.register(session_factory, collector.queue.get_nowait())
+    job = profile_worker.claim(session_factory)
+    assert job is not None
+    assert profile_worker.finish(session_factory, job, {
+        "segments": [], "abstain_reason": "test_replay_bookkeeping",
+    }) == "abstained"
+
+    replay = client.post("/api/chat/stream", json=base)
+    resumed = client.get("/api/chat/stream/qp-ordinary")
+    assert replay.status_code == resumed.status_code == 200
+    assert "event: done" in replay.text and "event: done" in resumed.text
+    assert collector.queue.empty()
+    assert len(offers) == len(calls) == 1
+
+    source_id = offers[0]["assistant_message_id"]
+    tagged = {**base, "request_id": "qp-option", "conversation_id": conversation_id,
+              "question_input_origin": {"assistant_message_id": source_id, "option_index": 0}}
+    second = client.post("/api/chat/stream", json=tagged)
+    assert second.status_code == 200 and "event: done" in second.text
+    assert offers[-1]["origin"] == (source_id, 0)
+    assert profile_worker.register(session_factory, collector.queue.get_nowait())
+    job = profile_worker.claim(session_factory)
+    assert job.context.provenance == "assistant_option"
+    assert client.post("/api/chat/stream", json={**tagged, "question_input_origin": None}).status_code == 409
+
+    unsafe = True
+    rewritten = client.post("/api/chat/stream", json={**base, "request_id": "qp-safety"})
+    assert rewritten.status_code == 200 and "event: done" in rewritten.text
+    assert "最终答案是 A" not in rewritten.text
+    assert collector.queue.empty()
+    assert len(offers) == 2 and len(calls) == 3
+
+
+def test_question_profile_origin_multipart_validation_and_legacy_request_shape(monkeypatch):
+    async def inspect(payload, *_args, **_kwargs):
+        from fastapi.responses import JSONResponse
+        return JSONResponse({"origin": payload.question_input_origin.model_dump() if payload.question_input_origin else None})
+
+    session_factory = _build_session_factory()
+    client = _build_chat_test_client(session_factory, _create_student(session_factory))
+    monkeypatch.setattr(chat_router, "stream_chat", inspect)
+    source = {"assistant_message_id": 4, "option_index": 0}
+    assert client.post("/api/chat/stream", data={"subject": "物理", "question_input_origin": json.dumps(source)},
+                       files=[("image", ("synthetic.png", b"fixture", "image/png"))]).json() == {"origin": source}
+    for data in ("{", '{"assistant_message_id":4,"option_index":-1}', '{"assistant_message_id":"4","option_index":0}'):
+        assert client.post("/api/chat/stream", data={"subject": "物理", "question_input_origin": data}).status_code == 422
+    assert client.post("/api/chat/stream", json={"subject": "物理", "message": "旧请求"}).json() == {"origin": None}
+
+
+@pytest.fixture
+def paid_profile_chat(monkeypatch):
+    session_factory = _build_session_factory()
+    current_user = _create_student(session_factory)
+    monkeypatch.setattr(chat_router.llm_quota_service, "store", MemoryStore())
+    _create_request_count_model(session_factory, limit=2)
+    monkeypatch.setattr(chat_router.llm_service, "_session_factory", session_factory)
+    provider_calls = []
+
+    async def stream(*args, **kwargs):
+        provider_calls.append(1)
+        yield chat_router.LLMStreamEvent(type="chunk", content="先标出已知量，再核对方向。",
+                                         model_key="minimax-m27", provider_name="minimax")
+
+    async def topic(question, subject, **kwargs):
+        return chat_router.FilterDecision(True, "topic_verified", subject)
+
+    async def suggestions(**kwargs):
+        return []
+
+    monkeypatch.setattr(chat_router, "_stream_llm_events", stream)
+    monkeypatch.setattr(chat_router, "_check_chat_question", topic)
+    monkeypatch.setattr(chat_router, "_generate_suggested_replies", suggestions)
+    monkeypatch.setattr(chat_router.rag_service, "retrieve", lambda *args, **kwargs: RetrievalResult(context="", chunks=[]))
+    monkeypatch.setattr(chat_router.question_cache_service, "is_cacheable", lambda **kwargs: False)
+    monkeypatch.setattr(chat_router.request_replay_service, "store_backend", MemoryStore())
+    return session_factory, current_user, provider_calls
+
+
+@pytest.mark.parametrize("failure_point", ("admits", "offer"))
+def test_profile_hook_failure_keeps_successful_paid_sse_done_and_replay(monkeypatch, failure_point, paid_profile_chat):
+    session_factory, current_user, provider_calls = paid_profile_chat
+
+    def fail(*args, **kwargs):
+        raise RuntimeError("synthetic profile failure")
+
+    monkeypatch.setattr(chat_router.question_profile_collector, "admits", lambda *args: True)
+    monkeypatch.setattr(chat_router.question_profile_collector, failure_point, fail)
+    client = _build_chat_test_client(session_factory, current_user)
+    payload = {"subject": "物理", "message": "这个速度方向怎么判断？", "request_id": f"profile-{failure_point}",
+               "llm_model": "minimax-m27", "explicit_model": True}
+    response = client.post("/api/chat/stream", json=payload)
+    assert response.status_code == 200 and "event: done" in response.text and "event: error" not in response.text, response.text
+    assert "event: done" in client.post("/api/chat/stream", json=payload).text
+    assert "event: done" in client.get(f"/api/chat/stream/profile-{failure_point}").text
+    with session_factory() as db:
+        assert len(db.scalars(select(LLMUsageEvent)).all()) == 1
+        assert [row.delivery_status for row in db.scalars(select(Message).order_by(Message.id))] == ["completed", "completed"]
+    assert provider_calls == [1]
+
+
+def test_first_chat_turn_can_reach_profile_ai_once_without_a_second_charge(monkeypatch, paid_profile_chat):
+    from backend.models.question_profile import QuestionProfilePreference
+    from backend.services import question_profile_ai as ai, question_profile_collector as worker
+    from backend.services import question_profile_service as profiles
+
+    factory, student, calls = paid_profile_chat
+    start = profiles.now_utc()
+    with factory.begin() as db:
+        profiles.record_config(db, profiles.PilotConfig(
+            enabled=True, student_ids=[student.id], revision=1, changed_at=start,
+        ), student.id)
+        db.add(QuestionProfilePreference(
+            student_id=student.id, generation=1, revision=1, record_enabled=True, ai_enabled=True,
+            notice_version=profiles.NOTICE_VERSION, record_since=start,
+        ))
+    seen = []
+
+    async def classify(receive):
+        seen.append(receive())
+        return None
+
+    collector = worker.QuestionProfileCollector(
+        factory, help_goal_ai=ai.HelpGoalAI(start, worker._trial_permission, classify),
+    )
+    collector.snapshot, collector.pilot_size = collector.refresh()
+    monkeypatch.setattr(chat_router, "question_profile_collector", collector)
+    client = _build_chat_test_client(factory, student)
+    payload = {"subject": "物理", "message": "甲车碰撞后的速度数值我想现在就看到。", "request_id": "qp-actual-turn",
+               "llm_model": "minimax-m27", "explicit_model": True}
+    for _ in range(2):
+        assert "event: done" in client.post("/api/chat/stream", json=payload).text
+    assert calls == [1] and not seen and collector.queue.qsize() == 1
+    assert worker.register(factory, collector.queue.get_nowait())
+    asyncio.run(collector._process_job())
+    assert seen == [[{"role": "system", "content": ai.PROMPT}, {"role": "user", "content": payload["message"]}]]
+    with factory() as db:
+        assert len(db.scalars(select(LLMUsageEvent)).all()) == 1
+
+
+def test_verified_suggestion_origin_survives_only_qualified_failed_turn_and_retry(monkeypatch):
+    from backend.models.question_profile import QuestionProfilePreference
+    from backend.services import question_profile_collector as profile_worker, question_profile_service as profiles
+
+    factory = _build_session_factory()
+    student = _create_student(factory)
+    source_text = "速度方向为什么发生变化？"
+    with factory.begin() as db:
+        timestamp = profiles.now_utc()
+        profiles.record_config(db, profiles.PilotConfig(
+            enabled=True, subjects=["物理"], student_ids=[student.id], revision=1, changed_at=timestamp,
+        ), student.id)
+        db.add(QuestionProfilePreference(student_id=student.id, generation=1, revision=1, record_enabled=True,
+                                         record_since=timestamp, notice_version=profiles.NOTICE_VERSION))
+        identifiers = {}
+        for subject in ("物理", "语文"):
+            conv = Conversation(student_id=student.id, subject=subject)
+            db.add(conv)
+            db.flush()
+            db.add(Message(conversation_id=conv.id, role=MessageRole.USER, content="请看我刚才的问题。", turn_index=0))
+            tip = Message(conversation_id=conv.id, role=MessageRole.ASSISTANT, content="请观察方向。",
+                          turn_index=0, suggested_replies=[source_text])
+            db.add(tip)
+            db.flush()
+            identifiers[subject] = conv.id, tip.id
+    collector = profile_worker.QuestionProfileCollector(factory)
+    collector.snapshot, collector.pilot_size = collector.refresh()
+    blocked = True
+
+    async def stream(*args, **kwargs):
+        if blocked:
+            raise chat_router.LLMCallError(code="upstream_busy", rejected_before_output=True)
+        yield chat_router.LLMStreamEvent(type="chunk", content="先观察方向，再比较相邻状态。")
+
+    async def topic(question, subject, **kwargs):
+        return chat_router.FilterDecision(True, "topic_verified", subject)
+
+    async def suggestions(**kwargs):
+        return []
+
+    monkeypatch.setattr(chat_router, "question_profile_collector", collector)
+    monkeypatch.setattr(chat_router, "_stream_llm_events", stream)
+    monkeypatch.setattr(chat_router, "_check_chat_question", topic)
+    monkeypatch.setattr(chat_router, "_generate_suggested_replies", suggestions)
+    monkeypatch.setattr(chat_router.rag_service, "retrieve", lambda *args, **kwargs: RetrievalResult(context="", chunks=[]))
+    monkeypatch.setattr(chat_router.question_cache_service, "is_cacheable", lambda **kwargs: False)
+    monkeypatch.setattr(chat_router.request_replay_service, "store_backend", MemoryStore())
+    client = _build_chat_test_client(factory, student)
+
+    def send(subject, request_id):
+        convo, source = identifiers[subject]
+        return client.post("/api/chat/stream", json={
+            "subject": subject, "message": source_text, "conversation_id": convo, "request_id": request_id,
+            "question_input_origin": {"assistant_message_id": source, "option_index": 0},
+        })
+
+    assert "event: error" in send("语文", "outside-pilot-origin").text
+    assert chat_router.request_replay_service.store_backend.get(
+        f"chat_request:{student.id}:outside-pilot-origin:question_origin"
+    ) is None
+    assert (student.id, "outside-pilot-origin") not in collector._retry_origins
+    assert "event: error" in send("物理", "qualified-origin").text
+    assert (student.id, "qualified-origin") in collector._retry_origins
+    assert collector.queue.empty()
+
+    blocked = False
+    retry = client.post("/api/chat/stream/retry", json={
+        "subject": "物理", "message": source_text, "conversation_id": identifiers["物理"][0],
+        "request_id": "qualified-origin-retry", "retry_of": "qualified-origin",
+    })
+    assert "event: done" in retry.text, retry.text
+    assert not collector._retry_origins
+    pointer = collector.queue.get_nowait()
+    assert pointer.origin == (identifiers["物理"][1], 0)
+    assert profile_worker.register(factory, pointer)
+    job = profile_worker.claim(factory)
+    assert job.context.provenance == "assistant_option"

@@ -267,6 +267,12 @@ class ConversationArchiveListRead(BaseModel):
 CHAT_MESSAGE_MAX_LENGTH = 6000
 
 
+class QuestionInputOrigin(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    assistant_message_id: int = Field(strict=True, gt=0, le=2**63 - 1)
+    option_index: int = Field(strict=True, ge=0, le=31)
+
+
 class ChatRequest(BaseModel):
     subject: str = Field(max_length=16)
     message: str = Field(default="", max_length=CHAT_MESSAGE_MAX_LENGTH)
@@ -280,6 +286,7 @@ class ChatRequest(BaseModel):
     deep_reasoning: bool = False
     role_id: int | None = Field(default=None, gt=0)
     explicit_model: bool = False
+    question_input_origin: QuestionInputOrigin | None = None
 
 
 class ChatRetryCheck(BaseModel):

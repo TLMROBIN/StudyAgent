@@ -41,6 +41,7 @@ class RequestReplayService:
         deep_reasoning: bool = False,
         edit_message_id: int | None = None,
         explicit_model: bool = False,
+        question_input_origin: dict[str, int] | None = None,
     ) -> str:
         payload = {
             "subject": subject.strip(),
@@ -54,6 +55,8 @@ class RequestReplayService:
             payload["deep_reasoning"] = True
         if explicit_model:
             payload["explicit_model"] = True
+        if question_input_origin is not None:
+            payload["question_input_origin"] = question_input_origin
         if edit_message_id is not None:
             payload["edit_message_id"] = edit_message_id
         return sha256(json.dumps(payload, ensure_ascii=False, sort_keys=True).encode("utf-8")).hexdigest()

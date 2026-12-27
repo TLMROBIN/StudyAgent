@@ -88,6 +88,9 @@ KEY_TABLES = {
     "agent_role_revisions",
     "student_incentive_events",
     "student_incentive_profiles",
+    "question_profile_preferences",
+    "question_profile_feedback",
+    "question_profile_evidence",
 }
 
 
@@ -349,7 +352,6 @@ def test_upgrade_downgrade_upgrade(alembic_ctx) -> None:
 
     order, _ = _stepwise_upgrade_to_head(cfg)
     head = order[-1]
-    prev = order[-2]
 
     assert "archived_at" in _column_names(db_path, "llm_model_configs")
     assert "understanding_json" in _column_names(db_path, "chat_message_attachments")
@@ -364,8 +366,17 @@ def test_upgrade_downgrade_upgrade(alembic_ctx) -> None:
     with engine.begin() as connection:
         connection.execute(text("INSERT INTO llm_provider_configs (id,name,base_url,api_key,model,is_active,is_fallback) VALUES (1,'synthetic','https://example.invalid',:key,'synthetic',1,0)"), {"key": encrypt_secret(secret)})
 
-    command.downgrade(cfg, "-1")
-    assert _current_revision(db_path) == prev
+    command.downgrade(cfg, "20261221_0032")
+    assert _current_revision(db_path) == "20261221_0032"
+    assert not {"question_profile_preferences", "question_profile_evidence", "question_profile_feedback"} & _table_names(db_path)
+    assert "archived_at" in _column_names(db_path, "llm_model_configs")
+    command.upgrade(cfg, "20261227_0034_qp")
+    assert {"question_profile_preferences", "question_profile_evidence"} <= _table_names(db_path)
+    assert "ix_qp_student_subject_source" in {
+        index["name"] for index in inspect(engine).get_indexes("question_profile_evidence")
+    }
+    command.downgrade(cfg, "20261216_0031")
+    assert _current_revision(db_path) == "20261216_0031"
     assert "archived_at" not in _column_names(db_path, "llm_model_configs")
     assert "chat_request_attempts" in _table_names(db_path)
     assert "classroom_id" in _column_names(db_path, "campus_roster_students")

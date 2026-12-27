@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, inject, nextTick, onBeforeUnmount, onMounted, reactive, ref, shallowRef, watch } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
-import { useRouter } from 'vue-router'
+import { useRoute, useRouter } from 'vue-router'
 
 import { rememberConversation, recalledConversation } from '../utils/chatSession'
 
@@ -36,8 +36,10 @@ import {
   type IncentiveGrant,
   type IncentiveSummary,
   type NotificationItem,
+  type QuestionInputOrigin,
   type QuestionRecommendation,
 } from '../utils/api'
+import { isValidQuestionInputOrigin, parsePositiveIntQuery } from '../utils/questionProfile'
 import { forceLoginRedirect } from '../utils/navigation'
 import {
   createCroppedImageFile,
@@ -223,6 +225,19 @@ const noticesOpen = ref(false)
 const chatBanDialogVisible = ref(false)
 const chatBanDialogMessage = ref('')
 const router = useRouter()
+const route = useRoute()
+const profileReturnSubject = ref<string | null>(null)
+const locatedMessageId = ref<number | null>(null)
+let conversationNavigationTicket = 0
+let conversationLoadController: AbortController | null = null
+let locatingFromProfile = false
+
+function invalidateConversationNavigation() {
+  conversationNavigationTicket += 1
+  locatingFromProfile = false
+  conversationLoadController?.abort()
+  conversationLoadController = null
+}
 defineExpose({
   openHistory: () => { historyOpen.value = true },
   newQuestion: () => { if (!sending.value && !resolveSubmitting.value) startNewConversation() },
@@ -453,6 +468,7 @@ interface SubmittedDraft {
   imageMessageId: number | null
   userMessageId?: number
   resendAllowed?: boolean
+  questionInputOrigin?: QuestionInputOrigin | null
 }
 const submittedDraft = shallowRef<SubmittedDraft | null>(null)
 const retryMessageId = ref<number | null>(null)
@@ -615,6 +631,10 @@ function persistDraft(value: string) {
   if (hydratingDraft || !draftStorageAvailable()) {
     return
   }
+  // User typing in the composer cancels any in-flight profile locate navigation so the draft is preserved.
+  if (locatingFromProfile && value.trim()) {
+    invalidateConversationNavigation()
+  }
   const storageKey = activeDraftStorageKey.value || buildDraftStorageKey()
   activeDraftStorageKey.value = storageKey
   if (value.trim()) {
@@ -654,7 +674,12 @@ function restoreDraftSubmission(storageKey: string) {
     if (typeof stored?.requestId === 'string' && stored.requestId.length > 0
       && stored.requestId.length <= 64 && typeof stored.text === 'string'
       && (stored.imageMessageId === null || (Number.isInteger(stored.imageMessageId) && stored.imageMessageId >= 0))) {
-      draft = stored
+      draft = {
+        ...stored,
+        questionInputOrigin: isValidQuestionInputOrigin(stored.questionInputOrigin)
+          ? stored.questionInputOrigin
+          : null,
+      }
     }
   } catch { /* Older or invalid storage. */ }
   submittedDraft.value = draft
@@ -682,6 +707,9 @@ function rememberDraftSubmission(storageKey: string, pending: PendingChat, resen
     imageMessageId: pending.hadImage ? pending.userMessageId ?? 0 : null,
     userMessageId: pending.userMessageId,
     resendAllowed,
+    questionInputOrigin: isValidQuestionInputOrigin(pending.questionInputOrigin)
+      ? pending.questionInputOrigin
+      : null,
   }
   retryMessageId.value = null
   submittedDraft.value = draft
@@ -1045,10 +1073,28 @@ async function refreshChatModelStatuses() {
   }
 }
 
-async function openConversation(id: number): Promise<boolean> {
+async function openConversation(
+  id: number,
+  options: { fromProfileLocate?: boolean; silentError?: boolean } = {},
+): Promise<boolean> {
+  const ticket = ++conversationNavigationTicket
+  conversationLoadController?.abort()
+  const controller = new AbortController()
+  conversationLoadController = controller
+  locatingFromProfile = Boolean(options.fromProfileLocate)
   followLatest.value = true
+  locatedMessageId.value = null
   try {
-    const { data } = await api.get<ChatConversationRead>(`/chat/history/${id}`)
+    const { data } = await api.get<ChatConversationRead>(`/chat/history/${id}`, {
+      signal: controller.signal,
+    })
+    if (ticket !== conversationNavigationTicket || controller.signal.aborted) {
+      return false
+    }
+    if (options.fromProfileLocate && (sending.value || form.message.trim())) {
+      ElMessage.info('已保留你当前的草稿或正在进行的答疑，未覆盖为历史定位对话。')
+      return false
+    }
     resetMaterial()
     if (initialChat && initialChat !== id) leaveEntry()
     stoppedQuestion.value = null
@@ -1075,17 +1121,32 @@ async function openConversation(id: number): Promise<boolean> {
       agent_role_snapshot: item.agent_role_snapshot || null,
     }))
     if (data.has_integration_context && data.subject === '物理') await loadMaterial(id)
+    if (ticket !== conversationNavigationTicket) return false
     loadDraftForCurrentContext()
     await loadAgentRoles(data.subject)
+    if (ticket !== conversationNavigationTicket) return false
     await preloadMessageAttachments(messages.value)
+    if (ticket !== conversationNavigationTicket) return false
     resetRecommendations()
     historyOpen.value = false
     queueScrollToBottom()
     return true
   } catch (error) {
+    if (ticket !== conversationNavigationTicket || controller.signal.aborted) {
+      return false
+    }
     console.error(error)
-    ElMessage.error('这条学习记录暂时无法打开，请刷新记录后重试。')
+    if (!options.silentError) {
+      ElMessage.error('这条学习记录暂时无法打开，请刷新记录后重试。')
+    }
     return false
+  } finally {
+    if (conversationLoadController === controller) {
+      conversationLoadController = null
+    }
+    if (ticket === conversationNavigationTicket) {
+      locatingFromProfile = false
+    }
   }
 }
 
@@ -1183,7 +1244,10 @@ function startNewConversation(options: { subject?: string } = {}): boolean {
     showArchived.value = false
     return false
   }
+  invalidateConversationNavigation()
   followLatest.value = true
+  locatedMessageId.value = null
+  profileReturnSubject.value = null
   resetMaterial()
   leaveEntry()
   currentConversationId.value = null
@@ -1356,6 +1420,7 @@ interface PendingChat {
   editMessageId?: number | null
   hadImage?: boolean
   userMessageId?: number
+  questionInputOrigin?: QuestionInputOrigin | null
 }
 let activePendingChat: PendingChat | null = null
 let activeChatImage: File | null = null
@@ -1395,8 +1460,13 @@ function pendingChatKey(): string {
 function savePendingChat(pending: PendingChat | null) {
   activePendingChat = pending
   try {
-    if (pending) window.localStorage.setItem(pendingChatKey(), JSON.stringify(pending))
-    else window.localStorage.removeItem(pendingChatKey())
+    if (pending) {
+      // Avoid persisting optional questionInputOrigin in localStorage resume pointer.
+      const { questionInputOrigin: _origin, ...persistable } = pending
+      window.localStorage.setItem(pendingChatKey(), JSON.stringify(persistable))
+    } else {
+      window.localStorage.removeItem(pendingChatKey())
+    }
   } catch { /* A restricted WebView may disable storage. */ }
 }
 
@@ -2325,21 +2395,25 @@ function applyRecommendationToInput(item: QuestionRecommendation) {
   ElMessage.success('题目已带入输入框，可继续追问')
 }
 
-function normalizeSuggestedReplies(value: unknown): string[] {
+function normalizeSuggestedReplyOptions(value: unknown): Array<{ text: string; optionIndex: number }> {
   if (!Array.isArray(value)) {
     return []
   }
-  const replies: string[] = []
+  const replies: Array<{ text: string; optionIndex: number }> = []
   const seen = new Set<string>()
-  value.forEach((item) => {
+  value.forEach((item, index) => {
     const reply = String(item || '').trim()
     if (!reply || seen.has(reply)) {
       return
     }
-    replies.push(reply)
+    replies.push({ text: reply, optionIndex: index })
     seen.add(reply)
   })
   return replies.slice(0, 3)
+}
+
+function normalizeSuggestedReplies(value: unknown): string[] {
+  return normalizeSuggestedReplyOptions(value).map((item) => item.text)
 }
 
 function clearActiveSuggestedReplies() {
@@ -2358,15 +2432,25 @@ function canShowSuggestedReplies(index: number, item: ChatMessageRead): boolean 
     && normalizeSuggestedReplies(item.suggested_replies).length > 0
 }
 
-async function sendSuggestedReply(reply: string) {
+async function sendSuggestedReply(reply: string, assistantMessageId?: number, optionIndex?: number) {
   const message = reply.trim()
   if (!message || sending.value || composerLocked.value || form.message.trim() || pendingImageFile.value) {
     return
   }
+  const candidateOrigin: QuestionInputOrigin | null = authStore.user?.role === 'student'
+    && typeof assistantMessageId === 'number'
+    && typeof optionIndex === 'number'
+    ? {
+        assistant_message_id: assistantMessageId,
+        option_index: optionIndex,
+      }
+    : null
+  const origin = isValidQuestionInputOrigin(candidateOrigin) ? candidateOrigin : null
   clearActiveSuggestedReplies()
   form.message = message
   await nextTick()
-  await sendMessage()
+  if (matchesSubmittedDraft.value) return
+  await runMessage(undefined, null, undefined, undefined, origin)
 }
 
 async function sendMessage() {
@@ -2449,10 +2533,12 @@ async function runMessage(
   recoveredAttachment: ChatMessageAttachment | null = null,
   revision?: StoppedQuestion & { text: string },
   retry?: SubmittedDraft,
+  origin?: QuestionInputOrigin | null,
 ) {
   if (!recovery && (revision ? !canResendEditedQuestion.value : !canSend.value)) {
     return
   }
+  invalidateConversationNavigation()
   retryMessageId.value = null
   if (revision) messages.value.pop()
   stoppedQuestion.value = null
@@ -2468,6 +2554,13 @@ async function runMessage(
     url: pendingImagePreviewUrl.value,
   } satisfies ChatMessageAttachment : recoveredAttachment
   const content = message || (attachment || recovery ? IMAGE_ONLY_PLACEHOLDER : '')
+  const resolvedOrigin = revision
+    ? null
+    : (isValidQuestionInputOrigin(origin)
+        ? origin
+        : isValidQuestionInputOrigin(retry?.questionInputOrigin)
+          ? retry.questionInputOrigin
+          : null)
   const pending: PendingChat = recovery ?? {
     requestId: typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function' ? crypto.randomUUID() : `chat-${Date.now()}-${Math.random().toString(16).slice(2)}`,
     subject: form.subject,
@@ -2479,6 +2572,7 @@ async function runMessage(
     editMessageId: revision?.messageId,
     hadImage: Boolean(attachment),
     userMessageId: retry?.userMessageId,
+    questionInputOrigin: resolvedOrigin,
   }
   savePendingChat(pending)
   activeChatImage = image
@@ -2498,7 +2592,15 @@ async function runMessage(
     failure_reason: null,
     attachment,
   })
-  messages.value.push({ role: 'assistant', content: '', assets: [], suggested_replies: [], deep_reasoning: pending.deepReasoning })
+  const userBubble: ChatMessageRead = messages.value[messages.value.length - 1]
+  messages.value.push({
+    role: 'assistant',
+    content: '',
+    assets: [],
+    suggested_replies: [],
+    deep_reasoning: pending.deepReasoning,
+  })
+  const assistantBubble: ChatMessageRead = messages.value[messages.value.length - 1]
   queueScrollToBottom()
 
   let bodyCompleted = false
@@ -2519,12 +2621,15 @@ async function runMessage(
         retry_of: retry?.requestId,
         retry_image_message_id: retry?.imageMessageId || undefined,
         image: retry ? null : image,
+        question_input_origin: isValidQuestionInputOrigin(pending.questionInputOrigin)
+          ? pending.questionInputOrigin
+          : undefined,
       },
       ({ event, data }) => {
         if (controller.signal.aborted || streamAbortController !== controller) return
+        const bubbleActive = messages.value.includes(assistantBubble)
         if (event === 'meta') {
-          const last = messages.value[messages.value.length - 1]
-          if (last?.role === 'assistant') last.deep_reasoning = data.deep_reasoning === true
+          if (bubbleActive) assistantBubble.deep_reasoning = data.deep_reasoning === true
           if (typeof data.conversation_id === 'number') {
             const firstConversation = !pending.conversationId
             currentConversationId.value = data.conversation_id
@@ -2566,40 +2671,30 @@ async function runMessage(
           screenReaderAnnouncement.value = '默认答疑已改用备用模型。'
           ElMessage.info('默认答疑已改用备用模型。')
         }
-        if (event === 'restart') {
-          const last = messages.value[messages.value.length - 1]
-          if (last && last.role === 'assistant') {
-            last.content = ''
-            last.suggested_replies = []
-            last.reasoning_progress = ''
-            last.reasoning_elapsed = 0
-            last.reasoning_finished = false
-            last.learning_summary = ''
-            queueScrollToBottom()
-          }
+        if (event === 'restart' && bubbleActive) {
+          assistantBubble.content = ''
+          assistantBubble.suggested_replies = []
+          assistantBubble.reasoning_progress = ''
+          assistantBubble.reasoning_elapsed = 0
+          assistantBubble.reasoning_finished = false
+          assistantBubble.learning_summary = ''
+          queueScrollToBottom()
         }
-        if (event === 'chunk') {
-          const last = messages.value[messages.value.length - 1]
-          if (last && last.role === 'assistant' && typeof data.content === 'string') {
-            if (typeof data.hint_id === 'string') last.hint_id = data.hint_id
-            last.content += last.content ? data.content : data.content.replace(/^\s+/, '')
-            queueScrollToBottom()
-          }
+        if (event === 'chunk' && bubbleActive && typeof data.content === 'string') {
+          if (typeof data.hint_id === 'string') assistantBubble.hint_id = data.hint_id
+          assistantBubble.content += assistantBubble.content ? data.content : data.content.replace(/^\s+/, '')
+          queueScrollToBottom()
         }
-        if (event === 'reasoning_progress') {
-          const last = messages.value[messages.value.length - 1]
-          if (last?.role === 'assistant' && typeof data.summary === 'string') {
-            last.reasoning_progress = data.summary
-            if (typeof data.elapsed_seconds === 'number') last.reasoning_elapsed = data.elapsed_seconds
-          }
+        if (event === 'reasoning_progress' && bubbleActive && typeof data.summary === 'string') {
+          assistantBubble.reasoning_progress = data.summary
+          if (typeof data.elapsed_seconds === 'number') assistantBubble.reasoning_elapsed = data.elapsed_seconds
         }
-        if (event === 'learning_summary') {
-          const last = messages.value[messages.value.length - 1]
-          if (last?.role === 'assistant' && typeof data.content === 'string') last.learning_summary = data.content
+        if (event === 'learning_summary' && bubbleActive && typeof data.content === 'string') {
+          assistantBubble.learning_summary = data.content
         }
-        if (event === 'done') {
-          const last = messages.value[messages.value.length - 1]
-          if (last && last.role === 'assistant' && typeof data.content === 'string') {
+        if (event === 'done' && typeof data.content === 'string') {
+          if (bubbleActive) {
+            const last = assistantBubble
             if (Array.isArray(data.assets)) {
               last.assets = data.assets as KnowledgeAsset[]
               void preloadAssets(last.assets)
@@ -2614,33 +2709,30 @@ async function runMessage(
               last.reasoning_progress = '分析已完成，下面的回复会引导你继续思考。'
             }
             last.suggested_replies = normalizeSuggestedReplies(data.suggested_replies)
-            screenReaderAnnouncement.value = `学习助手回复完成：${data.content}`
             queueScrollToBottom()
-            // The server persists the body before done. A newer request replaces
-            // this controller, so late events cannot update its message or draft.
-            bodyCompleted = true
-            if (!revision) clearSubmittedDraft(submissionDraftKey)
-            savePendingChat(null)
-            const userMessage = messages.value[pending.historyLength]
-            if (userMessage?.role === 'user') {
-              userMessage.delivery_status = 'completed'
-              userMessage.failure_reason = null
-            }
-            if (currentConversationId.value && userMessage?.attachment && isLocalPreviewUrl(userMessage.attachment.url)) {
-              void syncSentAttachment(currentConversationId.value, pending.historyLength, userMessage)
-            }
-            sending.value = false
-            void loadConversations().catch(console.error)
-            void loadIncentiveSummary().catch(console.error)
-            void loadChatModels().catch(console.error)
-            resetRecommendations()
           }
+          screenReaderAnnouncement.value = `学习助手回复完成：${data.content}`
+          // The server persists the body before done. A newer request replaces
+          // this controller, so late events cannot update its message or draft.
+          bodyCompleted = true
+          if (!revision) clearSubmittedDraft(submissionDraftKey)
+          savePendingChat(null)
+          if (messages.value.includes(userBubble)) {
+            userBubble.delivery_status = 'completed'
+            userBubble.failure_reason = null
+            if (currentConversationId.value && userBubble.attachment && isLocalPreviewUrl(userBubble.attachment.url)) {
+              const userIndex = messages.value.indexOf(userBubble)
+              void syncSentAttachment(currentConversationId.value, userIndex, userBubble)
+            }
+          }
+          sending.value = false
+          void loadConversations().catch(console.error)
+          void loadIncentiveSummary().catch(console.error)
+          void loadChatModels().catch(console.error)
+          resetRecommendations()
         }
-        if (event === 'suggested_replies') {
-          const last = messages.value[messages.value.length - 1]
-          if (last && last.role === 'assistant' && Array.isArray(data.suggested_replies)) {
-            last.suggested_replies = normalizeSuggestedReplies(data.suggested_replies)
-          }
+        if (event === 'suggested_replies' && bubbleActive && Array.isArray(data.suggested_replies)) {
+          assistantBubble.suggested_replies = normalizeSuggestedReplies(data.suggested_replies)
         }
         if (event === 'incentive') {
           const grant = data as unknown as IncentiveGrant
@@ -2743,7 +2835,7 @@ async function runMessage(
       }
       activeReplyConflict.value = {
         requestId: error.activeRequestId,
-        resend: () => runMessage(undefined, recoveredAttachment, revision, retry),
+        resend: () => runMessage(undefined, recoveredAttachment, revision, retry, form.message.trim() === message ? resolvedOrigin : null),
       }
       Object.assign(activeReply, { content: '', assets: [], error: '', viewing: false, finished: false })
       activeReplyDialog.value = true
@@ -2804,6 +2896,7 @@ onBeforeUnmount(() => {
     modelStatusTimer = null
   }
   // Leaving the page detaches this viewer; only the Stop button cancels the job.
+  invalidateConversationNavigation()
   streamAbortController?.abort()
   streamAbortController = null
   resetResolveDialog()
@@ -2811,6 +2904,69 @@ onBeforeUnmount(() => {
   resetPendingImage()
   clearLocalAttachmentUrls()
 })
+
+async function openLocatedConversationFromQuery(): Promise<boolean> {
+  if (initialChat || authStore.user?.role !== 'student') return false
+  const fromProfile = route.query.source === 'question_profile'
+  const subjectHint = typeof route.query.subject === 'string' && route.query.subject.trim()
+    ? route.query.subject.trim()
+    : null
+  if (fromProfile) {
+    profileReturnSubject.value = subjectHint || form.subject || '物理'
+  }
+  const conversationId = parsePositiveIntQuery(route.query.conversation_id)
+  if (!conversationId) return false
+  if (sending.value || form.message.trim()) {
+    ElMessage.info('当前有正在进行的答疑或未发送草稿，已保留当前界面，未切换到历史定位对话。')
+    return false
+  }
+  const messageId = parsePositiveIntQuery(route.query.message_id)
+  const locateTicketBefore = conversationNavigationTicket + 1
+  const opened = await openConversation(conversationId, {
+    fromProfileLocate: fromProfile,
+    silentError: fromProfile,
+  })
+  if (!opened) {
+    if (fromProfile && !sending.value && !form.message.trim() && conversationNavigationTicket === locateTicketBefore) {
+      ElMessage.warning('无法定位到原对话，可能已被删除或暂时无法访问，不影响正常答疑。')
+    }
+    return false
+  }
+  if (messageId) {
+    locatedMessageId.value = messageId
+    await nextTick()
+    requestAnimationFrame(() => {
+      if (currentConversationId.value !== conversationId) return
+      const targetEl = document.getElementById(`msg-${messageId}`)
+      if (targetEl) {
+        followLatest.value = false
+        targetEl.setAttribute('tabindex', '-1')
+        targetEl.scrollIntoView({ block: 'center', behavior: 'auto' })
+        targetEl.focus({ preventScroll: true })
+        screenReaderAnnouncement.value = '已定位到对应的历史提问消息。'
+      } else if (fromProfile) {
+        ElMessage.info('已打开对应对话，但未找到指定的历史消息，可继续正常查看或提问。')
+      }
+    })
+  }
+  return true
+}
+
+function returnToQuestionProfile() {
+  const subject = profileReturnSubject.value || form.subject || '物理'
+  profileReturnSubject.value = null
+  locatedMessageId.value = null
+  void router.push({ path: '/student/growth', query: { subject } })
+}
+
+watch(
+  () => [route.query.conversation_id, route.query.message_id, route.query.source] as const,
+  ([nextConv], [prevConv]) => {
+    if (nextConv && nextConv !== prevConv && !initialChat) {
+      void openLocatedConversationFromQuery()
+    }
+  },
+)
 
 onMounted(async () => {
   window.addEventListener('studyagent:freeze',freezeChat)
@@ -2826,9 +2982,30 @@ onMounted(async () => {
     console.error(error)
     ElMessage.warning('学习记录暂时无法加载，不影响开始新的提问。')
   }
-  const restoredPending = initialChat ? await openConversation(initialChat) : await restorePendingChat()
-  if (initialChat && !restoredPending) { contextUnavailable.value = true; return }
-  if (initialChat) requestAnimationFrame(() => restorePosition(chatStreamRef.value))
+  let restoredPending = false
+  if (initialChat) {
+    restoredPending = await openConversation(initialChat)
+    if (!restoredPending) { contextUnavailable.value = true; return }
+    requestAnimationFrame(() => restorePosition(chatStreamRef.value))
+  } else {
+    const fromProfile = route.query.source === 'question_profile'
+    const subjectHint = typeof route.query.subject === 'string' && route.query.subject.trim()
+      ? route.query.subject.trim()
+      : null
+    if (fromProfile) {
+      profileReturnSubject.value = subjectHint || form.subject || '物理'
+    }
+    // Always honor an active pending chat recovery before locating historical profile messages.
+    const resumedPending = await restorePendingChat()
+    if (resumedPending) {
+      restoredPending = true
+      if (fromProfile && parsePositiveIntQuery(route.query.conversation_id)) {
+        ElMessage.info('当前有正在恢复的答疑，已保留你的当前答疑与草稿，未切换到历史定位对话。')
+      }
+    } else {
+      restoredPending = await openLocatedConversationFromQuery()
+    }
+  }
   const restoredDraft = restoredPending || await restoreLatestDraftContext() || await restoreLastConversation()
   if (!restoredDraft) {
     loadDraftForCurrentContext()
@@ -2847,6 +3024,7 @@ onMounted(async () => {
     <section class="chat-panel study-surface">
       <header class="study-session-header">
         <button v-if="returnLink" class="ghost-button campus-return" @click="returnToSource">返回{{ returnLink.startsWith('/physics/') ? '练习' : '动画' }}</button>
+        <button v-else-if="profileReturnSubject" type="button" class="ghost-button campus-return" @click="returnToQuestionProfile">返回提问记录</button>
         <div class="study-session-heading">
           <div class="study-session-title-row">
             <h1>{{ sessionTitle }}</h1>
@@ -3044,7 +3222,13 @@ onMounted(async () => {
               <button v-if="assetFailed(item.attachment)" type="button" class="ghost-button" @click="retryMessageAttachment(item.attachment)">重试加载题图</button>
             </div>
             <p v-if="item.error" class="chat-error" role="alert">{{ item.error }}</p>
-            <div class="message-body" :id="item.id ? 'msg-'+item.id : undefined" :data-hint-id="item.hint_id || undefined" v-html="renderMessageBody(item.content, item.assets || [])"></div>
+            <div
+              class="message-body"
+              :class="{ 'message-body--located': item.id && locatedMessageId === item.id }"
+              :id="item.id ? 'msg-'+item.id : undefined"
+              :data-hint-id="item.hint_id || undefined"
+              v-html="renderMessageBody(item.content, item.assets || [])"
+            ></div>
             <PhysicsLinks v-if="form.subject==='物理' && item.role==='assistant' && item.physics_resources && item.id && currentConversationId && !contextUnavailable && !currentConversationArchived" :key="item.id" :message="item.id" :conversation="currentConversationId" :scroll="scrollPosition" />
             <p
               v-if="messageDeliveryLabel(item)"
@@ -3066,14 +3250,14 @@ onMounted(async () => {
             aria-label="可选回复"
           >
             <button
-              v-for="reply in normalizeSuggestedReplies(item.suggested_replies)"
-              :key="reply"
+              v-for="option in normalizeSuggestedReplyOptions(item.suggested_replies)"
+              :key="option.text"
               type="button"
               class="suggested-reply-chip"
               :disabled="sending"
-              @click="sendSuggestedReply(reply)"
+              @click="sendSuggestedReply(option.text, item.id, option.optionIndex)"
             >
-              {{ reply }}
+              {{ option.text }}
             </button>
           </div>
         </div>
@@ -3707,4 +3891,6 @@ onMounted(async () => {
 .campus-material h2 {font-size:1.1rem;margin:0 0 8px}
 .campus-material img {max-width:100%;max-height:44vh;object-fit:contain}
 .campus-return {min-width:44px;min-height:44px}
+.message-body--located {border-radius:10px;outline:2px solid var(--brand);outline-offset:6px;background:rgba(15,118,110,0.08)}
+.bubble.user .message-body--located {outline:2px solid #f7c97e;background:rgba(255,255,255,0.16)}
 </style>

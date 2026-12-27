@@ -14,6 +14,7 @@ import {
   redirectToSsoLogoutIfNeeded,
   resetSessionExpiredState,
 } from '../utils/authSession'
+import { clearGrowthReturnState } from '../utils/questionProfile'
 
 export interface UserInfo {
   id: number
@@ -46,6 +47,7 @@ export const useAuthStore = defineStore('auth', {
       this.refreshToken = ''
       this.user = null
       this.initialized = true
+      clearGrowthReturnState()
       clearStoredAuthTokens()
     },
     async ensureSessionReady() {

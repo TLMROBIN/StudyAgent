@@ -11,6 +11,7 @@ export {}
 /* prettier-ignore */
 declare module 'vue' {
   export interface GlobalComponents {
+    AdminStudentQuestionProfileDialog: typeof import('./src/components/AdminStudentQuestionProfileDialog.vue')['default']
     ElAutocomplete: typeof import('element-plus/es')['ElAutocomplete']
     ElButton: typeof import('element-plus/es')['ElButton']
     ElCheckbox: typeof import('element-plus/es')['ElCheckbox']
@@ -42,6 +43,7 @@ declare module 'vue' {
     GitHubRepoText: typeof import('./src/components/GitHubRepoText.vue')['default']
     MetricTile: typeof import('./src/components/MetricTile.vue')['default']
     PhysicsLinks: typeof import('./src/components/PhysicsLinks.vue')['default']
+    QuestionProfileCard: typeof import('./src/components/QuestionProfileCard.vue')['default']
     QuickGuideModal: typeof import('./src/components/QuickGuideModal.vue')['default']
     RouterLink: typeof import('vue-router')['RouterLink']
     RouterView: typeof import('vue-router')['RouterView']

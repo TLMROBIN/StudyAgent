@@ -8,6 +8,7 @@ export const CAMPUS_SSO_SESSION_STORAGE_KEY = 'studyagent-campus-sso-session'
 export const SESSION_EXPIRED_EVENT = 'studyagent:session-expired'
 export const CAMPUS_REOPEN = '请从学校中控重新打开'
 const CAMPUS_REOPEN_KEY = 'studyagent-campus-reopen'
+export const AUTH_BOUNDARY_EVENT = 'studyagent:auth-boundary'
 
 function buildSsoLogoutUrl(idTokenHint = ''): string {
   const origin = window.location.origin
@@ -148,6 +149,9 @@ function advanceAuthBoundary() {
   const seq = String(authBoundarySeq() + 1)
   window.localStorage.setItem(AUTH_BOUNDARY_KEY, seq)
   clearNavigation(seq)
+  if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function' && typeof CustomEvent === 'function') {
+    window.dispatchEvent(new CustomEvent(AUTH_BOUNDARY_EVENT, { detail: { seq } }))
+  }
 }
 
 const NAV_OWNER = 'studyagent-nav-owner'
