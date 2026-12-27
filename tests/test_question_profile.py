@@ -702,7 +702,9 @@ def test_ai_classifier_sends_only_current_text_and_preserves_rule_fields(local):
         authorizations.append(question.id)
         return "fixture-verified-source-and-consent"
 
-    async def complete(messages):
+    async def complete(receive):
+        messages = receive()
+        assert receive() is None
         requests.append(messages)
         # A writer can acquire SQLite's lock while the client is running.
         with worker._write_session(factory) as db:
@@ -737,7 +739,7 @@ def test_ai_classifier_sends_only_current_text_and_preserves_rule_fields(local):
 
 @pytest.mark.parametrize("reason", ["no_permission", "old", "image", "attachment", "button", "followup",
                                   "reported", "multiline", "known_rule", "paused_before_call"])
-def test_ai_classifier_rejects_ineligible_turns_before_client(local, monkeypatch, reason):
+def test_ai_classifier_withholds_ineligible_payloads(local, monkeypatch, reason):
     from dataclasses import replace
 
     from backend.models.conversation import ChatMessageAttachment
@@ -774,8 +776,9 @@ def test_ai_classifier_rejects_ineligible_turns_before_client(local, monkeypatch
         monkeypatch.setattr(worker, "claim", claim_then_pause)
     requests = []
 
-    async def complete(messages):
-        requests.append(messages)
+    async def complete(receive):
+        if (messages := receive()) is not None:
+            requests.append(messages)
         return _ai_reply()
 
     ai = help_ai.HelpGoalAI(enabled_since, lambda *_: None if reason == "no_permission" else "receipt", complete)
@@ -799,8 +802,8 @@ def test_ai_classifier_discards_invalid_output_without_a_second_attempt(local, r
     assert worker.register(factory, turn)
     requests = []
 
-    async def complete(messages):
-        requests.append(messages)
+    async def complete(receive):
+        requests.append(receive())
         return raw
 
     ai = help_ai.HelpGoalAI(enabled_since, lambda *_: "receipt", complete)
@@ -825,9 +828,9 @@ def test_ai_classifier_discards_late_or_revoked_goal(local, monkeypatch, reason)
     with factory() as db:
         evidence_id = db.scalar(select(Evidence.id))
 
-    async def complete(messages):
+    async def complete(receive):
         nonlocal permission
-        calls.append(messages)
+        calls.append(receive())
         if reason == "permission_revoked":
             permission = None
         elif reason == "permission_replaced":
@@ -867,3 +870,103 @@ def test_ai_classifier_discards_late_or_revoked_goal(local, monkeypatch, reason)
     assert completed == [reason]
     assert (_ai_segment(factory, turn) or {}).get("request_goal", "unknown") == "unknown"
     assert client.get(f"{BASE_URL}/evidence?subject=物理").json()["items"] == []
+
+
+@pytest.mark.parametrize("reason", ["pause", "delete"])
+def test_ai_withholds_text_when_permission_changes_while_fake_client_queues(local, reason):
+    factory, client = local
+    _enable_history_fixture(local)
+    enabled_since = profiles.now_utc()
+    turn = _seed(factory, utterance=AI_TEXT)
+    assert worker.register(factory, turn)
+    with factory() as db:
+        evidence_id = db.scalar(select(Evidence.id))
+    payloads, authorizations = [], []
+
+    def authorize(*_):
+        authorizations.append("checked")
+        return "receipt"
+
+    async def run():
+        queued, resume = asyncio.Event(), asyncio.Event()
+
+        async def complete(receive):
+            queued.set()
+            await resume.wait()
+            payloads.append(receive())
+            return _ai_reply()
+
+        ai = help_ai.HelpGoalAI(enabled_since, authorize, complete)
+        collector = worker.QuestionProfileCollector(factory, help_goal_ai=ai)
+        task = asyncio.create_task(collector._process_job())
+        try:
+            await asyncio.wait_for(queued.wait(), timeout=1)
+            assert payloads == authorizations == []
+            if reason == "pause":
+                assert _preference(client, revision=1, enabled=False).status_code == 200
+            else:
+                response = client.delete(f"{BASE_URL}/evidence/{evidence_id}", headers={"If-Match": "1"})
+                assert response.status_code == 204
+        finally:
+            resume.set()
+        assert (await task)[0] == "lost"
+
+    asyncio.run(run())
+    assert payloads == [None]
+    assert authorizations == []
+    assert _ai_segment(factory, turn) is None
+
+
+@pytest.mark.parametrize("received_before_timeout", [True, False])
+def test_ai_timeout_returns_while_cancellation_is_delayed(local, monkeypatch, received_before_timeout):
+    factory, _ = local
+    _enable_history_fixture(local)
+    enabled_since = profiles.now_utc()
+    turns = [_seed(factory, utterance=AI_TEXT) for _ in range(3)]
+    calls = []
+
+    async def run():
+        release, cancelling = asyncio.Event(), asyncio.Event()
+
+        async def complete(receive):
+            calls.append("started")
+            if len(calls) > 1:
+                assert receive() is not None
+                return _ai_reply()
+            if received_before_timeout:
+                assert receive() is not None
+            try:
+                await release.wait()
+            except asyncio.CancelledError:
+                cancelling.set()
+                await release.wait()
+            assert receive() is None
+            return _ai_reply()
+
+        ai = help_ai.HelpGoalAI(enabled_since, lambda *_: "receipt", complete)
+        collector = worker.QuestionProfileCollector(factory, help_goal_ai=ai)
+        monkeypatch.setattr(help_ai, "TIMEOUT_SECONDS", 0.05)
+        assert worker.register(factory, turns[0])
+        first = asyncio.create_task(collector._process_job())
+        try:
+            await asyncio.wait_for(cancelling.wait(), timeout=1)
+            done, _ = await asyncio.wait((first,), timeout=1)
+            assert first in done
+            assert first.result()[0] == "abstained"
+            assert _ai_segment(factory, turns[0])["request_goal"] == "unknown"
+            assert worker.register(factory, turns[1])
+            assert (await collector._process_job())[0] == "abstained"
+            assert calls == ["started"]
+            assert _ai_segment(factory, turns[1])["request_goal"] == "unknown"
+        finally:
+            release.set()
+            await first
+        assert await collector._ai_task is None
+        assert _ai_segment(factory, turns[0])["request_goal"] == "unknown"
+        monkeypatch.setattr(help_ai, "TIMEOUT_SECONDS", 2)
+        assert worker.register(factory, turns[2])
+        assert (await collector._process_job())[0] == "ready"
+        assert await collector._process_job() == (None, None)
+        assert calls == ["started", "started"]
+
+    asyncio.run(run())

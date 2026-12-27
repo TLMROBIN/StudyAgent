@@ -368,6 +368,7 @@ class QuestionProfileCollector:
     def __init__(self, factory=SessionLocal, *, help_goal_ai: help_ai.HelpGoalAI | None = None):
         self.factory = factory
         self.help_goal_ai = help_goal_ai
+        self._ai_task: asyncio.Task[help_ai.HelpGoalResult | None] | None = None
         self.queue = asyncio.Queue(maxsize=QUEUE_CAPACITY)
         self.snapshot = None
         self.counters = Counter()
@@ -491,6 +492,29 @@ class QuestionProfileCollector:
         else:
             self.counters["queued"] += 1
 
+    async def _try_ai(self, job: RuleJob, ai: help_ai.HelpGoalAI) -> help_ai.HelpGoalResult | None:
+        # A client that has not finished cancelling still occupies the only slot.
+        if self._ai_task is not None and not self._ai_task.done():
+            return None
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + help_ai.TIMEOUT_SECONDS
+        active = True
+
+        def authorize_send() -> str | None:
+            # Run at the pull boundary with no thread or event-loop handoff after the check.
+            return _allow_ai_attempt(self.factory, job, ai) if active else None
+
+        task = self._ai_task = asyncio.create_task(ai.classify(job.text, authorize_send, deadline))
+        try:
+            done, _ = await asyncio.wait((task,), timeout=max(0, deadline - loop.time()))
+        finally:
+            active = False
+            if not task.done():
+                task.cancel()
+        if task in done and not task.cancelled() and loop.time() < deadline:
+            return task.result()
+        return None
+
     async def _process_job(self):
         job = await asyncio.to_thread(claim, self.factory)
         if job is None:
@@ -502,10 +526,8 @@ class QuestionProfileCollector:
         ai = self.help_goal_ai
         ai_result = None
         if ai and extracted and help_ai.eligible_text(job.text, extracted):
-            permission = await asyncio.to_thread(_allow_ai_attempt, self.factory, job, ai)
             # Claim commits attempt 1 before this call, so any lease retry runs only the local rules.
-            if permission and (goal := await ai.classify(job.text)):
-                ai_result = help_ai.HelpGoalResult(goal, permission)
+            ai_result = await self._try_ai(job, ai)
         outcome = await asyncio.to_thread(finish, self.factory, job, extracted, ai=ai, ai_result=ai_result)
         return outcome, job.source_at
 

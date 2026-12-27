@@ -26,36 +26,55 @@ answer_requested（索要结果或代做），explain_concept（明确请解释�
 
 
 @dataclass(frozen=True)
+class HelpGoalResult:
+    goal: str
+    permission: str
+
+
+ReceiveMessages = Callable[[], list[dict[str, str]] | None]
+
+
+@dataclass(frozen=True)
 class HelpGoalAI:
     enabled_since: datetime
     # Local, read-only and bounded. A receipt must bind source, purpose, consent and their revisions.
     # Issue it only for this exact text, when safe to disclose and authorized at submission and now.
     authorize: Callable[[Session, QuestionProfileEvidence, Message], str | None]
-    complete_once: Callable[[list[dict[str, str]]], Awaitable[str]]
+    # Local fake only. Pull the messages synchronously when ready to consume them.
+    complete_once: Callable[[ReceiveMessages], Awaitable[str | None]]
 
-    async def classify(self, text: str) -> str | None:
-        messages = [{"role": "system", "content": PROMPT}, {"role": "user", "content": text}]
+    async def classify(
+        self, text: str, authorize_send: Callable[[], str | None], deadline: float,
+    ) -> HelpGoalResult | None:
         loop = asyncio.get_running_loop()
-        deadline = loop.time() + TIMEOUT_SECONDS
+        available = True
+        permission: str | None = None
+
+        def receive() -> list[dict[str, str]] | None:
+            nonlocal available, permission
+            if not available or loop.time() >= deadline:
+                return None
+            available = False
+            receipt = authorize_send()
+            if not receipt or loop.time() >= deadline:
+                return None
+            permission = receipt
+            return [{"role": "system", "content": PROMPT}, {"role": "user", "content": text}]
+
         try:
-            async with asyncio.timeout_at(deadline):
-                raw = await self.complete_once(messages)
-            if loop.time() >= deadline or not isinstance(raw, str) or len(raw) > 8192:
+            raw = await self.complete_once(receive)
+            if not permission or loop.time() >= deadline or not isinstance(raw, str) or len(raw) > 8192:
                 return None
             result = json.loads(raw, object_pairs_hook=_unique_object)
         except Exception:
             return None
+        finally:
+            available = False
         if (type(result) is not dict or result.keys() != {"request_goal", "confidence", "evidence"}
                 or not isinstance(goal := result["request_goal"], str) or goal not in GOALS
                 or result["confidence"] != "high" or result["evidence"] != text.strip()):
             return None
-        return goal
-
-
-@dataclass(frozen=True)
-class HelpGoalResult:
-    goal: str
-    permission: str
+        return HelpGoalResult(goal, permission)
 
 
 def _unique_object(pairs):
