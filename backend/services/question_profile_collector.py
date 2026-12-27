@@ -28,6 +28,7 @@ SNAPSHOT_PERIOD = 2
 PILOT_LIMIT = 5000
 LEASE = timedelta(seconds=60)
 MAX_ATTEMPTS = 3
+LEGACY_NOTICE = "question-profile-p1"
 
 
 @dataclass(frozen=True)
@@ -104,6 +105,13 @@ def _sources(db, row):
     return question, reply
 
 
+def _recording_notice_allowed(pref, user, config):
+    if pref.notice_version == help_ai.TRIAL_NOTICE == profiles.NOTICE_VERSION:
+        return True
+    return (pref.notice_version == LEGACY_NOTICE
+            and (user.id in config.student_ids or user.classroom_id in config.classroom_ids))
+
+
 def _authorized(db, row, classroom_id, at):
     config = profiles.read_config(db)
     user = db.get(User, row.student_id)
@@ -111,7 +119,7 @@ def _authorized(db, row, classroom_id, at):
     return (
         config.revision == row.config_revision and config.changed_at is not None
         and user is not None and user.classroom_id == classroom_id and profiles.eligible_user(user, config, row.subject)
-        and pref is not None and pref.record_enabled and pref.notice_version == profiles.NOTICE_VERSION
+        and pref is not None and pref.record_enabled and _recording_notice_allowed(pref, user, config)
         and pref.generation == row.generation and pref.record_since is not None
         and profiles.naive_utc(at) >= max(profiles.cutoff(pref, row.subject), profiles.naive_utc(config.changed_at))
     )
@@ -137,6 +145,15 @@ def _verified_origin(db, question, origin):
     return {"assistant_message_id": source.id, "option_index": option_index}
 
 
+def _trial_consent(pref, generation, at):
+    if (pref is None or pref.notice_version != help_ai.TRIAL_NOTICE or profiles.NOTICE_VERSION != help_ai.TRIAL_NOTICE
+            or not pref.record_enabled or getattr(pref, "ai_enabled", False) is not True
+            or pref.generation != generation or pref.updated_at is None
+            or profiles.naive_utc(at) < profiles.naive_utc(pref.updated_at)):
+        return None
+    return f"{pref.generation}:{pref.revision}:{pref.updated_at.isoformat()}"
+
+
 def register(factory, pointer: CompletedTurn) -> bool:
     if pointer.source_at <= profiles.retry_cutoff(profiles.now_utc()):
         return False
@@ -154,6 +171,8 @@ def register(factory, pointer: CompletedTurn) -> bool:
         if not _authorized(db, pointer, pointer.classroom_id, question.created_at):
             return False
         verified = _verified_origin(db, question, pointer.origin)
+        consent = _trial_consent(db.get(Preference, pointer.student_id), pointer.generation,
+                                 min(profiles.naive_utc(pointer.started_at), profiles.naive_utc(question.created_at)))
         db.add(Evidence(
             student_id=pointer.student_id, conversation_id=pointer.conversation_id,
             user_message_id=pointer.user_message_id, assistant_message_id=pointer.assistant_message_id,
@@ -161,8 +180,10 @@ def register(factory, pointer: CompletedTurn) -> bool:
             generation=pointer.generation, config_revision=pointer.config_revision,
             source_at=pointer.source_at, expires_at=pointer.source_at + profiles.WINDOW,
             created_at=now,
-            origin_ref=verified, origin_assistant_message_id=verified["assistant_message_id"] if verified else None,
+            origin_ref=verified or ({"unverified": True} if pointer.origin else None),
+            origin_assistant_message_id=verified["assistant_message_id"] if verified else None,
             image_anchor=pointer.image_anchor, next_attempt_at=pointer.source_at,
+            evidence_json={"trial_consent": consent} if consent else None,
             schema_version=rules.SCHEMA_VERSION, rulebook_version=rules.RULEBOOK_VERSION,
             extractor_version=rules.EXTRACTOR_VERSION,
         ))
@@ -224,6 +245,12 @@ def _previous_hint(db, row, question, problem_key):
     return None, None, None
 
 
+def _first_turn(db, question):
+    return question.turn_index in {0, 1} and db.scalar(select(Message.id).where(
+        Message.conversation_id == question.conversation_id, Message.id < question.id,
+    ).limit(1)) is None
+
+
 def claim(factory) -> RuleJob | None:
     now = profiles.now_utc()
     due = or_(
@@ -246,14 +273,17 @@ def claim(factory) -> RuleJob | None:
         if (row.attempts >= MAX_ATTEMPTS or profiles.naive_utc(row.expires_at) <= now
                 or not sources or not _authorized(db, row, row.classroom_id_at_capture, sources[0].created_at)):
             row.state = "failed"
-            row.lease_until = row.lease_token = None
+            row.lease_until = row.lease_token = row.evidence_json = None
             return None
         question, reply = sources
         has_image = question.attachment is not None
         origin_ref = row.origin_ref
-        verified = origin_ref and _verified_origin(db, question, (origin_ref["assistant_message_id"], origin_ref["option_index"]))
-        if origin_ref and not verified:
-            row.origin_ref = row.origin_assistant_message_id = None
+        verified = origin_ref and row.origin_assistant_message_id is not None and _verified_origin(
+            db, question, (row.origin_assistant_message_id, origin_ref["option_index"]),
+        )
+        if row.origin_assistant_message_id is not None and not verified:
+            row.origin_ref = {"unverified": True}
+            row.origin_assistant_message_id = None
         key = _problem_key(row, question)
         prior, hint, distance = _previous_hint(db, row, question, key)
         row.state = "running"
@@ -267,7 +297,7 @@ def claim(factory) -> RuleJob | None:
             has_image=has_image,
             task_text=image_task,
             task_source="verified_image" if image_task else "original_problem",
-            support_dependency="no_visible_help" if question.turn_index == 0 else "unknown",
+            support_dependency="no_visible_help" if _first_turn(db, question) else "unknown",
             prior_hint=rules.evidenced_reply(hint.content) if hint else "",
             same_task=prior is not None,
             elapsed=profiles.naive_utc(question.created_at) - profiles.naive_utc(prior.source_at) if prior else None,
@@ -285,15 +315,21 @@ def _current_lease(row: Evidence | None, job: RuleJob, now: datetime) -> bool:
     )
 
 
+def _trial_permission(db, row, question) -> str | None:
+    receipt = _trial_consent(profiles.current_preference(db, row.student_id), row.generation, question.created_at)
+    if not receipt or receipt != (row.evidence_json or {}).get("trial_consent"):
+        return None
+    student = db.get(User, row.student_id)
+    if not student or not help_ai.school_text(question.content, (student.full_name, student.username, student.student_no)):
+        return None
+    return receipt
+
+
 def _ai_permission(db, row, question, ai: help_ai.HelpGoalAI) -> str | None:
     if (row.attempts != 1 or row.correction_code or row.image_anchor or row.origin_ref
-            or question.turn_index != 0 or question.attachment is not None or question.assets
+            or question.attachment is not None or question.assets or question.agent_role_snapshot
             or profiles.naive_utc(question.created_at) < profiles.naive_utc(ai.enabled_since)
-            or question.conversation.subject != row.subject):
-        return None
-    if db.scalar(select(Message.id).where(
-        Message.conversation_id == row.conversation_id, Message.id < question.id,
-    ).limit(1)) is not None:
+            or question.conversation.subject != row.subject or not _first_turn(db, question)):
         return None
     try:
         permission = ai.authorize(db, row, question)
@@ -332,15 +368,18 @@ def finish(factory, job: RuleJob, extracted: dict | None, *,
                 or not _authorized(db, row, row.classroom_id_at_capture, sources[0].created_at)
                 or sources[0].content != job.text or rules.evidenced_reply(sources[1].content) != job.reply):
             row.state = "failed"
-            row.origin_ref = row.origin_assistant_message_id = None
+            row.origin_ref = row.origin_assistant_message_id = row.evidence_json = None
             return "lost"
         if job.context.task_source == "verified_image" and _verified_image_task(row, sources[0]) != job.context.task_text:
             extracted = None
-        if row.origin_ref and not _verified_origin(
-            db, sources[0], (row.origin_ref["assistant_message_id"], row.origin_ref["option_index"]),
+        if row.origin_assistant_message_id is not None and (
+            not row.origin_ref or not _verified_origin(
+                db, sources[0], (row.origin_assistant_message_id, row.origin_ref["option_index"]),
+            )
         ):
             extracted = None
         if extracted is None:
+            row.evidence_json = None
             row.state = "pending" if row.attempts < MAX_ATTEMPTS else "failed"
             row.next_attempt_at = now + timedelta(seconds=2**row.attempts, milliseconds=row.id % 1000)
             return "retry" if row.state == "pending" else "failed"
@@ -350,11 +389,14 @@ def finish(factory, job: RuleJob, extracted: dict | None, *,
             prior, hint, _ = _previous_hint(db, row, sources[0], job.problem_key)
             if not prior or hint.id != job.prior_hint_id or prior.revision != job.prior_revision:
                 row.state = "pending"
+                row.evidence_json = None
                 row.next_attempt_at = now
                 return "retry"
             row.prior_hint_message_id = hint.id
         if ai_result and ai and ai_result.permission == _ai_permission(db, row, sources[0], ai):
             help_ai.add_goal(extracted["segments"][0], ai_result.goal)
+        if row.origin_assistant_message_id is None:
+            row.origin_ref = None
         row.problem_key = job.problem_key
         row.problem_identity_kind = "explicit_stem" if job.problem_key else "unconfirmed"
         row.evidence_json = extracted
@@ -447,11 +489,16 @@ class QuestionProfileCollector:
             config = profiles.read_config(db)
             if not config.enabled:
                 return None, 0
+            listed = or_(User.id.in_(config.student_ids), User.classroom_id.in_(config.classroom_ids))
+            notice_scopes = [and_(Preference.notice_version == LEGACY_NOTICE, listed)]
+            if profiles.NOTICE_VERSION == help_ai.TRIAL_NOTICE:
+                current = Preference.notice_version == help_ai.TRIAL_NOTICE
+                if getattr(config, "all_students", False) is not True:
+                    current = and_(current, listed)
+                notice_scopes.append(current)
             pairs = db.execute(select(User, Preference).join(Preference, User.id == Preference.student_id).where(
-                Preference.record_enabled.is_(True),
-                Preference.notice_version == profiles.NOTICE_VERSION,
+                Preference.record_enabled.is_(True), or_(*notice_scopes),
                 User.role == UserRole.STUDENT, User.is_active.is_(True), User.graduated_at.is_(None),
-                or_(User.id.in_(config.student_ids), User.classroom_id.in_(config.classroom_ids)),
             ).limit(PILOT_LIMIT + 1)).all()
             if len(pairs) > PILOT_LIMIT:
                 return None, 0
@@ -515,7 +562,7 @@ class QuestionProfileCollector:
             return task.result()
         return None
 
-    async def _process_job(self):
+    async def _process_job(self, *, school_ai: help_ai.HelpGoalAI | None = None):
         job = await asyncio.to_thread(claim, self.factory)
         if job is None:
             return None, None
@@ -523,11 +570,13 @@ class QuestionProfileCollector:
             extracted = await asyncio.to_thread(rules.classify, job.text, job.reply, context=job.context)
         except Exception:
             extracted = None
-        ai = self.help_goal_ai
+        ai = self.help_goal_ai or school_ai
         ai_result = None
         if ai and extracted and help_ai.eligible_text(job.text, extracted):
-            # Claim commits attempt 1 before this call, so any lease retry runs only the local rules.
-            ai_result = await self._try_ai(job, ai)
+            # Rejected school inputs never open a connection. The request body rechecks at send time.
+            if ai is not school_ai or await asyncio.to_thread(_allow_ai_attempt, self.factory, job, ai):
+                # Claim commits attempt 1, so a reclaimed lease cannot send again.
+                ai_result = await self._try_ai(job, ai)
         outcome = await asyncio.to_thread(finish, self.factory, job, extracted, ai=ai, ai_result=ai_result)
         return outcome, job.source_at
 
@@ -536,6 +585,9 @@ class QuestionProfileCollector:
         self.queue = asyncio.Queue(maxsize=QUEUE_CAPACITY)
         refresh_at = 0.0
         purge_at = 0.0
+        school_ai = help_ai.HelpGoalAI(
+            profiles.now_utc(), _trial_permission, help_ai.school_completion(self.factory),
+        )
         try:
             while True:
                 timestamp = monotonic()
@@ -564,7 +616,7 @@ class QuestionProfileCollector:
                         self.counters["registration_failed"] += 1
                 if self.snapshot:
                     try:
-                        outcome, source_at = await self._process_job()
+                        outcome, source_at = await self._process_job(school_ai=school_ai)
                         if outcome:
                             self.counters[outcome] += 1
                         if source_at and outcome in {"ready", "abstained"}:
