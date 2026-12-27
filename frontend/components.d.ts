@@ -11,6 +11,7 @@ export {}
 /* prettier-ignore */
 declare module 'vue' {
   export interface GlobalComponents {
+    AdminQuestionProfilePilotCard: typeof import('./src/components/AdminQuestionProfilePilotCard.vue')['default']
     AdminStudentQuestionProfileDialog: typeof import('./src/components/AdminStudentQuestionProfileDialog.vue')['default']
     CampusTrialNotice: typeof import('./src/components/CampusTrialNotice.vue')['default']
     ElAutocomplete: typeof import('element-plus/es')['ElAutocomplete']

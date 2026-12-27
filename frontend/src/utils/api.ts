@@ -1315,6 +1315,160 @@ export async function submitQuestionProfileFeedback(
   }
 }
 
+export interface QuestionProfileWorkerStatus {
+  queue_depth: number
+  queue_capacity: number
+  counters: Record<string, number>
+  completion_to_record_p95_seconds: number | null
+}
+
+export type QuestionProfilePilotSubject = '物理' | '语文'
+
+export type QuestionProfileAdminReasonCode =
+  | 'start_pilot'
+  | 'adjust_scope'
+  | 'pause_pilot'
+  | 'rollback'
+
+export interface QuestionProfileAdminStatus {
+  enabled: boolean
+  all_students: boolean
+  subjects: QuestionProfilePilotSubject[]
+  classroom_ids: number[]
+  student_ids: number[]
+  revision: number
+  etag: string
+  updated_at: string | null
+  worker: QuestionProfileWorkerStatus | null
+}
+
+export interface QuestionProfileAdminConfigPayload {
+  enabled: boolean
+  all_students: boolean
+  subjects: QuestionProfilePilotSubject[]
+  classroom_ids: number[]
+  student_ids: number[]
+  reason_code: QuestionProfileAdminReasonCode
+}
+
+function normalizePositiveIntList(value: unknown): number[] {
+  if (!Array.isArray(value)) return []
+  const unique = new Set<number>()
+  for (const item of value) {
+    if (typeof item === 'number' && Number.isSafeInteger(item) && item > 0) {
+      unique.add(item)
+    }
+  }
+  return Array.from(unique)
+}
+
+function normalizePilotSubjects(value: unknown): QuestionProfilePilotSubject[] {
+  if (!Array.isArray(value)) return []
+  const unique = new Set<QuestionProfilePilotSubject>()
+  for (const item of value) {
+    if (item === '物理' || item === '语文') {
+      unique.add(item)
+    }
+  }
+  return Array.from(unique)
+}
+
+function normalizeWorkerStatus(raw: unknown): QuestionProfileWorkerStatus | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null
+  const record = raw as Record<string, unknown>
+  const queueDepth = typeof record.queue_depth === 'number' && Number.isFinite(record.queue_depth)
+    ? Math.max(0, Math.trunc(record.queue_depth))
+    : 0
+  const queueCapacity = typeof record.queue_capacity === 'number' && Number.isFinite(record.queue_capacity)
+    ? Math.max(0, Math.trunc(record.queue_capacity))
+    : 0
+  const counters: Record<string, number> = {}
+  if (record.counters && typeof record.counters === 'object' && !Array.isArray(record.counters)) {
+    for (const [key, val] of Object.entries(record.counters as Record<string, unknown>)) {
+      if (typeof val === 'number' && Number.isFinite(val)) {
+        counters[key] = Math.max(0, Math.trunc(val))
+      }
+    }
+  }
+  const p95 = typeof record.completion_to_record_p95_seconds === 'number'
+    && Number.isFinite(record.completion_to_record_p95_seconds)
+    ? record.completion_to_record_p95_seconds
+    : null
+  return {
+    queue_depth: queueDepth,
+    queue_capacity: queueCapacity,
+    counters,
+    completion_to_record_p95_seconds: p95,
+  }
+}
+
+function normalizeQuestionProfileAdminStatus(
+  data: Partial<QuestionProfileAdminStatus> | null | undefined,
+  headers: unknown,
+): QuestionProfileAdminStatus {
+  const revision = typeof data?.revision === 'number'
+    && Number.isInteger(data.revision)
+    && data.revision >= 0
+    ? data.revision
+    : 0
+  const headerEtag = readHeaderEtag(headers)
+  const etag = headerEtag || resolveRevisionTag(undefined, revision)
+  return {
+    enabled: Boolean(data?.enabled),
+    all_students: Boolean(data?.all_students),
+    subjects: normalizePilotSubjects(data?.subjects),
+    classroom_ids: normalizePositiveIntList(data?.classroom_ids),
+    student_ids: normalizePositiveIntList(data?.student_ids),
+    revision,
+    etag,
+    updated_at: typeof data?.updated_at === 'string' && data.updated_at.trim()
+      ? data.updated_at.trim()
+      : null,
+    worker: normalizeWorkerStatus(data?.worker),
+  }
+}
+
+export async function fetchQuestionProfileAdminStatus(
+  signal?: AbortSignal,
+): Promise<QuestionProfileAdminStatus> {
+  const response = await api.get<Partial<QuestionProfileAdminStatus>>('/question-profile/admin/status', {
+    signal,
+    headers: { 'Cache-Control': 'no-store' },
+  })
+  return normalizeQuestionProfileAdminStatus(response.data, response.headers)
+}
+
+export async function updateQuestionProfileAdminConfig(
+  payload: QuestionProfileAdminConfigPayload,
+  ifMatch: string,
+): Promise<QuestionProfileAdminStatus> {
+  const tag = typeof ifMatch === 'string' ? ifMatch.trim() : ''
+  const unwrapped = tag.startsWith('"') && tag.endsWith('"') ? tag.slice(1, -1) : tag
+  if (!tag || !/^\d{1,18}$/.test(unwrapped)) {
+    throw new Error('缺少有效的配置修订版本，请刷新后重试')
+  }
+  const body: QuestionProfileAdminConfigPayload = {
+    enabled: Boolean(payload.enabled),
+    all_students: Boolean(payload.all_students),
+    subjects: normalizePilotSubjects(payload.subjects),
+    classroom_ids: normalizePositiveIntList(payload.classroom_ids),
+    student_ids: normalizePositiveIntList(payload.student_ids),
+    reason_code: payload.reason_code,
+  }
+  const response = await api.put<Partial<QuestionProfileAdminStatus>>(
+    '/question-profile/admin/config',
+    body,
+    {
+      headers: {
+        'If-Match': tag,
+        'Content-Type': 'application/json',
+        'Cache-Control': 'no-store',
+      },
+    },
+  )
+  return normalizeQuestionProfileAdminStatus(response.data, response.headers)
+}
+
 export async function fetchAdminStudentQuestionProfileSummary(
   studentId: number,
   subject: string,
