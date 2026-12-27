@@ -96,7 +96,10 @@ def screens_user(db: Session, user: User) -> bool:
         settings.chat_teach_back_enabled and db.get_bind().dialect.name == "sqlite"
         and user.role == UserRole.STUDENT and user.is_active
         and not needs_user_notice_acceptance(user.user_notice_accepted_version)
-        and str(user.id) in configured(settings.chat_teach_back_student_ids)
+        and (
+            "*" in configured(settings.chat_teach_back_student_ids)
+            or str(user.id) in configured(settings.chat_teach_back_student_ids)
+        )
         and any(model_allowlists(settings).values())
         and bool(settings.chat_teach_back_classifier_key.strip())
         and isinstance(store, RedisStore) and bool(re.fullmatch(r"[a-f0-9]{40}", settings.chat_teach_back_redis_run_id.strip()))
