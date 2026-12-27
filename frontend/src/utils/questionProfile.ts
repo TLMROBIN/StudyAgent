@@ -1,5 +1,7 @@
 export const DEFAULT_PILOT_SUBJECTS = ['物理', '语文'] as const
-export const QUESTION_PROFILE_NOTICE_VERSION = 'question-profile-p1' as const
+export const LEGACY_QUESTION_PROFILE_NOTICE_VERSION = 'question-profile-p1' as const
+export const QUESTION_PROFILE_NOTICE_VERSION = 'question-profile-trial-v2' as const
+export const QUESTION_PROFILE_TRIAL_DISCLAIMER = '提问画像目前为试行版，判断可能不准。' as const
 
 export interface QuestionInputOrigin {
   assistant_message_id: number
@@ -10,8 +12,13 @@ export type QuestionProfileSummaryStatus = 'disabled' | 'no_evidence' | 'collect
 
 export type EvidenceCorrectionCode = 'wrong_source' | 'wrong_action' | 'wrong_context'
 
+export type QuestionProfileFeedbackRating = 'accurate' | 'inaccurate' | null
+
+export type QuestionProfileObservationUnit = 'task' | 'conversation'
+
 export interface QuestionProfilePreferences {
   record_enabled: boolean
+  ai_enabled: boolean
   teacher_share_enabled: boolean
   history_enabled: boolean
   pilot_available: boolean
@@ -20,12 +27,13 @@ export interface QuestionProfilePreferences {
   generation: number
   revision: number
   etag?: string | null
-  notice_version: string
+  notice_version: string | null
   updated_at: string | null
 }
 
 export interface QuestionProfilePreferencesUpdatePayload {
   record_enabled: boolean
+  ai_enabled?: boolean
   teacher_share_enabled?: false
   history_enabled?: false
   notice_version?: typeof QUESTION_PROFILE_NOTICE_VERSION
@@ -36,17 +44,23 @@ export interface QuestionProfileComparisonWindow {
   supporting_tasks: number
 }
 
+export interface QuestionProfileComparison {
+  previous: QuestionProfileComparisonWindow
+  recent: QuestionProfileComparisonWindow
+}
+
 export interface QuestionProfileObservation {
+  observation_id?: string
   action: string
   description: string
   source_count: number
   supporting_tasks: number
   after_hint: boolean | null
-  evidence_ids: number[]
-  comparison?: {
-    previous: QuestionProfileComparisonWindow
-    recent: QuestionProfileComparisonWindow
-  }
+  unit?: QuestionProfileObservationUnit
+  evidence_ids?: number[]
+  rating?: QuestionProfileFeedbackRating
+  feedback_revision?: number
+  comparison?: QuestionProfileComparison
 }
 
 export interface QuestionProfileSummary {
@@ -54,7 +68,44 @@ export interface QuestionProfileSummary {
   window_days: number
   distinct_tasks: number
   known_tasks: number
+  distinct_conversations?: number
+  known_conversations?: number
   observations: QuestionProfileObservation[]
+  coverage_truncated: boolean
+  records_may_be_incomplete: boolean
+  updated_at: string | null
+}
+
+export interface QuestionProfileFeedbackPayload {
+  subject: string
+  observation_id: string
+  rating: QuestionProfileFeedbackRating
+}
+
+export interface QuestionProfileFeedbackResult {
+  observation_id: string
+  rating: QuestionProfileFeedbackRating
+  feedback_revision: number
+}
+
+export interface AdminQuestionProfileObservation {
+  action: string
+  description: string
+  source_count: number
+  supporting_tasks: number
+  after_hint: boolean | null
+  unit?: QuestionProfileObservationUnit
+  comparison?: QuestionProfileComparison
+}
+
+export interface AdminQuestionProfileSummary {
+  status: QuestionProfileSummaryStatus
+  window_days: number
+  distinct_tasks: number
+  known_tasks: number
+  distinct_conversations: number
+  known_conversations: number
+  observations: AdminQuestionProfileObservation[]
   coverage_truncated: boolean
   records_may_be_incomplete: boolean
   updated_at: string | null
@@ -194,6 +245,168 @@ export function canStudentEnableRecording(preferences: QuestionProfilePreference
 export function shouldShowQuestionProfileCard(preferences: QuestionProfilePreferences | null): boolean {
   if (!preferences) return false
   return preferences.pilot_available || preferences.record_enabled || preferences.generation > 0
+}
+
+export function isLegacyLocalOnlyNotice(preferences: QuestionProfilePreferences | null): boolean {
+  return Boolean(
+    preferences?.record_enabled
+    && preferences.notice_version === LEGACY_QUESTION_PROFILE_NOTICE_VERSION,
+  )
+}
+
+export function normalizeFeedbackRating(value: unknown): QuestionProfileFeedbackRating {
+  if (value === 'accurate' || value === 'inaccurate') return value
+  return null
+}
+
+export function toggleFeedbackRating(
+  current: QuestionProfileFeedbackRating | undefined,
+  clicked: 'accurate' | 'inaccurate',
+): QuestionProfileFeedbackRating {
+  return current === clicked ? null : clicked
+}
+
+export function normalizeObservationUnit(value: unknown): QuestionProfileObservationUnit | undefined {
+  if (value === 'conversation') return 'conversation'
+  if (value === 'task') return 'task'
+  return undefined
+}
+
+export function isConversationObservation(obs: { unit?: QuestionProfileObservationUnit }): boolean {
+  return obs.unit === 'conversation'
+}
+
+export function formatObservationCounts(obs: {
+  source_count: number
+  supporting_tasks: number
+  unit?: QuestionProfileObservationUnit
+}): { supportLabel: string; sourceLabel: string } {
+  if (isConversationObservation(obs)) {
+    return {
+      supportLabel: `支持对话：${obs.supporting_tasks} 次`,
+      sourceLabel: `可核对对话：${obs.source_count} 次`,
+    }
+  }
+  return {
+    supportLabel: `支持题数：${obs.supporting_tasks} 道`,
+    sourceLabel: `可对照题数：${obs.source_count} 道`,
+  }
+}
+
+export function formatObservationComparison(obs: {
+  unit?: QuestionProfileObservationUnit
+  comparison?: QuestionProfileComparison
+}): string {
+  if (!obs.comparison) return ''
+  const { previous, recent } = obs.comparison
+  if (isConversationObservation(obs)) {
+    return `分段对照：前 14 天 ${previous.supporting_tasks} / ${previous.known_tasks} 次对话，近 14 天 ${recent.supporting_tasks} / ${recent.known_tasks} 次对话（按同期实际可核对对话统计）。`
+  }
+  return `分段对照：前 14 天 ${previous.supporting_tasks} / ${previous.known_tasks} 道，近 14 天 ${recent.supporting_tasks} / ${recent.known_tasks} 道（按同期实际可对照题统计）。`
+}
+
+export function formatSummaryWindowMeta(
+  summary: Pick<
+    QuestionProfileSummary,
+    'window_days' | 'distinct_tasks' | 'known_tasks' | 'distinct_conversations' | 'known_conversations'
+  >,
+  subject: string,
+  mode: 'student' | 'admin' = 'student',
+): string {
+  const parts: string[] = [`近 ${summary.window_days} 天`, subject]
+  const distinctTasks = typeof summary.distinct_tasks === 'number' && Number.isFinite(summary.distinct_tasks)
+    ? Math.max(0, Math.trunc(summary.distinct_tasks))
+    : 0
+  const knownTasks = typeof summary.known_tasks === 'number' && Number.isFinite(summary.known_tasks)
+    ? Math.max(0, Math.trunc(summary.known_tasks))
+    : 0
+  const distinctConvs = typeof summary.distinct_conversations === 'number' && Number.isFinite(summary.distinct_conversations)
+    ? Math.max(0, Math.trunc(summary.distinct_conversations))
+    : 0
+  const knownConvs = typeof summary.known_conversations === 'number' && Number.isFinite(summary.known_conversations)
+    ? Math.max(0, Math.trunc(summary.known_conversations))
+    : 0
+
+  if (distinctTasks > 0 || knownTasks > 0) {
+    parts.push(`可对照独立题 ${knownTasks} / ${distinctTasks} 道`)
+  }
+  if (distinctConvs > 0 || knownConvs > 0) {
+    parts.push(`可核对对话 ${knownConvs} / ${distinctConvs} 次`)
+  }
+  const base = parts.join(' · ')
+  return mode === 'student' ? `${base}（仅作个人自查，不作评价或评分）` : base
+}
+
+function toNonNegativeInt(value: unknown, fallback = 0): number {
+  return typeof value === 'number' && Number.isFinite(value) ? Math.max(0, Math.trunc(value)) : fallback
+}
+
+function sanitizeComparison(raw: unknown): QuestionProfileComparison | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined
+  const record = raw as Record<string, unknown>
+  const prev = record.previous
+  const rec = record.recent
+  if (!prev || typeof prev !== 'object' || Array.isArray(prev) || !rec || typeof rec !== 'object' || Array.isArray(rec)) {
+    return undefined
+  }
+  const prevRec = prev as Record<string, unknown>
+  const recRec = rec as Record<string, unknown>
+  return {
+    previous: {
+      known_tasks: toNonNegativeInt(prevRec.known_tasks),
+      supporting_tasks: toNonNegativeInt(prevRec.supporting_tasks),
+    },
+    recent: {
+      known_tasks: toNonNegativeInt(recRec.known_tasks),
+      supporting_tasks: toNonNegativeInt(recRec.supporting_tasks),
+    },
+  }
+}
+
+export function sanitizeAdminQuestionProfileSummary(raw: unknown): AdminQuestionProfileSummary {
+  const record = raw && typeof raw === 'object' && !Array.isArray(raw)
+    ? (raw as Record<string, unknown>)
+    : {}
+  const status: QuestionProfileSummaryStatus = (
+    record.status === 'disabled'
+    || record.status === 'no_evidence'
+    || record.status === 'collecting'
+    || record.status === 'ready'
+  ) ? record.status : 'disabled'
+
+  const rawObservations = Array.isArray(record.observations) ? record.observations : []
+  const observations: AdminQuestionProfileObservation[] = []
+  for (const item of rawObservations) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) continue
+    const entry = item as Record<string, unknown>
+    const action = typeof entry.action === 'string' ? entry.action.trim() : ''
+    const description = typeof entry.description === 'string' ? entry.description.trim() : ''
+    if (!action && !description) continue
+    const unit = normalizeObservationUnit(entry.unit)
+    const comparison = sanitizeComparison(entry.comparison)
+    observations.push({
+      action,
+      description,
+      source_count: toNonNegativeInt(entry.source_count),
+      supporting_tasks: toNonNegativeInt(entry.supporting_tasks),
+      after_hint: typeof entry.after_hint === 'boolean' ? entry.after_hint : null,
+      ...(unit ? { unit } : {}),
+      ...(comparison ? { comparison } : {}),
+    })
+  }
+
+  return {
+    status,
+    window_days: toNonNegativeInt(record.window_days, 28) || 28,
+    distinct_tasks: toNonNegativeInt(record.distinct_tasks),
+    known_tasks: toNonNegativeInt(record.known_tasks),
+    distinct_conversations: toNonNegativeInt(record.distinct_conversations),
+    known_conversations: toNonNegativeInt(record.known_conversations),
+    observations,
+    coverage_truncated: Boolean(record.coverage_truncated),
+    records_may_be_incomplete: Boolean(record.records_may_be_incomplete),
+    updated_at: typeof record.updated_at === 'string' && record.updated_at.trim() ? record.updated_at.trim() : null,
+  }
 }
 
 export function formatActionLabel(action: string): string {

@@ -59,6 +59,7 @@ function createInitialState() {
     },
     preferences: {
       record_enabled: false,
+      ai_enabled: false,
       teacher_share_enabled: false,
       history_enabled: false,
       pilot_available: true,
@@ -66,7 +67,7 @@ function createInitialState() {
       share_scope: [],
       generation: 0,
       revision: 0,
-      notice_version: 'question-profile-p1',
+      notice_version: 'question-profile-trial-v2',
       updated_at: null,
     },
     failNextPatch409: false,
@@ -446,11 +447,16 @@ const server = createServer(async (req, res) => {
       if (expected !== state.preferences.revision) return sendJson(409, { detail: '记录已更新，请刷新后重试' })
 
       const body = JSON.parse(rawBody.toString('utf8'))
-      const allowedKeys = new Set(['record_enabled', 'teacher_share_enabled', 'history_enabled', 'notice_version'])
+      const allowedKeys = new Set(['record_enabled', 'ai_enabled', 'teacher_share_enabled', 'history_enabled', 'notice_version'])
       for (const k of Object.keys(body)) {
         if (!allowedKeys.has(k)) return sendJson(422, { detail: '提问记录请求字段无效' })
       }
-      if (body.notice_version !== undefined && body.notice_version !== null && body.notice_version !== 'question-profile-p1') {
+      if (
+        body.notice_version !== undefined
+        && body.notice_version !== null
+        && body.notice_version !== 'question-profile-trial-v2'
+        && body.notice_version !== 'question-profile-p1'
+      ) {
         return sendJson(422, { detail: '提问记录请求字段无效' })
       }
       if (body.record_enabled && !state.preferences.pilot_available) {
@@ -459,10 +465,12 @@ const server = createServer(async (req, res) => {
       state.preferences = {
         ...state.preferences,
         record_enabled: Boolean(body.record_enabled),
+        ai_enabled: Boolean(body.record_enabled && body.ai_enabled),
         teacher_share_enabled: false,
         history_enabled: false,
         generation: state.preferences.generation + 1,
         revision: state.preferences.revision + 1,
+        notice_version: body.record_enabled ? (body.notice_version || 'question-profile-trial-v2') : null,
         updated_at: new Date().toISOString(),
       }
       return sendJson(200, state.preferences, { ETag: `"${state.preferences.revision}"` })
@@ -758,7 +766,7 @@ try {
     state.gates.evidencePage2 = r1Gate
     await page.getByRole('button', { name: '加载更多记录' }).click()
     await page.getByRole('tab', { name: '语文' }).click()
-    await expect(card).toContainText('这个学科暂时只有少量可核对的记录')
+    await expect(card).toContainText('正在积累提问，记录足够后会自动更新')
     await expect(page.locator('.qp-evidence-card')).toHaveCount(1)
     r1Gate.release()
     await page.waitForTimeout(150)

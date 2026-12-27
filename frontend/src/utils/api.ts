@@ -10,22 +10,35 @@ import {
 } from './authSession'
 import {
   isValidQuestionInputOrigin,
+  normalizeFeedbackRating,
+  normalizeObservationUnit,
   resolveRevisionTag,
+  sanitizeAdminQuestionProfileSummary,
   serializeQuestionInputOrigin,
+  type AdminQuestionProfileObservation,
+  type AdminQuestionProfileSummary,
   type QuestionInputOrigin,
   type QuestionProfileCorrectionPayload,
   type QuestionProfileEvidenceItem,
   type QuestionProfileEvidencePage,
+  type QuestionProfileFeedbackPayload,
+  type QuestionProfileFeedbackRating,
+  type QuestionProfileFeedbackResult,
   type QuestionProfilePreferences,
   type QuestionProfilePreferencesUpdatePayload,
   type QuestionProfileSummary,
 } from './questionProfile'
 
 export type {
+  AdminQuestionProfileObservation,
+  AdminQuestionProfileSummary,
   QuestionInputOrigin,
   QuestionProfileCorrectionPayload,
   QuestionProfileEvidenceItem,
   QuestionProfileEvidencePage,
+  QuestionProfileFeedbackPayload,
+  QuestionProfileFeedbackRating,
+  QuestionProfileFeedbackResult,
   QuestionProfilePreferences,
   QuestionProfilePreferencesUpdatePayload,
   QuestionProfileSummary,
@@ -1170,6 +1183,7 @@ export async function fetchQuestionProfilePreferences(signal?: AbortSignal): Pro
   const headerEtag = readHeaderEtag(response.headers)
   return {
     ...response.data,
+    ai_enabled: Boolean(response.data.ai_enabled),
     etag: headerEtag || resolveRevisionTag(response.data.etag, response.data.revision),
   }
 }
@@ -1191,6 +1205,7 @@ export async function updateQuestionProfilePreferences(
   const headerEtag = readHeaderEtag(response.headers)
   return {
     ...response.data,
+    ai_enabled: Boolean(response.data.ai_enabled),
     etag: headerEtag || resolveRevisionTag(response.data.etag, response.data.revision),
   }
 }
@@ -1208,7 +1223,101 @@ export async function fetchQuestionProfileSummary(
     params: { subject: trimmed },
     headers: { 'Cache-Control': 'no-store' },
   })
-  return data
+  return {
+    ...data,
+    distinct_conversations: typeof data.distinct_conversations === 'number' && Number.isFinite(data.distinct_conversations)
+      ? Math.max(0, Math.trunc(data.distinct_conversations))
+      : 0,
+    known_conversations: typeof data.known_conversations === 'number' && Number.isFinite(data.known_conversations)
+      ? Math.max(0, Math.trunc(data.known_conversations))
+      : 0,
+    observations: (data.observations || []).map((obs) => {
+      const unit = normalizeObservationUnit(obs.unit)
+      const feedbackRevision = typeof obs.feedback_revision === 'number'
+        && Number.isInteger(obs.feedback_revision)
+        && obs.feedback_revision >= 0
+        ? obs.feedback_revision
+        : 0
+      return {
+        ...obs,
+        ...(typeof obs.observation_id === 'string' && obs.observation_id.trim()
+          ? { observation_id: obs.observation_id.trim() }
+          : {}),
+        ...(unit ? { unit } : {}),
+        rating: normalizeFeedbackRating(obs.rating),
+        feedback_revision: feedbackRevision,
+      }
+    }),
+  }
+}
+
+export async function submitQuestionProfileFeedback(
+  payload: QuestionProfileFeedbackPayload,
+  options: { ifMatchRevision?: number; signal?: AbortSignal } = {},
+): Promise<QuestionProfileFeedbackResult> {
+  const subject = payload.subject.trim()
+  const observationId = payload.observation_id.trim()
+  if (!subject) {
+    throw new Error('提交画像反馈必须指定学科')
+  }
+  if (!observationId) {
+    throw new Error('缺少画像观察标识，请刷新后重试')
+  }
+  if (payload.rating !== 'accurate' && payload.rating !== 'inaccurate' && payload.rating !== null) {
+    throw new Error('无效的画像反馈取值')
+  }
+  const prevRevision = typeof options.ifMatchRevision === 'number'
+    && Number.isInteger(options.ifMatchRevision)
+    && options.ifMatchRevision >= 0
+    ? options.ifMatchRevision
+    : 0
+  const { data } = await api.put<Partial<QuestionProfileFeedbackResult>>(
+    '/question-profile/me/feedback',
+    {
+      subject,
+      observation_id: observationId,
+      rating: payload.rating,
+    },
+    {
+      signal: options.signal,
+      headers: {
+        'If-Match': String(prevRevision),
+        'Cache-Control': 'no-store',
+      },
+    },
+  )
+  const nextRevision = typeof data.feedback_revision === 'number'
+    && Number.isInteger(data.feedback_revision)
+    && data.feedback_revision >= 0
+    ? data.feedback_revision
+    : prevRevision + 1
+  return {
+    observation_id: typeof data.observation_id === 'string' && data.observation_id.trim()
+      ? data.observation_id.trim()
+      : observationId,
+    rating: normalizeFeedbackRating(data.rating),
+    feedback_revision: nextRevision,
+  }
+}
+
+export async function fetchAdminStudentQuestionProfileSummary(
+  studentId: number,
+  subject: string,
+  signal?: AbortSignal,
+): Promise<AdminQuestionProfileSummary> {
+  if (!Number.isSafeInteger(studentId) || studentId <= 0) {
+    throw new Error('无效的学生标识')
+  }
+  const trimmed = subject.trim()
+  if (!trimmed) {
+    throw new Error('查询学生提问画像必须指定学科')
+  }
+  const { data } = await api.get<unknown>(`/question-profile/admin/students/${studentId}`, {
+    signal,
+    params: { subject: trimmed },
+    headers: { 'Cache-Control': 'no-store' },
+  })
+  return sanitizeAdminQuestionProfileSummary(data)
 }
 
 export async function fetchQuestionProfileEvidence(

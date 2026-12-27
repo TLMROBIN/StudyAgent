@@ -433,7 +433,7 @@ try {
 
     const deletesBeforeRetry = state.deleteCount
     await page.getByRole('button', { name: /重试读取/ }).tap()
-    await expect(page.locator('.qp-panel')).toContainText('这个学科暂时只有少量可核对的记录')
+    await expect(page.locator('.qp-panel')).toContainText('正在积累提问，记录足够后会自动更新')
     assert.equal(state.deleteCount, deletesBeforeRetry, 'retrying read must NEVER replay DELETE')
     assert.deepEqual(errors, [])
     await context.close()

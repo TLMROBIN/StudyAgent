@@ -1,8 +1,13 @@
 <script setup lang="ts">
-import { onMounted, reactive, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 
+import AdminStudentQuestionProfileDialog, {
+  type AdminProfileStudentTarget,
+} from '../components/AdminStudentQuestionProfileDialog.vue'
+import { useAuthStore } from '../stores/auth'
 import { api } from '../utils/api'
+import { AUTH_BOUNDARY_EVENT, SESSION_EXPIRED_EVENT } from '../utils/authSession'
 
 interface UserRow {
   id: number
@@ -68,11 +73,15 @@ const filters = reactive({
   grade: '',
   classroom_name: '',
 })
+const auth = useAuthStore()
+const isAdmin = computed(() => auth.user?.role === 'admin')
 const editDialogVisible = ref(false)
 const chatBanDialogVisible = ref(false)
 const chatBanSaving = ref(false)
 const chatBanStudent = ref<UserRow | null>(null)
 const chatBanForm = reactive({ endDate: '', reason: '' })
+const questionProfileDialogVisible = ref(false)
+const questionProfileStudent = ref<AdminProfileStudentTarget | null>(null)
 const editForm = reactive({
   id: 0,
   role: 'student',
@@ -290,8 +299,41 @@ function formatImportReason(reason: string) {
   return mapping[reason] || reason
 }
 
+function openQuestionProfileDialog(user: UserRow) {
+  if (!isAdmin.value || user.role !== 'student') return
+  questionProfileStudent.value = {
+    id: user.id,
+    username: user.username,
+    full_name: user.full_name,
+    grade_label: user.grade_label,
+    classroom_label: user.classroom_label,
+  }
+  questionProfileDialogVisible.value = true
+}
+
+function resetQuestionProfileDialog() {
+  questionProfileDialogVisible.value = false
+  questionProfileStudent.value = null
+}
+
+watch(
+  () => [auth.user?.id, auth.user?.role] as const,
+  ([userId, role], [prevId, prevRole]) => {
+    if (userId !== prevId || role !== prevRole || role !== 'admin') {
+      resetQuestionProfileDialog()
+    }
+  },
+)
+
 onMounted(async () => {
+  window.addEventListener(AUTH_BOUNDARY_EVENT, resetQuestionProfileDialog)
+  window.addEventListener(SESSION_EXPIRED_EVENT, resetQuestionProfileDialog)
   await Promise.all([loadUsers(), loadClassrooms()])
+})
+
+onBeforeUnmount(() => {
+  window.removeEventListener(AUTH_BOUNDARY_EVENT, resetQuestionProfileDialog)
+  window.removeEventListener(SESSION_EXPIRED_EVENT, resetQuestionProfileDialog)
 })
 </script>
 
@@ -440,7 +482,7 @@ onMounted(async () => {
           <button class="ghost-button" :disabled="usersLoading" @click="resetFilters">清空</button>
         </div>
       </div>
-      <article v-for="item in users" :key="item.id" class="table-row">
+      <article v-for="item in users" :key="item.id" class="table-row table-row-wrap">
         <strong>{{ item.full_name }}</strong>
         <span>{{ item.username }}</span>
         <span>{{ item.role === 'student' ? '学生' : item.role === 'teacher' ? '教师' : item.role }}</span>
@@ -451,6 +493,7 @@ onMounted(async () => {
         <span v-if="item.role === 'student'">
           {{ item.chat_banned ? `问答禁用至 ${formatChatBanTime(item.chat_banned_until)}（北京时间）` : '问答正常' }}
         </span>
+        <button v-if="isAdmin && item.role === 'student'" type="button" class="ghost-button" @click="openQuestionProfileDialog(item)">提问画像</button>
         <button v-if="item.role === 'student'" class="ghost-button" @click="openChatBanDialog(item)">问答权限</button>
         <button class="ghost-button" @click="openEditDialog(item)">编辑</button>
         <button class="ghost-button danger-text" @click="deleteUser(item)">删除</button>
@@ -499,4 +542,9 @@ onMounted(async () => {
       <button class="primary-button" @click="saveUserEdit">保存</button>
     </template>
   </el-dialog>
+  <AdminStudentQuestionProfileDialog
+    v-if="isAdmin"
+    v-model:visible="questionProfileDialogVisible"
+    :student="questionProfileStudent"
+  />
 </template>

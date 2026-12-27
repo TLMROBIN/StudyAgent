@@ -13,6 +13,7 @@ import {
   fetchQuestionProfilePreferences,
   fetchQuestionProfileSummary,
   patchQuestionProfileEvidence,
+  submitQuestionProfileFeedback,
   updateQuestionProfilePreferences,
 } from '../utils/api'
 import {
@@ -30,17 +31,24 @@ import {
   formatActionLabel,
   formatCampusTime,
   formatCorrectionBadge,
+  formatObservationComparison,
+  formatObservationCounts,
   formatSourceStatus,
+  formatSummaryWindowMeta,
   formatUptakeStatus,
+  isLegacyLocalOnlyNotice,
   isPilotAvailable,
   QUESTION_PROFILE_CORRECTION_OPTIONS,
   QUESTION_PROFILE_NOTICE_VERSION,
+  QUESTION_PROFILE_TRIAL_DISCLAIMER,
   resolveAvailableSubjects,
   resolveRevisionTag,
   saveGrowthReturnState,
   shouldShowQuestionProfileCard,
+  toggleFeedbackRating,
   type EvidenceCorrectionCode,
   type QuestionProfileEvidenceItem,
+  type QuestionProfileObservation,
   type QuestionProfilePreferences,
   type QuestionProfileSummary,
 } from '../utils/questionProfile'
@@ -67,6 +75,10 @@ const nextCursor = ref<string | null>(null)
 const evidenceExpanded = ref(false)
 const showAllObservations = ref(false)
 const statusAnnouncement = ref('')
+const optInAiEnabled = ref(false)
+const feedbackPendingIds = ref<Set<string>>(new Set())
+const feedbackErrors = ref<Record<string, { message: string; stale: boolean }>>({})
+const feedbackControllers = new Map<string, AbortController>()
 
 // Settings dialog state
 const settingsDialogOpen = ref(false)
@@ -122,8 +134,13 @@ const deletableSubjects = computed(() => (
 ))
 const canEnableRecord = computed(() => canStudentEnableRecording(preferences.value))
 const recordEnabled = computed(() => Boolean(preferences.value?.record_enabled))
+const aiEnabled = computed(() => Boolean(preferences.value?.ai_enabled))
+const isLegacyNotice = computed(() => isLegacyLocalOnlyNotice(preferences.value))
 const currentPrefTag = computed(() => resolveRevisionTag(preferences.value?.etag, preferences.value?.revision))
 const hasMoreEvidence = computed(() => Boolean(nextCursor.value))
+const windowMetaText = computed(() => (
+  summary.value ? formatSummaryWindowMeta(summary.value, activeSubject.value, 'student') : ''
+))
 
 const visibleObservations = computed(() => {
   const list = summary.value?.observations || []
@@ -146,14 +163,14 @@ const summaryHeadlineCopy = computed(() => {
   }
   if (!recordEnabled.value) {
     const subjectsLabel = availableSubjects.value.join('、') || '物理、语文'
-    return `默认关闭，不影响当前答疑。开启后仅记录开启后完成的${subjectsLabel}合规普通答疑，仅你自己可见。`
+    return `默认关闭，不影响当前答疑与成绩。开启后按近 28 天${subjectsLabel}合规新提问自然更新，记录不足时显示积累中。摘要仅本人和管理员可见，教师暂不可见。`
   }
   const st = summary.value?.status
   if (st === 'no_evidence') {
     return '这个学科暂时还没有可核对的提问记录。只有在开启记录后完成的合规普通答疑才会生成记录。'
   }
   if (st === 'collecting') {
-    return '这个学科暂时只有少量可核对的记录。积累到足够多道可独立识别的题后，才会展示有限的近期观察。'
+    return '正在积累提问，记录足够后会自动更新。'
   }
   if (st === 'disabled') {
     return '当前未开启提问记录。原有答疑体验保持不变。'
@@ -256,12 +273,22 @@ function invalidateOpenItemDialogs(reason: ProtectiveClearReason) {
   }
 }
 
+function clearFeedbackState() {
+  for (const controller of feedbackControllers.values()) {
+    controller.abort()
+  }
+  feedbackControllers.clear()
+  feedbackPendingIds.value = new Set()
+  feedbackErrors.value = {}
+}
+
 function invalidateSubjectReads() {
   subjectReadEpoch += 1
   subjectController?.abort()
   subjectController = null
   paginationController?.abort()
   paginationController = null
+  clearFeedbackState()
   loadingSubject.value = false
   loadingMoreEvidence.value = false
 }
@@ -333,6 +360,7 @@ function resetAllState() {
   nextCursor.value = null
   evidenceExpanded.value = false
   showAllObservations.value = false
+  optInAiEnabled.value = false
   settingsDialogOpen.value = false
   settingsConflictError.value = ''
   pauseDialogOpen.value = false
@@ -869,10 +897,11 @@ async function loadMoreEvidence() {
   }
 }
 
-async function enableRecording() {
+async function enableRecording(options: { aiEnabled?: boolean } = {}) {
   if (!preferences.value || !preferences.value.pilot_available || !canEnableRecord.value || savingPreference.value) {
     return
   }
+  const nextAiEnabled = Boolean(options.aiEnabled ?? optInAiEnabled.value)
   const opEpoch = requestEpoch
   const opGen = generation()
   const opUserId = auth.user?.id
@@ -882,6 +911,7 @@ async function enableRecording() {
     const updated = await updateQuestionProfilePreferences(
       {
         record_enabled: true,
+        ai_enabled: nextAiEnabled,
         teacher_share_enabled: false,
         history_enabled: false,
         notice_version: QUESTION_PROFILE_NOTICE_VERSION,
@@ -889,10 +919,13 @@ async function enableRecording() {
       currentPrefTag.value,
     )
     if (!isSameAuthContext(opEpoch, opGen, opUserId)) return
+    optInAiEnabled.value = false
     preferences.value = updated
     available.value = shouldShowQuestionProfileCard(updated)
-    statusAnnouncement.value = '已开启我的提问记录，仅记录开启后完成的试点学科合规答疑。'
-    ElMessage.success('已开启我的提问记录')
+    statusAnnouncement.value = updated.ai_enabled
+      ? '已开启我的提问记录，并允许学校 AI 分析新文字提问（不占答疑次数）。'
+      : '已开启我的提问记录（只用校内规则判断），仅记录开启后完成的合规新提问。'
+    ElMessage.success(updated.ai_enabled ? '已开启提问记录与学校 AI 分析' : '已开启我的提问记录')
     const subjects = resolveAvailableSubjects(updated)
     if (subjects.length && !subjects.includes(activeSubject.value)) {
       subjectViewEpoch += 1
@@ -915,6 +948,160 @@ async function enableRecording() {
   } finally {
     if (opEpoch === requestEpoch) {
       savingPreference.value = false
+    }
+  }
+}
+
+async function setAiAnalysisEnabled(nextEnabled: boolean) {
+  if (!preferences.value || !preferences.value.record_enabled || savingPreference.value) {
+    return
+  }
+  if (nextEnabled && (!preferences.value.pilot_available || !canEnableRecord.value)) {
+    return
+  }
+  const opEpoch = requestEpoch
+  const opGen = generation()
+  const opUserId = auth.user?.id
+  savingPreference.value = true
+  settingsConflictError.value = ''
+  try {
+    const updated = await updateQuestionProfilePreferences(
+      {
+        record_enabled: true,
+        ai_enabled: nextEnabled,
+        teacher_share_enabled: false,
+        history_enabled: false,
+        notice_version: QUESTION_PROFILE_NOTICE_VERSION,
+      },
+      currentPrefTag.value,
+    )
+    if (!isSameAuthContext(opEpoch, opGen, opUserId)) return
+    preferences.value = updated
+    available.value = shouldShowQuestionProfileCard(updated)
+    clearLocalProfileView()
+    if (updated.ai_enabled) {
+      statusAnnouncement.value = '已开启学校 AI 分析，画像将从现在起重新积累，旧摘要和相关反馈不再显示。'
+      ElMessage.success('已开启学校 AI 分析，画像将从现在起重新积累')
+    } else {
+      statusAnnouncement.value = '已关闭学校 AI 分析，后续不再外发，画像将从现在起重新积累，原答疑对话保留。'
+      ElMessage.success('已关闭学校 AI 分析，后续不再外发，画像将从现在起重新积累')
+    }
+    const subjects = resolveAvailableSubjects(updated)
+    if (subjects.length && !subjects.includes(activeSubject.value)) {
+      subjectViewEpoch += 1
+      activeSubject.value = subjects[0]
+    }
+    if (updated.pilot_available && updated.record_enabled && subjects.includes(activeSubject.value)) {
+      await loadSubjectData(activeSubject.value, { epoch: opEpoch })
+    }
+  } catch (error) {
+    if (!isSameAuthContext(opEpoch, opGen, opUserId)) return
+    const status = extractHttpStatus(error)
+    if (status === 409 || status === 428) {
+      settingsConflictError.value = '你的设置在别处已更新或试点状态已变化，请先刷新最新状态后再操作。'
+      ElMessage.warning('设置版本已更新，请刷新后再试')
+    } else {
+      ElMessage.error(extractApiMessage(error, '更新学校 AI 分析设置失败，请稍后重试'))
+    }
+  } finally {
+    if (opEpoch === requestEpoch) {
+      savingPreference.value = false
+    }
+  }
+}
+
+function isObservationFeedbackBusy(observationId?: string): boolean {
+  return Boolean(observationId && feedbackPendingIds.value.has(observationId))
+}
+
+async function submitObservationFeedback(
+  obs: QuestionProfileObservation,
+  clicked: 'accurate' | 'inaccurate',
+) {
+  const observationId = obs.observation_id?.trim()
+  if (!observationId || feedbackPendingIds.value.has(observationId)) return
+  if (!preferences.value?.pilot_available || !preferences.value?.record_enabled) return
+
+  const opEpoch = requestEpoch
+  const opGen = generation()
+  const opUserId = auth.user?.id
+  const subject = activeSubject.value
+  const viewEpoch = subjectViewEpoch
+  const subEpoch = subjectReadEpoch
+  const readCtx: SubjectReadContext = { opEpoch, opGen, opUserId, subject, viewEpoch, subEpoch }
+  const nextRating = toggleFeedbackRating(obs.rating, clicked)
+
+  const controller = new AbortController()
+  feedbackControllers.get(observationId)?.abort()
+  feedbackControllers.set(observationId, controller)
+  const nextPending = new Set(feedbackPendingIds.value)
+  nextPending.add(observationId)
+  feedbackPendingIds.value = nextPending
+  if (feedbackErrors.value[observationId]) {
+    const nextErrors = { ...feedbackErrors.value }
+    delete nextErrors[observationId]
+    feedbackErrors.value = nextErrors
+  }
+
+  try {
+    const result = await submitQuestionProfileFeedback(
+      { subject, observation_id: observationId, rating: nextRating },
+      { ifMatchRevision: obs.feedback_revision ?? 0, signal: controller.signal },
+    )
+    if (!isSubjectReadValid(readCtx) || controller.signal.aborted) {
+      return
+    }
+    if (summary.value) {
+      summary.value = {
+        ...summary.value,
+        observations: summary.value.observations.map((item) => (
+          item.observation_id === result.observation_id
+            ? { ...item, rating: result.rating, feedback_revision: result.feedback_revision }
+            : item
+        )),
+      }
+    }
+    if (result.rating === 'accurate') {
+      statusAnnouncement.value = '已标记这条评价为「准」。'
+    } else if (result.rating === 'inaccurate') {
+      statusAnnouncement.value = '已标记这条评价为「不准」。'
+    } else {
+      statusAnnouncement.value = '已撤销这条评价的反馈。'
+    }
+  } catch (error) {
+    if (!isSubjectReadValid({ ...readCtx, requireReadable: false }) || controller.signal.aborted) {
+      return
+    }
+    const status = extractHttpStatus(error)
+    if (status === 409) {
+      feedbackErrors.value = {
+        ...feedbackErrors.value,
+        [observationId]: {
+          message: '画像内容已更新，这条评价已过期。',
+          stale: true,
+        },
+      }
+      statusAnnouncement.value = '画像内容已更新，请刷新画像后再评价。'
+    } else if (status === 403 || status === 404) {
+      await syncDisabledStateAfterRead(opEpoch, opGen, opUserId, subject, viewEpoch)
+    } else {
+      feedbackErrors.value = {
+        ...feedbackErrors.value,
+        [observationId]: {
+          message: extractApiMessage(error, '反馈保存失败，请稍后重试。'),
+          stale: false,
+        },
+      }
+      statusAnnouncement.value = '反馈保存失败，请稍后重试。'
+    }
+  } finally {
+    if (feedbackControllers.get(observationId) === controller) {
+      feedbackControllers.delete(observationId)
+    }
+    if (isSameSubjectContext(opEpoch, opGen, opUserId, subject, viewEpoch) && subEpoch === subjectReadEpoch) {
+      const afterPending = new Set(feedbackPendingIds.value)
+      afterPending.delete(observationId)
+      feedbackPendingIds.value = afterPending
     }
   }
 }
@@ -968,12 +1155,14 @@ async function confirmPauseRecording(alsoDeleteAll: boolean) {
       const updated = await updateQuestionProfilePreferences(
         {
           record_enabled: false,
+          ai_enabled: false,
           teacher_share_enabled: false,
           history_enabled: false,
         },
         currentPrefTag.value,
       )
       if (!isSameAuthContext(opEpoch, opGen, opUserId)) return
+      optInAiEnabled.value = false
       preferences.value = updated
       activePrefs = updated
       clearLocalProfileView()
@@ -1033,10 +1222,14 @@ async function confirmPauseRecording(alsoDeleteAll: boolean) {
 
 function handleRecordSwitchChange(nextValue: boolean | string | number) {
   if (nextValue === true) {
-    void enableRecording()
+    void enableRecording({ aiEnabled: false })
   } else {
     requestPauseRecording()
   }
+}
+
+function handleAiSwitchChange(nextValue: boolean | string | number) {
+  void setAiAnalysisEnabled(nextValue === true)
 }
 
 function locateConversation(item: QuestionProfileEvidenceItem) {
@@ -1693,6 +1886,16 @@ onBeforeUnmount(() => {
           <span class="detail-chip qp-status-chip" :data-active="recordEnabled && pilotAvailable">
             {{ statusBadgeText }}
           </span>
+          <span
+            v-if="recordEnabled && pilotAvailable"
+            class="detail-chip qp-mode-chip"
+            :data-ai="aiEnabled"
+          >
+            {{ aiEnabled ? '学校 AI 分析已开' : '只用校内规则判断' }}
+          </span>
+          <span v-if="isLegacyNotice" class="detail-chip detail-chip--muted">
+            旧版仅本人本地
+          </span>
         </div>
       </div>
       <div class="qp-header-actions">
@@ -1701,7 +1904,7 @@ onBeforeUnmount(() => {
           type="button"
           class="qp-primary-btn"
           :disabled="savingPreference || loadingPrefs"
-          @click="enableRecording"
+          @click="enableRecording()"
         >
           {{ savingPreference ? '正在开启…' : '开启提问记录' }}
         </button>
@@ -1728,7 +1931,21 @@ onBeforeUnmount(() => {
     <template v-else-if="preferences">
       <!-- Default-off or globally paused compact view -->
       <div v-if="!recordEnabled || !pilotAvailable" class="qp-compact-body">
+        <p v-if="pilotAvailable" class="qp-trial-banner" role="note">
+          {{ QUESTION_PROFILE_TRIAL_DISCLAIMER }}
+        </p>
         <p class="panel-subcopy qp-copy">{{ summaryHeadlineCopy }}</p>
+        <label v-if="!recordEnabled && canEnableRecord" class="qp-ai-optin">
+          <input
+            v-model="optInAiEnabled"
+            type="checkbox"
+            :disabled="savingPreference || loadingPrefs"
+          />
+          <span>
+            <strong>允许学校 AI 分析新文字提问（可选，默认关闭）</strong>
+            <small>勾选后，每次只分析一条符合条件的新文字提问（不占答疑次数），不发送历史记录、图片、附件、模板和身份信息。不勾选则只用校内规则判断；开启后可随时单独切换，切换后画像会从更改那一刻重新积累，旧摘要和相关反馈不再显示，原答疑对话保留。</small>
+          </span>
+        </label>
         <div v-if="!pilotAvailable || preferences.generation > 0" class="qp-compact-actions">
           <button
             v-if="recordEnabled && !pilotAvailable"
@@ -1750,6 +1967,16 @@ onBeforeUnmount(() => {
 
       <!-- Enabled self-check view -->
       <div v-else class="qp-active-body">
+        <p class="qp-trial-banner" role="note">
+          {{ QUESTION_PROFILE_TRIAL_DISCLAIMER }}
+          <template v-if="isLegacyNotice">
+            当前为旧版仅本人本地授权，未向管理员或学校 AI 开放。
+          </template>
+          <template v-else>
+            摘要仅本人和管理员可见，教师暂不可见；评价反馈不影响成绩。
+          </template>
+        </p>
+
         <div class="qp-subject-bar" role="tablist" aria-label="试点学科切换">
           <button
             v-for="subj in availableSubjects"
@@ -1782,26 +2009,79 @@ onBeforeUnmount(() => {
 
             <template v-if="summary?.status === 'ready' && visibleObservations.length">
               <p class="qp-window-meta">
-                近 {{ summary.window_days }} 天 · {{ activeSubject }} · 可对照独立题 {{ summary.known_tasks }} / {{ summary.distinct_tasks }} 道（仅作个人自查，不作评价或评分）
+                {{ windowMetaText }}
               </p>
               <div class="qp-observation-list">
                 <article
                   v-for="(obs, idx) in visibleObservations"
-                  :key="`${obs.action}-${idx}`"
+                  :key="obs.observation_id || `${obs.action}-${idx}`"
                   class="qp-observation-card"
                 >
                   <p class="qp-observation-text">{{ obs.description }}</p>
                   <div class="detail-chip-group qp-meta-chips">
                     <span class="detail-chip">{{ formatActionLabel(obs.action) }}</span>
-                    <span class="detail-chip">支持题数：{{ obs.supporting_tasks }} 道</span>
-                    <span class="detail-chip">可对照题数：{{ obs.source_count }} 道</span>
+                    <span class="detail-chip">{{ formatObservationCounts(obs).supportLabel }}</span>
+                    <span class="detail-chip">{{ formatObservationCounts(obs).sourceLabel }}</span>
                     <span v-if="obs.after_hint === true" class="detail-chip qp-chip-hint">
                       提示后出现（非独立理解）
                     </span>
                   </div>
                   <p v-if="obs.comparison" class="qp-footnote">
-                    分段对照：前 14 天 {{ obs.comparison.previous.supporting_tasks }} / {{ obs.comparison.previous.known_tasks }} 道，近 14 天 {{ obs.comparison.recent.supporting_tasks }} / {{ obs.comparison.recent.known_tasks }} 道（按同期实际可对照题统计）。
+                    {{ formatObservationComparison(obs) }}
                   </p>
+                  <div
+                    v-if="obs.observation_id"
+                    class="qp-feedback-bar"
+                    role="group"
+                    :aria-label="`对「${formatActionLabel(obs.action)}」这条评价的准确性反馈`"
+                  >
+                    <span class="qp-feedback-label">这条判断</span>
+                    <div class="qp-feedback-actions">
+                      <button
+                        type="button"
+                        :class="['qp-feedback-btn', { 'qp-feedback-btn--active': obs.rating === 'accurate' }]"
+                        :aria-pressed="obs.rating === 'accurate'"
+                        :aria-busy="isObservationFeedbackBusy(obs.observation_id)"
+                        :disabled="isObservationFeedbackBusy(obs.observation_id)"
+                        @click="submitObservationFeedback(obs, 'accurate')"
+                      >
+                        {{ obs.rating === 'accurate' ? '✓ 准' : '准' }}
+                      </button>
+                      <button
+                        type="button"
+                        :class="['qp-feedback-btn', { 'qp-feedback-btn--active-warn': obs.rating === 'inaccurate' }]"
+                        :aria-pressed="obs.rating === 'inaccurate'"
+                        :aria-busy="isObservationFeedbackBusy(obs.observation_id)"
+                        :disabled="isObservationFeedbackBusy(obs.observation_id)"
+                        @click="submitObservationFeedback(obs, 'inaccurate')"
+                      >
+                        {{ obs.rating === 'inaccurate' ? '✓ 不准' : '不准' }}
+                      </button>
+                      <span
+                        v-if="isObservationFeedbackBusy(obs.observation_id)"
+                        class="qp-feedback-busy"
+                        role="status"
+                      >
+                        保存中…
+                      </span>
+                    </div>
+                  </div>
+                  <div
+                    v-if="obs.observation_id && feedbackErrors[obs.observation_id]"
+                    class="qp-feedback-error"
+                    role="alert"
+                  >
+                    <span>{{ feedbackErrors[obs.observation_id].message }}</span>
+                    <button
+                      v-if="feedbackErrors[obs.observation_id].stale"
+                      type="button"
+                      class="ghost-button qp-feedback-refresh-btn"
+                      :disabled="loadingSubject"
+                      @click="retryLoadSubjectData"
+                    >
+                      刷新画像
+                    </button>
+                  </div>
                 </article>
               </div>
               <button
@@ -1815,7 +2095,7 @@ onBeforeUnmount(() => {
             </template>
 
             <p v-if="summary?.coverage_truncated" class="qp-footnote">
-              说明：近期记录超出单次聚合上限，暂不生成近期总结，可展开核对逐条记录。
+              说明：近四周记录较多，当前摘要仅按近四周最近 120 条记录统计。
             </p>
             <p v-if="summary?.records_may_be_incomplete" class="qp-footnote">
               说明：部分记录可能因排队或重试限制未能生成，不影响你的正常答疑。
@@ -1954,7 +2234,7 @@ onBeforeUnmount(() => {
           <div class="qp-setting-copy">
             <strong>保存提问记录</strong>
             <p>
-              仅记录开启后完成的试点学科合规普通答疑，仅你自己可见。
+              开启后按近 28 天物理、语文合规新提问自然更新；摘要仅本人和管理员可见，教师暂不可见。
               <template v-if="!pilotAvailable">校方试点当前已暂停，无法新开启，但你仍可关闭或删除已有记录。</template>
             </p>
           </div>
@@ -1966,10 +2246,31 @@ onBeforeUnmount(() => {
           />
         </div>
 
+        <div :class="['qp-setting-row', { 'qp-setting-row--locked': !recordEnabled }]">
+          <div class="qp-setting-copy">
+            <strong>学校 AI 分析新文字提问</strong>
+            <p>
+              开启后，每次只分析一条符合条件的新文字提问（不占答疑次数），不发送历史记录、图片、附件、模板和身份信息；关闭后不再外发，改为只用校内规则判断。
+            </p>
+            <p class="qp-setting-warn">
+              切换提示：开启或关闭此开关都会从更改那一刻重新积累画像，旧摘要和相关反馈不再显示，原答疑对话保留。
+              <template v-if="isLegacyNotice">
+                当前为旧版仅本人本地授权，开启学校 AI 将按新版试行说明生效（本人和管理员可见摘要）。
+              </template>
+            </p>
+          </div>
+          <el-switch
+            :model-value="aiEnabled"
+            :disabled="savingPreference || !recordEnabled || (!aiEnabled && !canEnableRecord)"
+            aria-label="学校 AI 分析新文字提问开关"
+            @change="handleAiSwitchChange"
+          />
+        </div>
+
         <div class="qp-setting-row qp-setting-row--locked">
           <div class="qp-setting-copy">
             <strong>分享给任课老师</strong>
-            <p>当前试点阶段未开放（默认关闭，不会向任何老师展示你的提问记录）。</p>
+            <p>当前试行阶段暂不对教师开放（默认关闭，不会向任何老师展示你的提问记录）。</p>
           </div>
           <el-switch :model-value="false" disabled aria-label="分享给任课老师（当前阶段未开放）" />
         </div>
@@ -2161,7 +2462,7 @@ onBeforeUnmount(() => {
         </p>
         <template v-else>
           <p class="qp-copy">
-            将删除你全部学科的提问记录并重置记录世代，删除后不可撤销。你原有的答疑对话仍保留在「对话历史」中。
+            将删除你全部学科的提问记录，并从现在起重新积累，删除后不可撤销。你原有的答疑对话仍保留在「对话历史」中。
           </p>
           <label class="qp-confirm-check">
             <input v-model="deleteAllConfirmed" type="checkbox" />
@@ -2236,6 +2537,137 @@ onBeforeUnmount(() => {
   border-color: rgba(15, 118, 110, 0.35);
   background: rgba(15, 118, 110, 0.1);
   color: var(--brand);
+}
+
+.qp-mode-chip[data-ai="true"] {
+  border-color: rgba(15, 118, 110, 0.35);
+  background: rgba(15, 118, 110, 0.08);
+  color: var(--brand);
+}
+
+.qp-trial-banner {
+  margin: 0;
+  padding: 10px 12px;
+  border: 1px solid rgba(183, 93, 45, 0.28);
+  border-radius: 12px;
+  background: rgba(183, 93, 45, 0.06);
+  color: var(--ink);
+  font-size: 13px;
+  line-height: 1.55;
+}
+
+.qp-ai-optin {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  min-height: 44px;
+  padding: 12px 14px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--panel-strong);
+  cursor: pointer;
+}
+
+.qp-ai-optin input {
+  margin-top: 4px;
+  flex-shrink: 0;
+  width: 18px;
+  height: 18px;
+}
+
+.qp-ai-optin span {
+  display: grid;
+  gap: 4px;
+  min-width: 0;
+}
+
+.qp-ai-optin small {
+  color: var(--muted);
+  font-size: 13px;
+  line-height: 1.55;
+}
+
+.qp-feedback-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding-top: 8px;
+  border-top: 1px dashed var(--line);
+}
+
+.qp-feedback-label,
+.qp-feedback-busy {
+  font-size: 13px;
+  color: var(--muted);
+}
+
+.qp-feedback-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.qp-feedback-btn {
+  min-height: 44px;
+  min-width: 72px;
+  padding: 6px 14px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: #ffffff;
+  color: var(--ink);
+  font-size: 14px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: border-color 140ms ease, background-color 140ms ease, color 140ms ease;
+}
+
+.qp-feedback-btn:focus-visible,
+.qp-feedback-refresh-btn:focus-visible {
+  outline: none;
+  box-shadow: var(--focus-ring);
+}
+
+.qp-feedback-btn:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
+}
+
+.qp-feedback-btn--active {
+  border-color: var(--brand);
+  background: rgba(15, 118, 110, 0.12);
+  color: var(--brand);
+  font-weight: 700;
+}
+
+.qp-feedback-btn--active-warn {
+  border-color: var(--brand-2);
+  background: rgba(183, 93, 45, 0.12);
+  color: var(--brand-2);
+  font-weight: 700;
+}
+
+.qp-feedback-error {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 12px;
+  border: 1px solid rgba(185, 28, 28, 0.28);
+  border-radius: 10px;
+  background: rgba(254, 242, 242, 0.9);
+  color: #991b1b;
+  font-size: 13px;
+  line-height: 1.5;
+}
+
+.qp-feedback-refresh-btn {
+  min-height: 36px;
+  padding: 4px 12px;
+  border-radius: 10px;
 }
 
 .qp-header-actions,
@@ -2445,6 +2877,10 @@ onBeforeUnmount(() => {
   line-height: 1.55;
 }
 
+.qp-setting-copy .qp-setting-warn {
+  color: var(--brand-2);
+}
+
 .qp-danger-zone {
   display: grid;
   gap: 10px;
@@ -2541,16 +2977,20 @@ onBeforeUnmount(() => {
   .qp-compact-actions,
   .qp-evidence-toolbar,
   .qp-evidence-actions,
-  .qp-subject-bar {
+  .qp-subject-bar,
+  .qp-feedback-bar,
+  .qp-feedback-error {
     display: none !important;
   }
 }
 
 :global(.qp-dialog) {
   max-height: 90dvh;
+  height: auto;
+  align-self: center;
   display: flex;
   flex-direction: column;
-  margin: 0 auto !important;
+  margin: auto !important;
 }
 
 :global(.qp-dialog .el-dialog__body) {
