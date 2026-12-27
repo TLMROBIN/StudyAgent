@@ -88,10 +88,12 @@ def prompt(context: ListeningContext, target: Target, history: list[tuple[str, s
 学生改口后只核对最新解释，照顾同题不同推理途径。短答结合真实上一问，省略不等于错误。
 真正给出理由和联系且能由原题前文支持时选 close。只猜结果、抄导师话、没有证据均不能 close。
 单独求助选 help，含解释的犹豫继续按证据判。明确换题选 change。索取、猜测或试探整题最终答案均选 boundary。
-一轮最多查一个缺口，已有同类追问且没有新依据就选 pause。范围不清选 scope，图证据缺失不推断。
+一轮最多查一个缺口，已有同类追问且没有新依据就选 pause。范围不清选 probe、gap 填 scope，图证据缺失不推断。
 只输出一个 JSON 对象，键为 action、gap、evidence、support、grounding。不输出自然语言、推理、答案或额外字段。
 action 只可为 probe / close / help / change / boundary / pause。probe 须给 gap，值为 basis / link /
-referent / condition / diagram / scope。其余 gap 为 null。evidence 引用当前学生片段编号，从 1 起。
+referent / condition / diagram / scope。其余 gap 为 null。evidence 只引用当前学生片段，用从 1 起的整数编号，不重复，最多 4 个。
+probe 和 close 的 evidence 不能为空；probe 引用要追问的片段，即使这句还没给出依据。其他动作没有引用时填 []。
+probe 格式示例：{"action":"probe","gap":"link","evidence":[1],"support":"none","grounding":null}。
 close 必须引用当前与理由相关的片段，support 为 reason_and_connection，其余为 none。
 仅 close 填 grounding，形如 {"basis":"question","reason":"p1","connection":"s1","latest":"s1","withdrawn":[]}，其余填 null。
 basis 只能指明题内条件 question、上一问定焦 anchor 或可用图 diagram。
