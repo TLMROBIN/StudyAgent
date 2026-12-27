@@ -79,6 +79,9 @@ class BaseStore(ABC):
         previous: str | None, family: str, ttl: int, due_ms: int | None = None,
     ) -> bool: ...
 
+    @abstractmethod
+    def retain_family(self, current: str, refresh: str, family: str, expected: str, value: str) -> bool: ...
+
     @staticmethod
     def delivery_tombstone(family: str) -> str:
         return f"handoff_revoked:{family}"
@@ -222,6 +225,17 @@ class MemoryStore(BaseStore):
             self._values.pop(access, None)
             if members in self._sets:
                 self._sets[members].discard(family)
+
+    def retain_family(self, current: str, refresh: str, family: str, expected: str, value: str) -> bool:
+        with self._lock:
+            for key in (current, refresh):
+                self._cleanup_if_expired(key)
+            active = self._values.get(current)
+            record = self._values.get(refresh)
+            if not active or active.value != family or not record or record.value != expected:
+                return False
+            self._values[refresh] = StoredValue(value, record.expires_at)
+            return True
 
     def sadd(self, key: str, value: str) -> None:
         with self._lock:
@@ -376,6 +390,13 @@ class RedisStore(BaseStore):
     end
     return 0
     """
+    _RETAIN_FAMILY = """
+    if redis.call('GET', KEYS[1]) ~= ARGV[1] or redis.call('GET', KEYS[2]) ~= ARGV[2] then
+      return 0
+    end
+    redis.call('SET', KEYS[2], ARGV[3], 'KEEPTTL')
+    return 1
+    """
     _REVOKE_DELIVERY = """
     redis.call('SET', KEYS[5], '1', 'EX', ARGV[2])
     if redis.call('GET', KEYS[1]) == ARGV[1] then
@@ -514,6 +535,7 @@ class RedisStore(BaseStore):
         self._delete_if_equal = self.client.register_script(self._DELETE_IF_EQUAL)
         self._stage_delivery_member = self.client.register_script(self._STAGE_DELIVERY_MEMBER)
         self._publish_family = self.client.register_script(self._PUBLISH_FAMILY)
+        self._retain_family = self.client.register_script(self._RETAIN_FAMILY)
         self._revoke_delivery = self.client.register_script(self._REVOKE_DELIVERY)
 
     def ping(self) -> None:
@@ -557,6 +579,11 @@ class RedisStore(BaseStore):
     ) -> None:
         keys = [self._key(k) for k in (current, members, refresh, access, self.delivery_tombstone(family))]
         self._revoke_delivery(keys=keys, args=[family, ttl])
+
+    def retain_family(self, current: str, refresh: str, family: str, expected: str, value: str) -> bool:
+        return bool(self._retain_family(
+            keys=[self._key(current), self._key(refresh)], args=[family, expected, value],
+        ))
 
     def sadd(self, key: str, value: str) -> None:
         self.client.sadd(self._key(key), value)

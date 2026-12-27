@@ -27,12 +27,14 @@ COUNTS = (
     "bindings_upgraded", "bindings_created", "skipped", "conflicts",
 )
 LIMITS = dict(campus_school_id=128, external_id=128, number=64, name=64, class_name=50)
+REQUIRED_FIELDS = LIMITS.keys() | {"grade_level"}
 GRADES = {str(grade): grade for grade in HIGH_SCHOOL_GRADE_LABELS}
 GRADES.update({label: grade for grade, label in HIGH_SCHOOL_GRADE_LABELS.items()})
 
 
-def class_key(name):
+def class_key(name, grade):
     name = normalize("NFKC", name).strip()
+    name = name.removeprefix(HIGH_SCHOOL_GRADE_LABELS[grade]).strip()
     match = re.fullmatch(r"([1-9][0-9]*)\s*班?", name)
     return match[1] if match else name
 
@@ -80,7 +82,7 @@ def sync_student(db, entry, grade):
     if user and (
         user.role != UserRole.STUDENT or not user.is_active or user.graduated_at is not None
         or normalize("NFKC", user.full_name).strip() != name
-        or user.grade not in (None, grade)
+        or (user.grade is not None and GRADES.get(str(user.grade)) != grade)
         or (user.grade is not None and user.last_grade_promotion_year is not None
             and user.last_grade_promotion_year < promotion_year)
         or (not binding and user.student_no not in (None, number))
@@ -96,10 +98,23 @@ def sync_student(db, entry, grade):
     ).limit(1)) is not None:
         raise ValueError
 
-    rooms = [room for room in db.scalars(select(Classroom).where(Classroom.grade == grade))
-             if class_key(room.name) == class_key(classroom_label)]
-    if len(rooms) > 1:
+    key = class_key(classroom_label, grade)
+    if not key:
         raise ValueError
+    grade_label = HIGH_SCHOOL_GRADE_LABELS[grade]
+    classrooms = db.scalars(select(Classroom).where(Classroom.grade.in_((grade, str(grade), grade_label)))).all()
+    rooms = [room for room in classrooms if class_key(room.name, grade) == key]
+    if len(rooms) > 1:
+        occupied = db.scalars(select(Classroom).where(
+            Classroom.id.in_([room.id for room in rooms]),
+            or_(
+                select(User.id).where(User.classroom_id == Classroom.id).exists(),
+                select(CampusRosterStudent.number).where(CampusRosterStudent.classroom_id == Classroom.id).exists(),
+            ),
+        )).all()
+        if len(occupied) != 1:
+            raise ValueError
+        rooms = occupied
     room = rooms[0] if rooms else None
     roster = db.get(CampusRosterStudent, (school, number))
     if roster and (
@@ -111,7 +126,8 @@ def sync_student(db, entry, grade):
         raise ValueError
 
     if room is None:
-        room = Classroom(grade=grade, name=classroom_label)
+        room_name = (key if grade == 2 else f"{key}班") if key.isascii() and key.isdecimal() else classroom_label
+        room = Classroom(grade=classrooms[0].grade if classrooms else grade, name=room_name)
         db.add(room)
         counts["classrooms_created"] += 1
     if roster is None:
@@ -123,6 +139,7 @@ def sync_student(db, entry, grade):
 
     if user is None:
         user = new_campus_user(username, name, UserRole.STUDENT, room)
+        user.grade = grade
         db.add(user)
         db.flush()
         counts["users_created"] += 1
@@ -159,7 +176,7 @@ def backup_database(database, output):
         raise
 
 
-def sync_bindings(rows, database, *, apply=False, excluded=(), rollback_out=None, school_id=""):
+def sync_bindings(rows, database, *, apply=False, excluded=(), rollback_out=None, school_id="", expected_school_id=None):
     totals = {grade: Counter(dict.fromkeys(COUNTS, 0))
               for grade in HIGH_SCHOOL_GRADE_LABELS}
     totals["unknown"] = Counter(conflicts=0)
@@ -177,14 +194,16 @@ def sync_bindings(rows, database, *, apply=False, excluded=(), rollback_out=None
                 grade = GRADES.get(str(entry.get("grade_level"))) if isinstance(entry, dict) else None
                 counts = totals[grade or "unknown"]
                 try:
-                    if grade is None or entry.keys() != LIMITS.keys() | {"grade_level"}:
+                    if (grade is None or not REQUIRED_FIELDS <= entry.keys()
+                            or entry.keys() - REQUIRED_FIELDS - {"unique_name_in_class"}
+                            or type(entry.get("unique_name_in_class", False)) is not bool):
                         raise ValueError
                     fields = {key: verified_text(entry[key], limit, normalize_label=key in {"name", "class_name"})
                               for key, limit in LIMITS.items()}
                     school = fields["campus_school_id"]
-                    if school_id and school_id != school:
+                    if (school_id and school_id != school) or (expected_school_id is not None and expected_school_id != school):
                         raise ValueError
-                    if class_key(fields["class_name"]) in excluded:
+                    if class_key(fields["class_name"], grade) in {class_key(name, grade) for name in excluded}:
                         counts["skipped"] += 1
                         continue
                     number = (school, fields["number"])
@@ -201,7 +220,12 @@ def sync_bindings(rows, database, *, apply=False, excluded=(), rollback_out=None
             if apply and not any(counts["conflicts"] for counts in totals.values()):
                 if rollback_out is not None:
                     backup_database(database, rollback_out)
-                db.commit()
+                try:
+                    db.commit()
+                except BaseException:
+                    if rollback_out is not None:
+                        rollback_out.unlink(missing_ok=True)
+                    raise
             else:
                 db.rollback()
     finally:
@@ -213,6 +237,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--input", type=Path, required=True)
     parser.add_argument("--db", type=Path, help="Existing SQLite database path")
+    parser.add_argument("--expected-school-id", help="Require every row to belong to this school")
     parser.add_argument("--exclude-classes", nargs="+", default=[], metavar="CLASS")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--dry-run", action="store_true", help="Report counts and roll back (default)")
@@ -230,10 +255,11 @@ def main():
         database = database.resolve(strict=True)
         if not database.is_file():
             raise ValueError
-        excluded = {class_key(name) for option in args.exclude_classes for name in option.split(",")}
+        excluded = {name for option in args.exclude_classes for name in option.split(",")}
         totals = sync_bindings(
             parse(args.input.read_bytes()), database, apply=args.apply, excluded=excluded,
             rollback_out=args.rollback_out, school_id=settings.campus_sso_school_id,
+            expected_school_id=args.expected_school_id,
         )
     except (Fault, OSError, ValueError, SQLAlchemyError, sqlite3.Error):
         totals = {"unknown": Counter(conflicts=1)}

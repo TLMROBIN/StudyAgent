@@ -105,3 +105,103 @@ def test_any_conflict_rolls_back_independent_creations(database, tmp_path, kind)
         assert db.scalar(select(Classroom)) is None
         assert db.scalar(select(CampusRosterStudent)) is None
         assert db.scalar(select(CampusIdentity).where(CampusIdentity.number == "001")) is None
+
+
+@pytest.mark.parametrize("db_grade", [2, "高二"])
+def test_grade_prefixed_label_reuses_classroom(database, db_grade):
+    path, engine = database
+    with Session(engine) as db, db.begin():
+        room = Classroom(grade=db_grade, name="5")
+        db.add(room)
+        db.flush()
+        room_id = room.id
+
+    report = sync.sync_bindings([row(grade_level=2, class_name="高二5班")], path, apply=True)
+    assert report[2]["classrooms_created"] == 0 and report[2]["bindings_created"] == 1
+    with Session(engine) as db:
+        assert [room.id for room in db.scalars(select(Classroom))] == [room_id]
+        assert db.scalar(select(CampusRosterStudent)).classroom_id == room_id
+        student = db.scalar(select(User))
+        assert student.classroom_id == room_id and student.grade == 2
+
+
+@pytest.mark.parametrize("occupancy", ["users", "roster", "empty", "both"])
+def test_canonical_classroom_ambiguity_fails_closed(database, occupancy):
+    path, engine = database
+    with Session(engine) as db, db.begin():
+        primary = Classroom(grade="高二", name="2")
+        other = Classroom(grade=2, name="2班")
+        db.add_all([primary, other])
+        db.flush()
+        primary_id = primary.id
+        if occupancy in ("users", "both"):
+            db.add(User(username="occupant", full_name="合成人员", classroom=primary,
+                        role=UserRole.STUDENT, password_hash="inert"))
+        if occupancy in ("roster", "both"):
+            db.add(CampusRosterStudent(
+                school_id="synthetic", number="200", full_name="合成人员",
+                classroom=other if occupancy == "both" else primary,
+            ))
+    report = sync.sync_bindings([
+        row(number="100", external_id="prior", name="合成甲", class_name="高一1班"),
+        row(grade_level=2, class_name="高二2班"),
+    ], path, apply=True)
+    conflict = occupancy in ("empty", "both")
+    assert report[2]["conflicts"] == int(conflict)
+    with Session(engine) as db:
+        assert db.query(Classroom).count() == (2 if conflict else 3)
+        student = db.get(CampusRosterStudent, ("synthetic", "001"))
+        if conflict:
+            assert student is None and db.scalar(select(CampusIdentity)) is None
+        else:
+            assert student.classroom_id == primary_id
+
+
+@pytest.mark.parametrize("unique", [True, False, 1, None, "true"])
+def test_only_boolean_unique_name_flag_is_accepted(database, unique):
+    path, engine = database
+    report = sync.sync_bindings([row(unique_name_in_class=unique)], path, apply=True)
+    accepted = type(unique) is bool
+    assert report[1]["conflicts"] == int(not accepted)
+    with Session(engine) as db:
+        assert (db.scalar(select(CampusIdentity)) is not None) == accepted
+
+
+def test_expected_school_is_checked_before_exclusions(database, tmp_path, monkeypatch, capsys):
+    path, engine = database
+    source = tmp_path / "audited.json"
+    source.write_text(json.dumps([
+        row(), row(number="002", external_id="another", class_name="高二3班",
+                   grade_level=2, campus_school_id="wrong"),
+    ]), encoding="utf-8")
+    monkeypatch.setattr(sync, "get_settings", lambda: SimpleNamespace(campus_sso_school_id=""))
+    monkeypatch.setattr("sys.argv", [
+        "sync", "--input", str(source), "--db", str(path), "--apply",
+        "--expected-school-id", "synthetic", "--exclude-classes", "3班",
+    ])
+    assert sync.main() == 2
+    assert json.loads(capsys.readouterr().out)["grades"]["2"]["conflicts"] == 1
+    with Session(engine) as db:
+        assert db.scalar(select(Classroom)) is None
+
+
+def test_failed_commit_removes_only_new_snapshot(database, tmp_path, monkeypatch):
+    from sqlalchemy.exc import OperationalError
+
+    path, engine = database
+    snapshot = tmp_path / "rollback.sqlite"
+
+    def fail_commit(_):
+        assert snapshot.exists()
+        raise OperationalError("commit", None, RuntimeError())
+
+    monkeypatch.setattr(Session, "commit", fail_commit)
+    with pytest.raises(OperationalError):
+        sync.sync_bindings([row()], path, apply=True, rollback_out=snapshot)
+    assert not snapshot.exists()
+    with Session(engine) as db:
+        assert db.scalar(select(Classroom)) is None
+    snapshot.write_bytes(b"existing")
+    with pytest.raises(FileExistsError):
+        sync.sync_bindings([row()], path, apply=True, rollback_out=snapshot)
+    assert snapshot.read_bytes() == b"existing"

@@ -88,8 +88,8 @@ class AuthService:
         self, user: User, *, family_id: str | None = None, integration_auth=None,
         integration_sub=None, integration_authority=None, auth_source=None, ceh=None,
         prepare_delivery: Callable[[str], int] | None = None,
+        reuse_campus_db: Session | None = None, presented_tokens: set[str] | None = None,
     ) -> dict[str, str | int | bool]:
-        family_id = family_id or str(uuid4())
         current = self._current_family_key(user.id)
         previous = store.get(current)
         bindings = {"local_user_id": user.id}
@@ -99,6 +99,11 @@ class AuthService:
             bindings.update(auth_source=auth_source, ceh=ceh)
         if prepare_delivery:
             bindings["handoff_delivery"] = True
+        if reuse_campus_db is not None and ceh and previous and not prepare_delivery:
+            retained = self._reissue_campus_pair(reuse_campus_db, user, previous, bindings, presented_tokens or ())
+            if retained:
+                return retained
+        family_id = family_id or str(uuid4())
         access_token, access_jti = create_access_token(user.username, user.role.value, family_id, bindings=bindings)
         refresh_token, refresh_jti = create_refresh_token(user.username, user.role.value, family_id, bindings=bindings)
 
@@ -110,7 +115,7 @@ class AuthService:
         try:
             # Only the final CAS makes these staged records current. A login
             # completed during staging wins over this stale publisher.
-            store.set(refresh, refresh_jti, ttl_seconds=refresh_ttl)
+            store.set(refresh, self._refresh_record(refresh_jti, bindings), ttl_seconds=refresh_ttl)
             if not prepare_delivery:
                 store.sadd(members, family_id)
             elif not due_ms or int(time() * 1000) >= due_ms or not store.stage_delivery_member(members, family_id, due_ms):
@@ -126,6 +131,54 @@ class AuthService:
                 self.revoke_family(user.id, family_id, access_jti=access_jti)
             raise
 
+        return self._pair_result(user, access_token, refresh_token)
+
+    def _reissue_campus_pair(self, db: Session, user: User, family: str, bindings: dict, presented_tokens):
+        key = self._refresh_key(user.id, family)
+        record = store.get(key)
+        if not record:
+            return None
+        jti, _, scope = record.partition(":")
+        ceh, _, delivery = scope.partition(":")
+        presented_refresh = None
+        if not scope:
+            # The previous release stored only the JTI. A signed current refresh can bind that record.
+            for token in presented_tokens:
+                try:
+                    claims = decode_token(token)
+                except ValueError:
+                    continue
+                if (claims.get("type") == "refresh" and claims.get("local_user_id") == user.id
+                        and claims.get("sub") == user.username and claims.get("family_id") == family
+                        and claims.get("jti") == jti and claims.get("ceh") == bindings["ceh"]
+                        and not self.password_changed_after_token(user, claims)):
+                    ceh, delivery = claims["ceh"], "1" if claims.get("handoff_delivery") else "0"
+                    presented_refresh = token
+                    break
+        if ceh != bindings["ceh"]:
+            return None
+        if delivery == "1":
+            bindings = {**bindings, "handoff_delivery": True}
+        if not self.is_active_session(db, user.id, dict(bindings, family_id=family)):
+            return None
+        access_token, access_jti = create_access_token(user.username, user.role.value, family, bindings=bindings)
+        renewal = presented_refresh or create_refresh_token(
+            user.username, user.role.value, family, bindings=bindings, jti=jti,
+        )[0]
+        access = self._access_subject_key(access_jti)
+        store.set(access, user.username, ttl_seconds=self.settings.access_token_expire_minutes * 60)
+        if not store.retain_family(self._current_family_key(user.id), key, family, record,
+                                   self._refresh_record(jti, bindings)):
+            store.delete(access)
+            raise RuntimeError("Campus session changed during confirmation")
+        return self._pair_result(user, access_token, renewal)
+
+    @staticmethod
+    def _refresh_record(jti: str, bindings: dict) -> str:
+        ceh = bindings.get("ceh")
+        return f"{jti}:{ceh}:{int(bool(bindings.get('handoff_delivery')))}" if ceh else jti
+
+    def _pair_result(self, user: User, access_token: str, refresh_token: str) -> dict[str, str | int | bool]:
         return {
             "access_token": access_token,
             "refresh_token": refresh_token,
@@ -149,10 +202,11 @@ class AuthService:
         presented_jti = refresh_payload.get("jti", "")
         if not self.is_active_session(db, user.id, refresh_payload):
             return None, None
-        current_jti = store.get(self._refresh_key(user.id, family_id))
-        if not current_jti:
+        record = store.get(self._refresh_key(user.id, family_id))
+        if not record:
             return None, None
-        if current_jti != presented_jti:
+        current_jti, _, scope = record.partition(":")
+        if current_jti != presented_jti or (scope and record != self._refresh_record(presented_jti, refresh_payload)):
             self.revoke_family(user.id, family_id)
             return None, None
 
@@ -168,14 +222,9 @@ class AuthService:
         next_access_token, next_access_jti = create_access_token(user.username, user.role.value, family_id, bindings=bindings)
         next_refresh_token, next_refresh_jti = create_refresh_token(user.username, user.role.value, family_id, bindings=bindings)
         refresh_ttl = self.refresh_ttl
-        store.set(self._refresh_key(user.id, family_id), next_refresh_jti, ttl_seconds=refresh_ttl)
+        store.set(self._refresh_key(user.id, family_id), self._refresh_record(next_refresh_jti, bindings), ttl_seconds=refresh_ttl)
         store.set(self._access_subject_key(next_access_jti), user.username, ttl_seconds=self.settings.access_token_expire_minutes * 60)
-        return user, {
-            "access_token": next_access_token,
-            "refresh_token": next_refresh_token,
-            "expires_in_seconds": self.settings.access_token_expire_minutes * 60,
-            "must_change_password": user.must_change_password,
-        }
+        return user, self._pair_result(user, next_access_token, next_refresh_token)
 
     @property
     def refresh_ttl(self) -> int:
@@ -195,7 +244,8 @@ class AuthService:
         if access_jti:
             store.delete(self._access_subject_key(access_jti))
 
-    def revoke_presented_tokens(self, db: Session, request, refresh_token: str = "") -> bool:
+    @staticmethod
+    def presented_tokens(request, refresh_token: str = "") -> set[str]:
         tokens = {refresh_token}
         for header in request.headers.getlist("authorization"):
             scheme, _, bearer = header.partition(" ")
@@ -206,8 +256,11 @@ class AuthService:
         for key in ("refresh_token", "studyagent_refresh_token", "studyagent-refresh-token"):
             if value := request.cookies.get(key):
                 tokens.add(value)
+        return tokens - {""}
+
+    def revoke_presented_tokens(self, db: Session, request, refresh_token: str = "", *, keep_family=None) -> bool:
         valid = True
-        for token in tokens - {""}:
+        for token in self.presented_tokens(request, refresh_token):
             try:
                 claims = decode_token(token, verify_exp=False)
             except ValueError:
@@ -216,6 +269,8 @@ class AuthService:
             user = self.get_user_by_subject(db, claims.get("sub", ""))
             if not user or claims.get("local_user_id", user.id) != user.id:
                 valid = False
+                continue
+            if (user.id, claims.get("family_id")) == keep_family:
                 continue
             if claims.get("family_id"):
                 self.revoke_family(user.id, claims["family_id"])

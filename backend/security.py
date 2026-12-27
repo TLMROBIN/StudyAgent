@@ -55,11 +55,13 @@ def create_access_token(subject: str, role: str, family_id: str | None = None, *
     return token, jti
 
 
-def create_refresh_token(subject: str, role: str, family_id: str, *, bindings: dict | None = None) -> tuple[str, str]:
+def create_refresh_token(
+    subject: str, role: str, family_id: str, *, bindings: dict | None = None, jti: str | None = None,
+) -> tuple[str, str]:
     settings = get_settings()
     issued_at = datetime.now(UTC)
     expires_at = issued_at + timedelta(days=settings.refresh_token_expire_days)
-    jti = str(uuid4())
+    jti = jti or str(uuid4())
     payload = {
         **(bindings or {}),
         "sub": subject,

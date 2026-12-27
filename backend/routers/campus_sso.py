@@ -11,6 +11,7 @@ from fastapi.responses import HTMLResponse, RedirectResponse
 from backend.config import Settings, get_settings
 from backend.dependencies import DbSession
 from backend.models.user import UserRole
+from backend.security import decode_token
 from backend.services import integration_service as link
 from backend.services.auth_service import auth_service
 from backend.services.integration_identity import campus_principal_tag, login_claims
@@ -157,7 +158,14 @@ def campus_complete(
         if switched:
             auth_service.revoke_presented_tokens(db, request, refresh_token)
             epoch = secrets.token_hex(16) + tag
-        tokens = auth_service.issue_token_pair(user, **login_claims("campus", profile.external_id, campus_epoch=epoch))
+        tokens = auth_service.issue_token_pair(
+            user, **login_claims("campus", profile.external_id, campus_epoch=epoch),
+            reuse_campus_db=None if switched else db,
+            presented_tokens=None if switched else auth_service.presented_tokens(request, refresh_token),
+        )
+        claims = decode_token(tokens["access_token"])
+        if not switched:
+            auth_service.revoke_presented_tokens(db, request, refresh_token, keep_family=(user.id, claims["family_id"]))
         target = f"{_base()}/{'student' if user.role == UserRole.STUDENT else 'admin'}"
         nonce = secrets.token_urlsafe(24)
         generation = secrets.token_hex(16)
@@ -173,9 +181,17 @@ def campus_complete(
         response = _page(
             '<p>正在进入 StudyAgent…</p>'
             f'<script nonce="{nonce}">'
+            'let sameFamily = false;'
+            'try {'
+            'const raw = localStorage.getItem("studyagent-access-token").split(".")[1];'
+            'const old = JSON.parse(atob(raw.replace(/-/g, "+").replace(/_/g, "/")));'
+            f'sameFamily = old.family_id === {json.dumps(claims["family_id"])}'
+            f' && old.ceh === {json.dumps(claims["ceh"])};'
+            '} catch (_) {}'
             f'localStorage.setItem("studyagent-access-token", {json.dumps(tokens["access_token"])});'
             f'localStorage.setItem("studyagent-refresh-token", {json.dumps(tokens["refresh_token"])});'
             f'{boundary}'
+            'if (!sameFamily || !localStorage.getItem("studyagent-login-generation")) '
             f'localStorage.setItem("studyagent-login-generation", {json.dumps(generation)});'
             'localStorage.removeItem("studyagent-id-token-hint");'
             'localStorage.removeItem("studyagent-sso-session");'

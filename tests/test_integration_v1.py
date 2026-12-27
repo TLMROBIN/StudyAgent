@@ -554,10 +554,14 @@ def delivery_store(request):
             store.client.close()
 
 
-def test_campus_confirmation_reuses_epoch_and_switch_revokes_old_families(lab, monkeypatch, delivery_store, tmp_path):
+@pytest.mark.parametrize("legacy_record", [False, True])
+def test_campus_confirmation_reuses_epoch_and_switch_revokes_old_families(
+    lab, monkeypatch, delivery_store, tmp_path, legacy_record,
+):
     c, Session, _ = lab
     backend, make_store = delivery_store
-    monkeypatch.setattr(auth_module, "store", make_store(backend))
+    family_store = make_store(backend)
+    monkeypatch.setattr(auth_module, "store", family_store)
     monkeypatch.setattr(campus_sso, "store", make_store(backend))
     settings = get_settings()
     monkeypatch.setattr(settings, "web_base_path", "/")
@@ -568,43 +572,79 @@ def test_campus_confirmation_reuses_epoch_and_switch_revokes_old_families(lab, m
     ))
     monkeypatch.setenv("INTEGRATION_IDENTITY_FILE", str(tmp_path / "not-present.json"))
 
-    def confirm(number, refresh="", headers=None):
-        page = c.get("/api/auth/campus", params={"token": number})
+    def confirm(number, refresh="", headers=None, entry="/api/auth/campus"):
+        page = c.get(entry, params={"token": number})
         assert page.status_code == 200
         confirmation = re.search(r'name="confirmation" value="([^"]+)"', page.text)[1]
-        verified = c.post("/api/auth/campus/confirm", headers=headers,
+        verified = c.post(entry + "/confirm", headers=headers,
                           data={"confirmation": confirmation, "refresh_token": refresh})
         assert verified.status_code == 200
         access, renewal = (
             json.loads(re.search(rf'setItem\("studyagent-{kind}-token", ([^;]+)\);', verified.text)[1])
             for kind in ("access", "refresh")
         )
-        return verified, decode_token(access), renewal
+        return verified, decode_token(access), access, renewal
 
     c.cookies.set(service.EPOCH, w.opaque(), domain="127.0.0.1")
-    _, first, refresh = confirm("1")
+    _, first, first_access, refresh = confirm("1")
+    original_refresh = decode_token(refresh)
+    if legacy_record:
+        family_store.set(auth_service._refresh_key(1, first["family_id"]), original_refresh["jti"])
     epoch = c.cookies[service.EPOCH]
     assert service.extract_campus_epoch_tag(epoch) == EPOCH[32:]
     assert first["ceh"] == w.sha(epoch) and first["auth_source"] == "campus_sso"
     proof = service.PREFIX + str(uuid4())
     c.cookies.set(proof, PROOF, domain="127.0.0.1")
     c.cookies.set(service.FLOW, PROOF, domain="127.0.0.1")
-    response, second, refresh = confirm("1", refresh)
+    response, second, _, _ = confirm("1", refresh, entry="/sso")
     assert second["ceh"] == first["ceh"] and c.cookies[service.EPOCH] == epoch
+    assert second["family_id"] == first["family_id"]
+    first_headers = {**BROWSER, "Authorization": "Bearer " + first_access}
+    assert c.get("/api/auth/me", headers=first_headers).status_code == 200
     cookies = response.headers.get_list("set-cookie")
     for deleted in (proof, service.FLOW, "studyagent_oidc_state", "studyagent_oidc_verifier"):
         assert any(value.startswith(deleted + "=") and "Max-Age=0" in value for value in cookies)
 
+    _, third, _, no_hint_refresh = confirm("1", entry="/sso")
+    assert third["family_id"] == first["family_id"]
+    assert decode_token(no_hint_refresh)["jti"] == original_refresh["jti"]
+    assert c.get("/api/auth/me", headers=first_headers).status_code == 200
+    monkeypatch.delenv("INTEGRATION_IDENTITY_FILE")
+    refreshed = c.post("/api/auth/refresh", headers=BROWSER, json={"refresh_token": refresh})
+    assert refreshed.status_code == 200
+    assert decode_token(refreshed.json()["refresh_token"])["family_id"] == first["family_id"]
+
+    c.cookies.set(service.EPOCH, "f" * 32 + epoch[32:], domain="127.0.0.1")
+    _, changed, changed_access, refresh = confirm("1", refreshed.json()["refresh_token"])
+    assert changed["ceh"] != first["ceh"] and changed["family_id"] != first["family_id"]
+    assert c.get("/api/auth/me", headers={"Authorization": "Bearer " + first_access}).status_code == 401
     with Session() as db:
         extra = auth_service.issue_token_pair(db.get(User, 2))
-    response, third, _ = confirm("2", refresh, {"X-Refresh-Token": extra["refresh_token"]})
+    response, switched, _, _ = confirm("2", refresh, {"X-Refresh-Token": extra["refresh_token"]})
     assert response.status_code == 200 and c.cookies[service.EPOCH] != epoch
-    assert third["ceh"] == w.sha(c.cookies[service.EPOCH])
-    assert not auth_service.is_current_family(1, second["family_id"])
+    assert switched["ceh"] == w.sha(c.cookies[service.EPOCH])
+    assert not auth_service.is_current_family(1, changed["family_id"])
+    assert c.get("/api/auth/me", headers={"Authorization": "Bearer " + changed_access}).status_code == 401
     assert not auth_service.is_current_family(2, decode_token(extra["refresh_token"])["family_id"])
     assert c.post("/api/auth/logout").status_code == 200
-    _, fourth, _ = confirm("2")
-    assert fourth["ceh"] != third["ceh"]
+    _, relogin, _, _ = confirm("2")
+    assert relogin["ceh"] != switched["ceh"]
+
+
+def test_confirm_preserves_a_delivered_family(lab, monkeypatch, delivery_store):
+    client, Session, _ = lab
+    backend, make_store = delivery_store
+    monkeypatch.setattr(auth_module, "store", make_store(backend))
+    old_pair = exchange(lab)[2]["session"]
+    old_claims = decode_token(old_pair["access_token"])
+    with Session() as db:
+        pair = auth_service.issue_token_pair(
+            db.get(User, 1), **login_claims("campus", "ext1", campus_epoch=EPOCH), reuse_campus_db=db,
+        )
+    for token in pair["access_token"], pair["refresh_token"]:
+        claims = decode_token(token)
+        assert claims["handoff_delivery"] is True and claims["family_id"] == old_claims["family_id"]
+    assert client.get("/api/auth/me", headers={**BROWSER, "Authorization": "Bearer " + old_pair["access_token"]}).status_code == 200
 
 
 @pytest.mark.parametrize("route", ["/api/auth/me", "/api/auth/refresh", V1 + "/config", "/api/chat/history"])
