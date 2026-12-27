@@ -203,7 +203,11 @@ def sync_bindings(rows, database, *, apply=False, excluded=(), rollback_out=None
                     school = fields["campus_school_id"]
                     if (school_id and school_id != school) or (expected_school_id is not None and expected_school_id != school):
                         raise ValueError
-                    if class_key(fields["class_name"], grade) in {class_key(name, grade) for name in excluded}:
+                    class_name = fields["class_name"]
+                    prefix = "".join(class_name.split())[:2]
+                    if prefix in HIGH_SCHOOL_GRADE_LABELS.values() and prefix != HIGH_SCHOOL_GRADE_LABELS[grade]:
+                        raise ValueError
+                    if class_key(class_name, grade) in {class_key(name, grade) for name in excluded}:
                         counts["skipped"] += 1
                         continue
                     number = (school, fields["number"])

@@ -185,6 +185,53 @@ def test_expected_school_is_checked_before_exclusions(database, tmp_path, monkey
         assert db.scalar(select(Classroom)) is None
 
 
+@pytest.mark.parametrize(("class_name", "exclusions"), [
+    ("高三1班", []),
+    ("高三1班", ["--exclude-classes", "高三1班"]),
+    ("　高 三１班　", ["--exclude-classes", "高 三１班"]),
+])
+def test_class_grade_conflict_rolls_back_before_exclusions(database, tmp_path, monkeypatch, capsys,
+                                                          class_name, exclusions):
+    path, _ = database
+    before = path.read_bytes()
+    source = tmp_path / "audited.json"
+    source.write_text(json.dumps([
+        row(),
+        row(number="002", external_id="another", name="合成乙", grade_level="高二", class_name=class_name),
+    ]), encoding="utf-8")
+    backup = tmp_path / "rollback.sqlite"
+    monkeypatch.setattr(sync, "get_settings", lambda: SimpleNamespace(campus_sso_school_id="synthetic"))
+    monkeypatch.setattr("sys.argv", [
+        "sync", "--input", str(source), "--db", str(path), "--apply", "--rollback-out", str(backup), *exclusions,
+    ])
+
+    assert sync.main() == 2
+    report = json.loads(capsys.readouterr().out)
+    assert report["status"] == "rolled_back"
+    assert report["grades"]["1"]["bindings_created"] == 1
+    assert report["grades"]["2"]["conflicts"] == 1
+    assert report["grades"]["2"]["skipped"] == 0
+    assert path.read_bytes() == before and not backup.exists()
+
+
+@pytest.mark.parametrize(("grade", "stored_name", "input_name"), [
+    (1, "1班", "1班"),
+    (2, "1", "1"),
+    (3, "1班", "1班"),
+    (2, "1", "高二1班"),
+])
+def test_class_grade_check_keeps_valid_classroom_names(database, grade, stored_name, input_name):
+    path, engine = database
+    with Session(engine) as db, db.begin():
+        db.add(Classroom(grade=grade, name=stored_name))
+
+    report = sync.sync_bindings([row(grade_level=grade, class_name=input_name)], path, apply=True)
+    assert report[grade]["conflicts"] == report[grade]["classrooms_created"] == 0
+    assert report[grade]["bindings_created"] == 1
+    with Session(engine) as db:
+        assert db.scalar(select(CampusRosterStudent)).classroom_id == db.scalar(select(Classroom)).id
+
+
 def test_failed_commit_removes_only_new_snapshot(database, tmp_path, monkeypatch):
     from sqlalchemy.exc import OperationalError
 
