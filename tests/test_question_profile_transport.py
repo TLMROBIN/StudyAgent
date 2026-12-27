@@ -18,7 +18,7 @@ from backend.services import question_profile_ai as ai
 from backend.services import question_profile_collector as worker
 from backend.services import question_profile_service as profiles
 from backend.services.chat_routing_service import CHAT_ROUTING_KEY, ChatModelAssignments
-from test_question_profile import AI_TEXT, _ai_segment, _configure, _seed, local
+from test_question_profile import AI_TEXT, BASE_URL, _ai_segment, _configure, _seed, local
 
 
 @pytest.fixture
@@ -256,6 +256,52 @@ def test_transport_rechecks_after_connection_setup(trial, monkeypatch, withdrawa
     offline = _transport(monkeypatch, before_body=withdraw)
     asyncio.run(worker.QuestionProfileCollector(factory)._process_job(school_ai=analyzer))
     assert len(offline.requests) == 1 and offline.payloads == []
+    assert (_ai_segment(factory, turn) or {}).get("request_goal", "unknown") == "unknown"
+
+
+@pytest.mark.parametrize("mutation", ["school_pause", "student_ai_opt_out", "single_evidence_delete"])
+def test_transport_blocks_mutations_committed_during_final_pre_send_check(local, trial, monkeypatch, mutation):
+    factory, client = local
+    analyzer = _school_ai(factory)
+    turn = _seed_first(factory, utterance=AI_TEXT)
+    assert worker.register(factory, turn)
+    with factory() as db:
+        evidence = db.scalar(select(Evidence).where(Evidence.user_message_id == turn.user_message_id))
+        evidence_id, evidence_revision = evidence.id, evidence.revision
+
+    in_final_pull = False
+    injected = []
+    original_authorized = worker._authorized
+
+    def mark_pull():
+        nonlocal in_final_pull
+        in_final_pull = True
+
+    def authorize_then_mutate(*args, **kwargs):
+        allowed = original_authorized(*args, **kwargs)
+        if in_final_pull and allowed and not injected:
+            if mutation == "school_pause":
+                assert _configure(client, revision=1, enabled=False).status_code == 200
+            elif mutation == "student_ai_opt_out":
+                assert client.put(
+                    f"{BASE_URL}/preferences",
+                    headers={"If-Match": "2"},
+                    json={"record_enabled": True, "notice_version": profiles.NOTICE_VERSION, "ai_enabled": False},
+                ).status_code == 200
+            else:
+                assert client.delete(
+                    f"{BASE_URL}/evidence/{evidence_id}",
+                    headers={"If-Match": str(evidence_revision)},
+                ).status_code == 204
+            injected.append(mutation)
+        return allowed
+
+    monkeypatch.setattr(worker, "_authorized", authorize_then_mutate)
+    offline = _transport(monkeypatch, before_body=mark_pull)
+    outcome, _ = asyncio.run(worker.QuestionProfileCollector(factory)._process_job(school_ai=analyzer))
+    assert injected == [mutation]
+    assert len(offline.requests) == 1 and offline.payloads == []
+    assert outcome == "lost"
     assert (_ai_segment(factory, turn) or {}).get("request_goal", "unknown") == "unknown"
 
 

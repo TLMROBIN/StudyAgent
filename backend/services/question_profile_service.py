@@ -481,23 +481,11 @@ def summary(db: Session, pref: Preference | None, user: User, config: PilotConfi
     return result
 
 
-def delete_feedback(db: Session, student_id: int, subject: str | None = None, *, current_ids=()) -> None:
+def delete_feedback(db: Session, student_id: int, subject: str | None = None) -> None:
     query = delete(Feedback).where(Feedback.student_id == student_id)
     if subject:
         query = query.where(Feedback.subject == subject)
-    if current_ids:
-        query = query.where(Feedback.observation_id.not_in(current_ids))
     db.execute(query)
-
-
-def prune_feedback(db: Session, pref: Preference | None, user: User, config: PilotConfig, subject: str) -> None:
-    if db.scalar(select(Feedback.observation_id).where(
-        Feedback.student_id == user.id, Feedback.subject == subject,
-    ).limit(1)) is None:
-        return
-    db.flush()
-    current = summary(db, pref, user, config, subject, now=now_utc())
-    delete_feedback(db, user.id, subject, current_ids=[row["observation_id"] for row in current["observations"]])
 
 
 def purge_expired(db: Session, now: datetime) -> None:

@@ -191,13 +191,15 @@ def test_natural_dialogues_count_once_and_rebuild_after_correction(local, monkey
     collecting = _summary(client)
     assert collecting["status"] == "collecting"
     assert collecting["distinct_conversations"] == 2
+    assert collecting["observations"] == []
     assert _rate(client, observation["observation_id"], "inaccurate").status_code == 409
     with factory() as db:
-        assert db.scalars(select(Feedback)).all() == []
+        retained, = db.scalars(select(Feedback)).all()
+        assert retained.observation_id == observation["observation_id"] and retained.revision == 1
     classify(0)
     rebuilt, = _summary(client)["observations"]
     assert rebuilt["observation_id"] != observation["observation_id"]
-    assert rebuilt["rating"] is None
+    assert rebuilt["rating"] is None and rebuilt["feedback_revision"] == 0
 
 
 def test_natural_questions_reject_represented_and_non_text_sources(local, monkeypatch):
@@ -269,6 +271,48 @@ def test_feedback_is_current_subject_owned_private_and_removable(local, monkeypa
     assert client.delete(f"{BASE_URL}/evidence", params=PHYSICS, headers={"If-Match": "1"}).status_code == 204
     with factory() as db:
         assert db.scalars(select(Feedback)).all() == []
+
+
+def test_withdrawn_feedback_keeps_revision_when_same_observation_disappears_and_returns(local, monkeypatch):
+    factory, client = local
+    _open(local)
+    _questions(factory, monkeypatch, stems=False)
+    original, = _summary(client)["observations"]
+    assert original["feedback_revision"] == 0 and original["rating"] is None
+
+    assert _rate(client, original["observation_id"], "accurate", revision=0).json() == {
+        "observation_id": original["observation_id"], "rating": "accurate", "feedback_revision": 1,
+    }
+    assert _rate(client, original["observation_id"], None, revision=1).json() == {
+        "observation_id": original["observation_id"], "rating": None, "feedback_revision": 2,
+    }
+    assert _rate(client, original["observation_id"], "accurate", revision=0).status_code == 409
+
+    # Add a fourth evidence item so the original observation temporarily leaves the summary.
+    extra_id = _record_at_source(factory, _seed(factory, offset=0, utterance="速度方向为什么发生变化？"), monkeypatch)
+    expanded, = _summary(client)["observations"]
+    assert expanded["observation_id"] != original["observation_id"]
+    assert expanded["supporting_tasks"] == 4
+    assert _rate(client, expanded["observation_id"], "accurate", revision=0).status_code == 200
+
+    # Delete the added evidence item so the original observation returns with the same identifier.
+    listed = client.get(f"{BASE_URL}/evidence", params=PHYSICS).json()["items"]
+    extra_row = next(row for row in listed if row["id"] == extra_id)
+    assert client.delete(
+        f"{BASE_URL}/evidence/{extra_id}", headers={"If-Match": str(extra_row["revision"])},
+    ).status_code == 204
+
+    restored_summary = _summary(client)
+    restored, = restored_summary["observations"]
+    assert restored["observation_id"] == original["observation_id"]
+    assert restored["rating"] is None and restored["feedback_revision"] == 2
+    assert expanded["observation_id"] not in json.dumps(restored_summary, ensure_ascii=False)
+
+    # Replaying the stale revision=0 write must be rejected and leave the rating withdrawn.
+    assert _rate(client, original["observation_id"], "accurate", revision=0).status_code == 409
+    after_replay, = _summary(client)["observations"]
+    assert after_replay["observation_id"] == original["observation_id"]
+    assert after_replay["rating"] is None and after_replay["feedback_revision"] == 2
 
 
 def test_truncated_v2_uses_latest_120_for_dialogue_only(local, monkeypatch):

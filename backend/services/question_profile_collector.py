@@ -12,11 +12,13 @@ from uuid import uuid4
 
 from sqlalchemy import and_, or_, select
 from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.orm import aliased
 
 from backend.config import get_settings
 from backend.database import SQLITE_BUSY_TIMEOUT_MS, SessionLocal
 from backend.models.conversation import Conversation, Message, MessageRole
 from backend.models.question_profile import QuestionProfileEvidence as Evidence, QuestionProfilePreference as Preference
+from backend.models.system_config import SystemConfig
 from backend.models.user import User, UserRole
 from backend.services import question_profile_ai as help_ai
 from backend.services import question_profile_rules as rules
@@ -330,6 +332,76 @@ def _ai_permission(db, row, question, ai: help_ai.HelpGoalAI) -> str | None:
     return permission if isinstance(permission, str) and permission else None
 
 
+def _still_allowed_ai(db, job: RuleJob, permission: str, ai: help_ai.HelpGoalAI) -> bool:
+    if db.get_bind().dialect.name != "sqlite":
+        return False
+    now = profiles.now_utc()
+    question = aliased(Message)
+    reply = aliased(Message)
+    earlier = aliased(Message)
+    # Recheck lease, active evidence, pilot config and consent in one SQLite snapshot.
+    current = db.execute(
+        select(Evidence, Conversation, question, reply, User, Preference, SystemConfig)
+        .join(Conversation, Conversation.id == Evidence.conversation_id)
+        .join(question, question.id == Evidence.user_message_id)
+        .join(reply, reply.id == Evidence.assistant_message_id)
+        .join(User, User.id == Evidence.student_id)
+        .join(Preference, Preference.student_id == Evidence.student_id)
+        .join(SystemConfig, SystemConfig.key == profiles.CONFIG_KEY)
+        .where(
+            Evidence.id == job.evidence_id,
+            Evidence.state == "running",
+            Evidence.lease_token == job.lease_token,
+            Evidence.revision == job.revision,
+            Evidence.attempts == 1,
+            Evidence.correction_code.is_(None),
+            Evidence.image_anchor.is_(False),
+            Conversation.student_id == Evidence.student_id,
+            Conversation.deleted_by_student_at.is_(None),
+            Conversation.subject == Evidence.subject,
+            question.conversation_id == Conversation.id,
+            question.role == MessageRole.USER,
+            question.delivery_status == "completed",
+            question.content == job.text,
+            question.turn_index.in_((0, 1)),
+            ~question.attachment.has(),
+            ~select(earlier.id).where(
+                earlier.conversation_id == Conversation.id, earlier.id < question.id,
+            ).exists(),
+            reply.conversation_id == Conversation.id,
+            reply.role == MessageRole.ASSISTANT,
+            reply.delivery_status == "completed",
+            reply.turn_index == question.turn_index,
+            reply.id > question.id,
+        )
+        .execution_options(populate_existing=True)
+    ).one_or_none()
+    if current is None:
+        return False
+    row, _conversation, msg, _reply, user, pref, config_row = current
+    config = profiles._parse_config(config_row)
+    if (not _current_lease(row, job, now)
+            or profiles.naive_utc(row.expires_at) <= now
+            or profiles.naive_utc(row.created_at) <= profiles.retry_cutoff(now)
+            or row.origin_ref or msg.assets or msg.agent_role_snapshot
+            or profiles.naive_utc(msg.created_at) < profiles.naive_utc(ai.enabled_since)
+            or config.revision != row.config_revision or config.changed_at is None
+            or user.classroom_id != row.classroom_id_at_capture
+            or not profiles.can_read(pref, user, config, row.subject)
+            or pref.generation != row.generation or pref.record_since is None
+            or profiles.naive_utc(msg.created_at) < max(
+                profiles.cutoff(pref, row.subject), profiles.naive_utc(config.changed_at),
+            )):
+        return False
+    if ai.authorize is _trial_permission:
+        receipt = _trial_consent(pref, row.generation, msg.created_at)
+        if (not receipt or receipt != permission
+                or receipt != (row.evidence_json or {}).get("trial_consent")
+                or not help_ai.school_text(msg.content, (user.full_name, user.username, user.student_no))):
+            return False
+    return True
+
+
 def _allow_ai_attempt(factory, job, ai: help_ai.HelpGoalAI) -> str | None:
     with factory() as db:
         row = db.get(Evidence, job.evidence_id)
@@ -341,7 +413,10 @@ def _allow_ai_attempt(factory, job, ai: help_ai.HelpGoalAI) -> str | None:
         if (not sources or sources[0].content != job.text
                 or not _authorized(db, row, row.classroom_id_at_capture, sources[0].created_at)):
             return None
-        return _ai_permission(db, row, sources[0], ai)
+        permission = _ai_permission(db, row, sources[0], ai)
+        if not permission or not _still_allowed_ai(db, job, permission, ai):
+            return None
+        return permission
 
 
 def finish(factory, job: RuleJob, extracted: dict | None, *,

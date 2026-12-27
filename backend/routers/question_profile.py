@@ -219,19 +219,22 @@ def put_feedback(payload: ObservationFeedback, db: DbSession, student: CurrentSt
         raise _not_found()
     pref = profiles.current_preference(db, student.id)
     config = profiles.read_config(db)
+    now = profiles.now_utc()
     expiries = {}
-    profiles.summary(db, pref, current_user, config, payload.subject, now=profiles.now_utc(),
+    profiles.summary(db, pref, current_user, config, payload.subject, now=now,
                      observation_expiries=expiries)
-    profiles.delete_feedback(db, student.id, payload.subject, current_ids=expiries)
     if payload.observation_id not in expiries:
-        db.commit()
         raise _conflict()
 
     feedback = db.scalar(select(Feedback).where(
         Feedback.student_id == student.id, Feedback.subject == payload.subject,
         Feedback.observation_id == payload.observation_id,
     ))
-    # Keep only a version on undo. A late retry must not restore a withdrawn vote.
+    if feedback is not None and profiles.naive_utc(feedback.expires_at) <= now:
+        db.delete(feedback)
+        db.flush()
+        feedback = None
+    # Keep revision rows until observation expiry so a restored observation still rejects stale writes.
     revision = feedback.revision if feedback else 0
     current = feedback.rating if feedback else None
     if expected != revision and not (expected == revision - 1 and current == payload.rating):
@@ -297,7 +300,6 @@ def correct_evidence(evidence_id: EvidenceId, payload: EvidenceCorrection, respo
     if row.correction_code != reason:
         row.revision += 1
         row.correction_code = reason
-        profiles.prune_feedback(db, pref, current_user, config, row.subject)
         db.commit()
     _etag(response, row.revision)
     return profiles.summarize_row(row)
@@ -332,8 +334,6 @@ def delete_evidence(evidence_id: EvidenceId, db: DbSession, student: CurrentStud
     row.problem_identity_kind = "unconfirmed"
     row.prior_hint_message_id = row.next_attempt_at = row.lease_until = row.lease_token = None
     row.revision += 1
-    profiles.prune_feedback(db, profiles.current_preference(db, student.id), student, profiles.read_config(db),
-                            row.subject)
     db.commit()
     return Response(status_code=204)
 
