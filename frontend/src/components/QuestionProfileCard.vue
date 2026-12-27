@@ -181,7 +181,40 @@ function isSameSubjectContext(
   return true
 }
 
-type ProtectiveClearReason = 'pilot_disabled' | 'recording_paused' | 'prefs_failed'
+type ProtectiveClearReason = 'pilot_disabled' | 'recording_paused' | 'temporarily_unreadable' | 'prefs_failed'
+type ReadDenialReason = 'pilot_disabled' | 'recording_paused' | 'temporarily_unreadable'
+
+function classifyReadDenialReason(
+  prefs: QuestionProfilePreferences | null,
+  subject: string,
+): ReadDenialReason {
+  if (!prefs || !prefs.pilot_available || !resolveAvailableSubjects(prefs).includes(subject)) {
+    return 'pilot_disabled'
+  }
+  if (!prefs.record_enabled) {
+    return 'recording_paused'
+  }
+  return 'temporarily_unreadable'
+}
+
+function formatItemDialogReadError(dialog: 'correction' | 'delete', reason: ProtectiveClearReason): string {
+  if (reason === 'pilot_disabled') {
+    return dialog === 'correction'
+      ? '当前提问记录试点已暂停或你暂无该学科读取权限，无法继续更正（服务端原记录并未判定为已删除）。你可关闭弹窗后在页面关闭保存或删除全部记录。'
+      : '当前提问记录试点已暂停或你暂无该学科读取权限，无法继续核对单条记录（服务端原记录并未判定为已删除）。你可关闭弹窗后使用页面的全部删除或退订入口。'
+  }
+  if (reason === 'recording_paused') {
+    return dialog === 'correction'
+      ? '你已暂停保存提问记录，无法继续核对或更正该条记录（原记录并未判定为已删除）。'
+      : '你已暂停保存提问记录，无法继续核对单条记录（原记录并未判定为已删除）。你可关闭弹窗后使用全部删除入口。'
+  }
+  if (reason === 'temporarily_unreadable') {
+    return '暂时无法读取这条记录，请刷新后再试。'
+  }
+  return dialog === 'correction'
+    ? '刷新最新版本失败，暂时无法确认当前权限，已先隐藏旧摘要与记录；你的选择仍保留在这里，请稍后重试刷新。'
+    : '刷新最新版本失败，暂时无法确认当前权限，已先隐藏旧摘要与记录，请稍后重试刷新。'
+}
 
 type SubjectReadContext = {
   opEpoch: number
@@ -214,20 +247,12 @@ function invalidateOpenItemDialogs(reason: ProtectiveClearReason) {
   if (correctionDialogOpen.value && correctionTarget.value && !correctionMissingTarget.value) {
     correctionTarget.value = { id: correctionTarget.value.id, etag: null }
     correctionNeedsRefresh.value = true
-    correctionError.value = reason === 'pilot_disabled'
-      ? '当前提问记录试点已暂停或你暂无该学科读取权限，无法继续更正（服务端原记录并未判定为已删除）。你可关闭弹窗后在页面关闭保存或删除全部记录。'
-      : reason === 'recording_paused'
-        ? '你已暂停保存提问记录，无法继续核对或更正该条记录（原记录并未判定为已删除）。'
-        : '刷新最新版本失败，暂时无法确认当前权限，已先隐藏旧摘要与记录；你的选择仍保留在这里，请稍后重试刷新。'
+    correctionError.value = formatItemDialogReadError('correction', reason)
   }
   if (deleteDialogOpen.value && deleteMode.value === 'item' && deleteTargetItem.value && !deleteMissingTarget.value) {
     deleteTargetItem.value = { id: deleteTargetItem.value.id, etag: null }
     deleteNeedsRefresh.value = true
-    deleteError.value = reason === 'pilot_disabled'
-      ? '当前提问记录试点已暂停或你暂无该学科读取权限，无法继续核对单条记录（服务端原记录并未判定为已删除）。你可关闭弹窗后使用页面的全部删除或退订入口。'
-      : reason === 'recording_paused'
-        ? '你已暂停保存提问记录，无法继续核对单条记录（原记录并未判定为已删除）。你可关闭弹窗后使用全部删除入口。'
-        : '刷新最新版本失败，暂时无法确认当前权限，已先隐藏旧摘要与记录，请稍后重试刷新。'
+    deleteError.value = formatItemDialogReadError('delete', reason)
   }
 }
 
@@ -392,7 +417,7 @@ async function loadProfile(options: { preserveReturn?: boolean } = {}): Promise<
       }
       return ok
     }
-    clearLocalProfileView(prefs.pilot_available ? 'recording_paused' : 'pilot_disabled')
+    clearLocalProfileView(classifyReadDenialReason(prefs, activeSubject.value))
     return true
   } catch (error) {
     if (!isSameAuthContext(opEpoch, opGen, opUserId) || controller.signal.aborted) return false
@@ -415,7 +440,7 @@ async function loadProfile(options: { preserveReturn?: boolean } = {}): Promise<
   }
 }
 
-type SubjectFetchStatus = 'ok' | 'disabled' | 'failed' | 'aborted'
+type SubjectFetchStatus = 'ok' | 'disabled' | 'unreadable' | 'failed' | 'aborted'
 
 type VisibilityCheckResult =
   | { status: 'visible' }
@@ -483,11 +508,11 @@ async function syncDisabledStateAfterRead(
   opUserId: number | undefined,
   subject: string,
   viewEpoch: number,
-): Promise<boolean> {
+): Promise<ReadDenialReason | 'aborted'> {
   if (!isSameSubjectContext(opEpoch, opGen, opUserId, subject, viewEpoch)) {
-    return false
+    return 'aborted'
   }
-  clearLocalProfileView('pilot_disabled')
+  clearLocalProfileView('temporarily_unreadable')
   const syncReadEpoch = subjectReadEpoch
   const isStillCurrent = () => isSubjectReadValid({
     opEpoch,
@@ -500,23 +525,25 @@ async function syncDisabledStateAfterRead(
   })
   try {
     const refreshed = await fetchQuestionProfilePreferences()
-    if (!isStillCurrent()) return false
+    if (!isStillCurrent()) return 'aborted'
     preferences.value = refreshed
     available.value = shouldShowQuestionProfileCard(refreshed)
-    if (!refreshed.pilot_available || !resolveAvailableSubjects(refreshed).includes(subject)) {
-      invalidateOpenItemDialogs('pilot_disabled')
-    } else if (!refreshed.record_enabled) {
-      invalidateOpenItemDialogs('recording_paused')
+    const reason = classifyReadDenialReason(refreshed, subject)
+    invalidateOpenItemDialogs(reason)
+    if (reason === 'temporarily_unreadable') {
+      subjectError.value = postMutationNotice.value
+        ? `${postMutationNotice.value}，但当前暂时无法读取这条记录，已先隐藏旧结论。请稍后重试读取（不会重复提交刚才的操作）。`
+        : '暂时无法读取当前记录，已先隐藏旧摘要与记录，请刷新后再试。'
     }
-    return true
+    return reason
   } catch {
-    if (!isStillCurrent()) return false
+    if (!isStillCurrent()) return 'aborted'
     if (preferences.value) {
       preferences.value = { ...preferences.value, pilot_available: false, available_subjects: [] }
       available.value = shouldShowQuestionProfileCard(preferences.value)
     }
     invalidateOpenItemDialogs('pilot_disabled')
-    return true
+    return 'pilot_disabled'
   }
 }
 
@@ -531,7 +558,7 @@ async function fetchSubjectRange(
   } = {},
 ): Promise<SubjectFetchStatus> {
   if (!preferences.value?.pilot_available || !preferences.value?.record_enabled) {
-    clearLocalProfileView(preferences.value?.pilot_available ? 'recording_paused' : 'pilot_disabled')
+    clearLocalProfileView(classifyReadDenialReason(preferences.value, subject))
     return 'disabled'
   }
   const opEpoch = opts.epoch ?? requestEpoch
@@ -565,7 +592,8 @@ async function fetchSubjectRange(
     }
     if (summaryData.status === 'disabled') {
       const synced = await syncDisabledStateAfterRead(opEpoch, opGen, opUserId, subject, viewEpoch)
-      return synced ? 'disabled' : 'aborted'
+      if (synced === 'aborted') return 'aborted'
+      return synced === 'temporarily_unreadable' ? 'unreadable' : 'disabled'
     }
 
     const loadedItems: QuestionProfileEvidenceItem[] = [...(evidenceData.items || [])]
@@ -665,7 +693,8 @@ async function fetchSubjectRange(
     const status = extractHttpStatus(error)
     if (status === 403 || status === 404) {
       const synced = await syncDisabledStateAfterRead(opEpoch, opGen, opUserId, subject, viewEpoch)
-      return synced ? 'disabled' : 'aborted'
+      if (synced === 'aborted') return 'aborted'
+      return synced === 'temporarily_unreadable' ? 'unreadable' : 'disabled'
     }
     if (opts.isOperationActive && !opts.isOperationActive()) {
       return 'aborted'
@@ -1058,6 +1087,7 @@ type TargetLookupResult =
   | { status: 'found'; item: QuestionProfileEvidenceItem }
   | { status: 'deleted' }
   | { status: 'disabled'; reason: 'pilot_disabled' | 'recording_paused' }
+  | { status: 'unreadable' }
   | { status: 'refresh_failed' }
   | { status: 'unconfirmed' }
   | { status: 'aborted' }
@@ -1094,8 +1124,14 @@ async function findLatestEvidenceItemById(
   if (!isSameSubjectContext(ctx.opEpoch, ctx.opGen, ctx.opUserId, subject, ctx.viewEpoch) || !ctx.stillOpen()) {
     return { status: 'aborted' }
   }
+  if (page1Status === 'unreadable') {
+    return { status: 'unreadable' }
+  }
   if (page1Status === 'disabled') {
-    return { status: 'disabled', reason: preferences.value?.pilot_available ? 'recording_paused' : 'pilot_disabled' }
+    const reason = classifyReadDenialReason(preferences.value, subject)
+    return reason === 'temporarily_unreadable'
+      ? { status: 'unreadable' }
+      : { status: 'disabled', reason }
   }
   if (page1Status === 'aborted') {
     return { status: 'aborted' }
@@ -1222,8 +1258,9 @@ async function findLatestEvidenceItemById(
     const status = extractHttpStatus(error)
     if (status === 403 || status === 404) {
       const synced = await syncDisabledStateAfterRead(ctx.opEpoch, ctx.opGen, ctx.opUserId, subject, ctx.viewEpoch)
-      if (!synced || !ctx.stillOpen()) return { status: 'aborted' }
-      return { status: 'disabled', reason: preferences.value?.pilot_available ? 'recording_paused' : 'pilot_disabled' }
+      if (synced === 'aborted' || !ctx.stillOpen()) return { status: 'aborted' }
+      if (synced === 'temporarily_unreadable') return { status: 'unreadable' }
+      return { status: 'disabled', reason: synced }
     }
     if (!ctx.stillOpen()) {
       return { status: 'aborted' }
@@ -1259,15 +1296,19 @@ async function refreshCorrectionTarget() {
     if (result.status === 'aborted') return
     if (result.status === 'disabled') {
       correctionTarget.value = { id: target.id, etag: null }
-      correctionError.value = result.reason === 'pilot_disabled'
-        ? '当前提问记录试点已暂停或你暂无该学科读取权限，无法继续更正（服务端原记录并未判定为已删除）。你可关闭弹窗后在页面关闭保存或删除全部记录。'
-        : '你已暂停保存提问记录，无法继续核对或更正该条记录（原记录并未判定为已删除）。'
+      correctionError.value = formatItemDialogReadError('correction', result.reason)
+      correctionNeedsRefresh.value = true
+      return
+    }
+    if (result.status === 'unreadable') {
+      correctionTarget.value = { id: target.id, etag: null }
+      correctionError.value = formatItemDialogReadError('correction', 'temporarily_unreadable')
       correctionNeedsRefresh.value = true
       return
     }
     if (result.status === 'refresh_failed') {
       correctionTarget.value = { id: target.id, etag: null }
-      correctionError.value = '刷新最新版本失败，暂时无法确认当前权限，已先隐藏旧摘要与记录；你的选择仍保留在这里，请稍后重试刷新。'
+      correctionError.value = formatItemDialogReadError('correction', 'prefs_failed')
       correctionNeedsRefresh.value = true
       return
     }
@@ -1445,15 +1486,19 @@ async function refreshDeleteTarget() {
       if (result.status === 'aborted') return
       if (result.status === 'disabled') {
         deleteTargetItem.value = { id: targetId, etag: null }
-        deleteError.value = result.reason === 'pilot_disabled'
-          ? '当前提问记录试点已暂停或你暂无该学科读取权限，无法继续核对单条记录（服务端原记录并未判定为已删除）。你可关闭弹窗后使用页面的全部删除或退订入口。'
-          : '你已暂停保存提问记录，无法继续核对单条记录（原记录并未判定为已删除）。你可关闭弹窗后使用全部删除入口。'
+        deleteError.value = formatItemDialogReadError('delete', result.reason)
+        deleteNeedsRefresh.value = true
+        return
+      }
+      if (result.status === 'unreadable') {
+        deleteTargetItem.value = { id: targetId, etag: null }
+        deleteError.value = formatItemDialogReadError('delete', 'temporarily_unreadable')
         deleteNeedsRefresh.value = true
         return
       }
       if (result.status === 'refresh_failed') {
         deleteTargetItem.value = { id: targetId, etag: null }
-        deleteError.value = '刷新最新版本失败，暂时无法确认当前权限，已先隐藏旧摘要与记录，请稍后重试刷新。'
+        deleteError.value = formatItemDialogReadError('delete', 'prefs_failed')
         deleteNeedsRefresh.value = true
         return
       }
@@ -1484,7 +1529,7 @@ async function refreshDeleteTarget() {
       preferences.value = refreshed
       available.value = shouldShowQuestionProfileCard(refreshed)
       if (!refreshed.pilot_available || !refreshed.record_enabled) {
-        clearLocalProfileView(refreshed.pilot_available ? 'recording_paused' : 'pilot_disabled')
+        clearLocalProfileView(classifyReadDenialReason(refreshed, activeSubject.value))
       }
       deleteNeedsRefresh.value = false
       deleteError.value = ''
@@ -1552,7 +1597,7 @@ async function confirmDelete() {
             preferences.value = refreshed
             available.value = shouldShowQuestionProfileCard(refreshed)
             if (!refreshed.pilot_available || !refreshed.record_enabled) {
-              clearLocalProfileView(refreshed.pilot_available ? 'recording_paused' : 'pilot_disabled')
+              clearLocalProfileView(classifyReadDenialReason(refreshed, activeSubject.value))
             }
           }
         } catch {

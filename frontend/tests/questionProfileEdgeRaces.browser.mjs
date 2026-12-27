@@ -1361,6 +1361,179 @@ try {
     await context.close()
   })
 
+  // G4a: Correction 409 lookup hits 403 while prefs 200 still has pilot_available=true & record_enabled=true -> must show temporary-unreadable copy (NOT personal paused / pilot paused / deleted), fail closed with disabled submit, recover on manual refresh; contrast with confirmed personal pause & subject revocation
+  await runCase('G4a correction 403 with readable prefs 200 shows temporary unreadable (not personal paused), recovers manually, and contrasts confirmed pause/revocation', async () => {
+    state = createState()
+    const { context, page, errors } = await openContext({ width: 1024, height: 768 }, true)
+    await page.goto('/student/growth')
+    await page.getByRole('button', { name: /展开核对逐条记录/ }).tap()
+    await page.getByRole('button', { name: '加载更多记录' }).tap()
+    await expect(page.locator('.qp-evidence-card')).toHaveCount(11)
+
+    // Part 1: Exact G4 repro — correction 409 -> lookup Page 2 returns 403 -> prefs returns 200 with pilot_available=true & record_enabled=true
+    state.failNextPatch409 = true
+    await page.locator('.qp-evidence-card').filter({ hasText: '第11条物理第二页记录' }).getByRole('button', { name: '纠正这条记录' }).tap()
+    const corrDialog = page.getByRole('dialog', { name: '纠正这条提问记录' })
+    await corrDialog.getByText('提问动作归类不准确').tap()
+    await corrDialog.getByRole('button', { name: '保存更正' }).tap()
+    await expect(corrDialog).toContainText('这条记录的版本已变化')
+
+    const patchesAfter409 = state.patchCount
+    state.failNextPhysicsPage2Status = 403
+    await corrDialog.getByRole('button', { name: '刷新最新版本' }).tap()
+
+    // Protective clear + submit disabled + exact temporary-unreadable wording (NEVER falsely claims personal pause, global pause, or deleted)
+    await expect(page.locator('.qp-evidence-card')).toHaveCount(0)
+    await expect(corrDialog).toContainText('暂时无法读取这条记录，请刷新后再试。')
+    await expect(corrDialog).not.toContainText('你已暂停保存提问记录')
+    await expect(corrDialog).not.toContainText('试点已暂停')
+    await expect(corrDialog).not.toContainText('已被删除')
+    await expect(corrDialog.locator('input[value="wrong_action"]')).toBeChecked()
+    await expect(corrDialog.getByRole('button', { name: '保存更正' })).toBeDisabled()
+    assert.equal(state.patchCount, patchesAfter409, 'no automatic write replay on G4 temporary unreadable')
+    await shot(page, 'g4a-tablet-1024-correction-403-readable-prefs')
+
+    // Manual read-only refresh recovers #11 with fresh ETag -> explicit submit succeeds
+    const item11 = state.evidenceBySubject['物理'].find((i) => i.id === 511)
+    item11.revision = 4
+    await corrDialog.getByRole('button', { name: '刷新最新版本' }).tap()
+    await expect(corrDialog.getByRole('button', { name: '保存更正' })).toBeEnabled()
+    await expect(corrDialog.locator('input[value="wrong_action"]')).toBeChecked()
+    assert.equal(state.patchCount, patchesAfter409, 'manual refresh must stay read-only')
+    await corrDialog.getByRole('button', { name: '保存更正' }).tap()
+    await expect(corrDialog).toBeHidden()
+    assert.equal(state.patchCount, patchesAfter409 + 1)
+    assert.equal(item11.correction_code, 'wrong_action')
+
+    // Part 2: Contrast — confirmed subject removal (pilot_available=true, record_enabled=true, available_subjects=['语文']) must report pilot_disabled (NOT personal paused)
+    await page.getByRole('button', { name: /展开核对逐条记录/ }).tap()
+    await expect(page.locator('.qp-evidence-card')).toHaveCount(11)
+    state.failNextPatch409 = true
+    await page.locator('.qp-evidence-card').filter({ hasText: '第11条物理第二页记录' }).getByRole('button', { name: '修改更正原因' }).tap()
+    await corrDialog.getByRole('button', { name: '保存更正' }).tap()
+    await expect(corrDialog).toContainText('这条记录的版本已变化')
+    const p2RevokeGate = createGate()
+    state.gates.physicsPage2 = p2RevokeGate
+    state.failNextPhysicsPage2Status = 403
+    await corrDialog.getByRole('button', { name: '刷新最新版本' }).tap()
+    await page.waitForTimeout(120)
+    state.preferences.available_subjects = ['语文']
+    p2RevokeGate.release()
+    await expect(corrDialog).toContainText('试点已暂停或你暂无该学科读取权限')
+    await expect(corrDialog).not.toContainText('你已暂停保存提问记录')
+    await expect(corrDialog.getByRole('button', { name: '保存更正' })).toBeDisabled()
+
+    // Part 3: Contrast — confirmed personal pause (pilot_available=true, available_subjects=['物理','语文'], record_enabled=false) DOES show personal paused copy
+    state.preferences.available_subjects = ['物理', '语文']
+    state.preferences.record_enabled = false
+    await corrDialog.getByRole('button', { name: '刷新最新版本' }).tap()
+    await expect(corrDialog).toContainText('你已暂停保存提问记录')
+    await expect(corrDialog.getByRole('button', { name: '保存更正' })).toBeDisabled()
+    await corrDialog.getByRole('button', { name: '取消' }).tap()
+    await expect(page.getByRole('button', { name: '删除我的提问记录' })).toBeVisible()
+    assert.deepEqual(errors, [])
+    await context.close()
+  })
+
+  // G4b: Single-delete 409 lookup hits Page-2 403 and Page-1 403 with readable prefs 200 -> temporary-unreadable copy, manual recovery, plus cross-subject & auth-boundary non-backfill contrast
+  await runCase('G4b single-delete Page-2 and Page-1 403 with readable prefs 200 shows temporary unreadable, recovers manually, and stays isolated across subject/auth switch', async () => {
+    state = createState()
+    const { context, page, errors } = await openContext({ width: 360, height: 780 }, true)
+    await page.goto('/student/growth')
+    await page.getByRole('button', { name: /展开核对逐条记录/ }).tap()
+    await page.getByRole('button', { name: '加载更多记录' }).tap()
+    await expect(page.locator('.qp-evidence-card')).toHaveCount(11)
+
+    // Part 1: Single-delete 409 -> lookup Page 2 returns 403 -> prefs 200 still readable
+    state.failNextDelete409 = true
+    await page.locator('.qp-evidence-card').filter({ hasText: '第11条物理第二页记录' }).getByRole('button', { name: '删除这条' }).tap()
+    const delDialog = page.getByRole('dialog', { name: '删除这条提问记录' })
+    await delDialog.getByRole('button', { name: '确认删除' }).tap()
+    await expect(delDialog).toContainText('记录版本已变化')
+
+    const deletesAfter409 = state.deleteCount
+    state.failNextPhysicsPage2Status = 403
+    await delDialog.getByRole('button', { name: '刷新最新状态' }).tap()
+
+    await expect(page.locator('.qp-evidence-card')).toHaveCount(0)
+    await expect(delDialog).toContainText('暂时无法读取这条记录，请刷新后再试。')
+    await expect(delDialog).not.toContainText('你已暂停保存提问记录')
+    await expect(delDialog).not.toContainText('试点已暂停')
+    await expect(delDialog).not.toContainText('已被删除')
+    await expect(delDialog.getByRole('button', { name: '确认删除' })).toBeDisabled()
+    assert.equal(state.deleteCount, deletesAfter409)
+    await shot(page, 'g4b-mobile-360-delete-403-readable-prefs')
+
+    // Part 2: Page-1 403 with readable prefs 200 also reports temporary-unreadable (NOT personal paused)
+    state.failNextPhysicsPage1Status = 403
+    await delDialog.getByRole('button', { name: '刷新最新状态' }).tap()
+    await expect(delDialog).toContainText('暂时无法读取这条记录，请刷新后再试。')
+    await expect(delDialog).not.toContainText('你已暂停保存提问记录')
+    await expect(delDialog.getByRole('button', { name: '确认删除' })).toBeDisabled()
+    assert.equal(state.deleteCount, deletesAfter409)
+
+    // Manual recovery succeeds and explicit delete commits
+    await delDialog.getByRole('button', { name: '刷新最新状态' }).tap()
+    await expect(delDialog.getByRole('button', { name: '确认删除' })).toBeEnabled()
+    assert.equal(state.deleteCount, deletesAfter409, 'manual refresh must not auto-replay delete')
+    await delDialog.getByRole('button', { name: '确认删除' }).tap()
+    await expect(delDialog).toBeHidden()
+    assert.equal(state.deleteCount, deletesAfter409 + 1)
+
+    // Part 3: Cross-subject & auth-boundary contrast — late readable-prefs 200 after Physics 403 must never backfill temporary-unreadable error onto Chinese or cleared auth state
+    state.evidenceBySubject['物理'] = make11PhysicsItems()
+    await page.getByRole('tab', { name: '语文' }).tap()
+    await page.getByRole('tab', { name: '物理' }).tap()
+    await page.getByRole('button', { name: /展开核对逐条记录/ }).tap()
+    const p2SwitchGate = createGate()
+    const readablePrefsLateGate = createGate()
+    state.gates.physicsPage2 = p2SwitchGate
+    state.failNextPhysicsPage2Status = 403
+    await page.getByRole('button', { name: '加载更多记录' }).tap()
+    await page.waitForTimeout(80)
+    state.gates.prefsGet = readablePrefsLateGate
+    p2SwitchGate.release()
+    await page.waitForTimeout(80)
+    await page.getByRole('tab', { name: '语文' }).tap()
+    await page.getByRole('button', { name: /展开核对逐条记录/ }).tap()
+    await expect(page.getByText('语文独立记录601')).toBeVisible()
+    readablePrefsLateGate.release({
+      status: 200,
+      data: { ...state.preferences, pilot_available: true, record_enabled: true },
+      headers: { ETag: `"${state.preferences.revision}"` },
+    })
+    await page.waitForTimeout(200)
+    await expect(page.getByText('语文独立记录601')).toBeVisible()
+    await expect(page.locator('.qp-panel')).not.toContainText('暂时无法读取')
+
+    // Auth-boundary contrast — logout/account switch while readable-prefs 200 after 403 is in flight must never restore panel or error
+    await page.getByRole('tab', { name: '物理' }).tap()
+    await expect(page.locator('.qp-evidence-card')).toHaveCount(10)
+    const p2AuthGate = createGate()
+    const authReadablePrefsGate = createGate()
+    state.gates.physicsPage2 = p2AuthGate
+    state.failNextPhysicsPage2Status = 403
+    await page.getByRole('button', { name: '加载更多记录' }).tap()
+    await page.waitForTimeout(80)
+    state.gates.prefsGet = authReadablePrefsGate
+    p2AuthGate.release()
+    await page.waitForTimeout(80)
+    await page.evaluate(() => {
+      localStorage.removeItem('studyagent-access-token')
+      localStorage.setItem('studyagent-auth-generation', String(Date.now()))
+      window.dispatchEvent(new CustomEvent('studyagent:auth-boundary'))
+    })
+    authReadablePrefsGate.release({
+      status: 200,
+      data: { ...state.preferences, pilot_available: true, record_enabled: true },
+      headers: { ETag: `"${state.preferences.revision}"` },
+    })
+    await page.waitForTimeout(200)
+    await expect(page.locator('.qp-panel')).toHaveCount(0)
+    assert.deepEqual(errors, [])
+    await context.close()
+  })
+
   // T5d: Ordinary pagination (加载更多记录) hits 200 empty tail after pilot disable -> wipes existing Page-1 evidence & switches to paused view!
   await runCase('T5d ordinary pagination 200 empty tail after pilot disable wipes existing page-1 evidence', async () => {
     state = createState()
