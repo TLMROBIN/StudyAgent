@@ -89,6 +89,7 @@ KEY_TABLES = {
     "student_incentive_events",
     "student_incentive_profiles",
     "question_profile_preferences",
+    "question_profile_feedback",
     "question_profile_evidence",
 }
 
@@ -367,9 +368,9 @@ def test_upgrade_downgrade_upgrade(alembic_ctx) -> None:
 
     command.downgrade(cfg, "20261221_0032")
     assert _current_revision(db_path) == "20261221_0032"
-    assert not {"question_profile_preferences", "question_profile_evidence"} & _table_names(db_path)
+    assert not {"question_profile_preferences", "question_profile_evidence", "question_profile_feedback"} & _table_names(db_path)
     assert "archived_at" in _column_names(db_path, "llm_model_configs")
-    command.upgrade(cfg, "20261226_0033")
+    command.upgrade(cfg, "20261227_0034_qp")
     assert {"question_profile_preferences", "question_profile_evidence"} <= _table_names(db_path)
     assert "ix_qp_student_subject_source" in {
         index["name"] for index in inspect(engine).get_indexes("question_profile_evidence")

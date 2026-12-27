@@ -3,8 +3,8 @@
 import sqlalchemy as sa
 from alembic import op
 
-revision = "20261227_0034"
-down_revision = "20261226_0033"
+revision = "20261227_0035_qp"
+down_revision = "20261227_0034_qp"
 branch_labels = None
 depends_on = None
 
@@ -23,7 +23,8 @@ def upgrade() -> None:
             sa.Column("student_id", sa.Integer, sa.ForeignKey(f"{PREFERENCES}.student_id", ondelete="CASCADE"),
                       nullable=False),
             sa.Column("subject", sa.String(16), nullable=False),
-            sa.Column("rating", sa.String(10), nullable=False),
+            sa.Column("rating", sa.String(10), nullable=True),
+            sa.Column("revision", sa.Integer, nullable=False, server_default="1"),
             sa.Column("expires_at", sa.DateTime(timezone=True), nullable=False),
             sa.CheckConstraint("rating IN ('accurate', 'inaccurate')", name="ck_qp_feedback_rating"),
         )

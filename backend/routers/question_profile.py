@@ -192,18 +192,27 @@ def put_preferences(payload: PreferenceUpdate, response: Response, db: DbSession
     return data
 
 
-@router.get("/me")
-def get_summary(subject: Subject, db: DbSession, student: CurrentStudent):
+def _visible_summary(db, student: User, subject: Subject, *, admin_id: int | None = None):
     pref = profiles.current_preference(db, student.id)
     config = profiles.read_config(db)
-    data = profiles.summary(db, pref, student, config, subject, now=profiles.now_utc())
-    if data["status"] != "disabled" and not profiles.still_visible(db, pref, subject, config.revision):
-        return profiles.summary(db, None, student, config, subject, now=profiles.now_utc())
+    evidence_snapshot = []
+    data = profiles.summary(db, pref, student, config, subject, now=profiles.now_utc(), admin=admin_id is not None,
+                            evidence_snapshot=evidence_snapshot)
+    if data["status"] != "disabled" and not profiles.still_visible(
+        db, pref, subject, config.revision, admin_id=admin_id, evidence_snapshot=evidence_snapshot,
+    ):
+        return profiles.summary(db, None, student, config, subject, now=profiles.now_utc(), admin=admin_id is not None)
     return data
 
 
+@router.get("/me")
+def get_summary(subject: Subject, db: DbSession, student: CurrentStudent):
+    return _visible_summary(db, student, subject)
+
+
 @router.put("/me/feedback")
-def put_feedback(payload: ObservationFeedback, db: DbSession, student: CurrentStudent):
+def put_feedback(payload: ObservationFeedback, db: DbSession, student: CurrentStudent, if_match: IfMatch = None):
+    expected = _match(if_match)
     profiles.begin_write(db)
     current_user = db.get(User, student.id, populate_existing=True)
     if current_user is None or current_user.role != UserRole.STUDENT or not current_user.is_active:
@@ -222,17 +231,21 @@ def put_feedback(payload: ObservationFeedback, db: DbSession, student: CurrentSt
         Feedback.student_id == student.id, Feedback.subject == payload.subject,
         Feedback.observation_id == payload.observation_id,
     ))
-    if payload.rating is None:
-        if feedback:
-            db.delete(feedback)
-    elif feedback:
+    # Keep only a version on undo. A late retry must not restore a withdrawn vote.
+    revision = feedback.revision if feedback else 0
+    current = feedback.rating if feedback else None
+    if expected != revision and not (expected == revision - 1 and current == payload.rating):
+        raise _conflict()
+    if current != payload.rating:
+        revision += 1
+        if feedback is None:
+            feedback = Feedback(student_id=student.id, subject=payload.subject, observation_id=payload.observation_id)
+            db.add(feedback)
         feedback.rating = payload.rating
+        feedback.revision = revision
         feedback.expires_at = expiries[payload.observation_id]
-    else:
-        db.add(Feedback(student_id=student.id, subject=payload.subject, observation_id=payload.observation_id,
-                        rating=payload.rating, expires_at=expiries[payload.observation_id]))
     db.commit()
-    return {"observation_id": payload.observation_id, "rating": payload.rating}
+    return {"observation_id": payload.observation_id, "rating": payload.rating, "feedback_revision": revision}
 
 
 @router.get("/me/evidence")
@@ -385,16 +398,7 @@ def admin_summary(student_id: Annotated[int, Path(gt=0, le=2**63 - 1)], subject:
     student = db.get(User, student_id)
     if not admin.is_active or not student or student.role != UserRole.STUDENT:
         raise _not_found()
-    pref = profiles.current_preference(db, student_id)
-    config = profiles.read_config(db)
-    evidence_snapshot = []
-    data = profiles.summary(db, pref, student, config, subject, now=profiles.now_utc(), admin=True,
-                            evidence_snapshot=evidence_snapshot)
-    if data["status"] != "disabled" and not profiles.still_visible(
-        db, pref, subject, config.revision, admin_id=admin.id, evidence_snapshot=evidence_snapshot,
-    ):
-        return profiles.summary(db, None, student, config, subject, now=profiles.now_utc(), admin=True)
-    return data
+    return _visible_summary(db, student, subject, admin_id=admin.id)
 
 
 @router.put("/admin/config")

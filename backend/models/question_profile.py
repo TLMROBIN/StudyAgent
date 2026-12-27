@@ -70,5 +70,6 @@ class QuestionProfileFeedback(Base):
         ForeignKey("question_profile_preferences.student_id", ondelete="CASCADE"), index=True,
     )
     subject: Mapped[str] = mapped_column(String(16))
-    rating: Mapped[str] = mapped_column(String(10))
+    rating: Mapped[str | None] = mapped_column(String(10))
+    revision: Mapped[int] = mapped_column(default=1, server_default="1")
     expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)

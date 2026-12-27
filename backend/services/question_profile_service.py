@@ -465,13 +465,15 @@ def summary(db: Session, pref: Preference | None, user: User, config: PilotConfi
     observations = task_observations + conversation_observations
     if observations and not admin:
         ids = [observation["observation_id"] for observation, _ in observations]
-        ratings = dict(db.execute(select(Feedback.observation_id, Feedback.rating).where(
+        ratings = {item.observation_id: item for item in db.scalars(select(Feedback).where(
             Feedback.student_id == pref.student_id, Feedback.subject == subject,
             Feedback.observation_id.in_(ids), Feedback.expires_at > now,
-        )).all())
+        ))}
         for observation, expires in observations:
             observation_id = observation["observation_id"]
-            observation["rating"] = ratings.get(observation_id)
+            feedback = ratings.get(observation_id)
+            observation["rating"] = feedback.rating if feedback else None
+            observation["feedback_revision"] = feedback.revision if feedback else 0
             if observation_expiries is not None:
                 observation_expiries[observation_id] = expires
     if observations:

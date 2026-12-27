@@ -38,8 +38,8 @@ def _administrator(client, *, actor=3, student=1, subject="物理"):
     return client.get(f"{ADMIN}/students/{student}", params={"subject": subject}, headers={"x-actor": str(actor)})
 
 
-def _rate(client, observation_id, rating, *, actor=1, subject="物理"):
-    return client.put(f"{BASE_URL}/feedback", headers={"x-actor": str(actor)},
+def _rate(client, observation_id, rating, *, actor=1, subject="物理", revision=0):
+    return client.put(f"{BASE_URL}/feedback", headers={"x-actor": str(actor), "If-Match": str(revision)},
                       json={"subject": subject, "observation_id": observation_id, "rating": rating})
 
 
@@ -235,12 +235,20 @@ def test_feedback_is_current_subject_owned_private_and_removable(local, monkeypa
         response = _rate(client, task, "inaccurate", actor=actor, subject=subject)
         assert response.status_code == expected
         assert response.headers["Cache-Control"] == "no-store"
-    assert _rate(client, task, "accurate").json() == {"observation_id": task, "rating": "accurate"}
-    assert _rate(client, task, "inaccurate").json()["rating"] == "inaccurate"
-    assert _rate(client, task, "inaccurate").json()["rating"] == "inaccurate"
+    assert observations["task"]["feedback_revision"] == 0
+    assert _rate(client, task, "accurate").json() == {
+        "observation_id": task, "rating": "accurate", "feedback_revision": 1,
+    }
+    for _ in range(2):
+        changed = _rate(client, task, "inaccurate", revision=1).json()
+        assert changed["rating"] == "inaccurate" and changed["feedback_revision"] == 2
     assert _rate(client, conversation, "accurate").status_code == 200
-    assert _rate(client, task, None).json()["rating"] is None
-    assert _rate(client, task, "accurate").status_code == 200
+    assert _rate(client, task, None, revision=2).json()["rating"] is None
+    assert _rate(client, task, "inaccurate", revision=1).status_code == 409
+    assert _rate(client, task, "accurate", revision=0).status_code == 409
+    undone = next(o for o in _summary(client)["observations"] if o["observation_id"] == task)
+    assert undone["rating"] is None and undone["feedback_revision"] == 3
+    assert _rate(client, task, "accurate", revision=3).status_code == 200
     after = {row["observation_id"]: row["rating"] for row in _summary(client)["observations"]}
     assert after == {task: "accurate", conversation: "accurate"}
     assert _rate(client, task, "anything else").status_code == 422
@@ -325,7 +333,8 @@ def test_administrator_response_rechecks_consent_after_aggregation(local, monkey
 
 
 @pytest.mark.parametrize("operation", ["delete_evidence", "correct_evidence", "delete_conversation"])
-def test_administrator_response_rechecks_changed_evidence_after_aggregation(local, monkeypatch, operation):
+@pytest.mark.parametrize("admin", [False, True])
+def test_summary_rechecks_changed_evidence_after_aggregation(local, monkeypatch, operation, admin):
     factory, client = local
     _open(local)
     ids = _questions(factory, monkeypatch, stems=False)
@@ -338,7 +347,7 @@ def test_administrator_response_rechecks_changed_evidence_after_aggregation(loca
 
     def change_after_aggregation(*args, **kwargs):
         data = original(*args, **kwargs)
-        if kwargs.get("admin") and data["status"] == "ready":
+        if kwargs.get("evidence_snapshot") is not None and data["status"] == "ready":
             headers = {"If-Match": str(selected["revision"])}
             path = f"{BASE_URL}/evidence/{selected['id']}"
             if operation == "delete_evidence":
@@ -356,7 +365,7 @@ def test_administrator_response_rechecks_changed_evidence_after_aggregation(loca
         return data
 
     monkeypatch.setattr(profiles, "summary", change_after_aggregation)
-    stale = _administrator(client)
+    stale = _administrator(client) if admin else client.get(BASE_URL, params=PHYSICS)
     assert crossed == [operation]
     assert stale.headers["Cache-Control"] == "no-store"
     assert stale.json()["observations"] == []
@@ -389,7 +398,7 @@ def test_alembic_round_trip_keeps_legacy_consent_and_revokes_trial(tmp_path, mon
         table for table in Base.metadata.sorted_tables if not table.name.startswith("question_profile_")
     ])
     command.stamp(config, "20261221_0032")
-    command.upgrade(config, "20261226_0033")
+    command.upgrade(config, "20261227_0034_qp")
     with engine.begin() as db:
         db.execute(text(
             "INSERT INTO question_profile_preferences "
@@ -412,7 +421,7 @@ def test_alembic_round_trip_keeps_legacy_consent_and_revokes_trial(tmp_path, mon
             "enabled": True, "all_students": True, "subjects": ["物理"], "student_ids": [101],
             "revision": 1, "changed_at": "2026-01-01T00:00:00",
         })})
-    command.downgrade(config, "20261226_0033")
+    command.downgrade(config, "20261227_0034_qp")
     assert not inspect(engine).has_table(Feedback.__tablename__)
     assert "ai_enabled" not in {col["name"] for col in inspect(engine).get_columns(Preference.__tablename__)}
     with engine.begin() as db:
