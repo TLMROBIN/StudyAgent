@@ -1316,16 +1316,23 @@ try {
     await page.waitForTimeout(100)
     currentPrefs503Gate.release({ status: 503, data: { detail: '偏好服务暂时不可用' } })
     await expect(page.locator('.qp-evidence-card')).toHaveCount(0)
-    await expect(corrDialog).toContainText('试点已暂停')
+    await expect(page.locator('.qp-panel')).toContainText('● 记录已开启')
+    await expect(page.locator('.qp-panel')).not.toContainText('○ 试点已暂停')
+    await expect(corrDialog).toContainText('暂时无法确认当前权限')
     await expect(corrDialog.locator('input[value="wrong_action"]')).toBeChecked()
     await expect(corrDialog.getByRole('button', { name: '保存更正' })).toBeDisabled()
     assert.equal(state.patchCount, patchesAfter409, 'no write replay on 403/503 fail-closed')
     await shot(page, 'x6b-mobile-360-403-current-view-fail-closed')
     await corrDialog.getByRole('button', { name: '取消' }).tap()
+    await expect(page.getByRole('button', { name: '重新加载' })).toBeVisible()
+    // Confirmed pilot disable on subsequent manual read switches header to paused and keeps legal opt-out/delete-all executable
+    state.preferences.pilot_available = false
+    state.preferences.available_subjects = []
+    await page.getByRole('button', { name: '重新加载' }).tap()
     await expect(page.locator('.qp-panel')).toContainText('○ 试点已暂停')
     await expect(page.getByRole('button', { name: '关闭我的记录' })).toBeVisible()
     await expect(page.getByRole('button', { name: '删除我的提问记录' })).toBeVisible()
-    // Legal delete-all remains executable under fail-closed global paused view
+    // Legal delete-all remains executable under confirmed global paused view
     await page.getByRole('button', { name: '删除我的提问记录' }).tap()
     const delAllDialog = page.getByRole('dialog', { name: '删除我的全部提问记录' })
     await delAllDialog.getByText('我确认删除全部提问记录').tap()
@@ -1334,6 +1341,8 @@ try {
     assert.equal(state.deleteCount, deletesBefore + 1)
 
     // Part 3: Auth-boundary / account-switch contrast during suspended syncDisabledStateAfterRead prefs recheck
+    state.preferences.pilot_available = true
+    state.preferences.available_subjects = ['物理', '语文']
     state.evidenceBySubject['物理'] = make11PhysicsItems()
     state.evidenceBySubject['语文'] = makeChineseItems()
     await page.goto('/student/growth')
@@ -1530,6 +1539,151 @@ try {
     })
     await page.waitForTimeout(200)
     await expect(page.locator('.qp-panel')).toHaveCount(0)
+    assert.deepEqual(errors, [])
+    await context.close()
+  })
+
+  // M4a: Exact M4 repro — #11 correction 409 -> refresh -> Page-2 403 -> prefs 503 -> must NOT flip header to "试点已暂停" or claim pilot_disabled; keeps protective clear, disabled old ETag, preserved choice, manual read-only recovery; contrasts with confirmed pilot disable
+  await runCase('M4a correction 409 Page-2 403 then prefs 503 keeps header honest (not pilot paused), clears view, recovers manually, and contrasts true disable', async () => {
+    state = createState()
+    const { context, page, errors } = await openContext({ width: 1024, height: 768 }, true)
+    await page.goto('/student/growth')
+    await page.getByRole('button', { name: /展开核对逐条记录/ }).tap()
+    await page.getByRole('button', { name: '加载更多记录' }).tap()
+    await expect(page.locator('.qp-evidence-card')).toHaveCount(11)
+
+    // Part 1: Exact M4 repro — #11 correction 409 -> refresh -> Page-2 403 -> prefs GET 503
+    state.failNextPatch409 = true
+    await page.locator('.qp-evidence-card').filter({ hasText: '第11条物理第二页记录' }).getByRole('button', { name: '纠正这条记录' }).tap()
+    const corrDialog = page.getByRole('dialog', { name: '纠正这条提问记录' })
+    await corrDialog.getByText('提问动作归类不准确').tap()
+    await corrDialog.getByRole('button', { name: '保存更正' }).tap()
+    await expect(corrDialog).toContainText('这条记录的版本已变化')
+
+    const p2Gate = createGate()
+    const prefs503Gate = createGate()
+    state.gates.physicsPage2 = p2Gate
+    state.failNextPhysicsPage2Status = 403
+    const patchesAfter409 = state.patchCount
+    await corrDialog.getByRole('button', { name: '刷新最新版本' }).tap()
+    await page.waitForTimeout(120)
+    state.gates.prefsGet = prefs503Gate
+    p2Gate.release()
+    await page.waitForTimeout(80)
+    prefs503Gate.release({ status: 503, data: { detail: '偏好服务暂时不可用' } })
+
+    // Header MUST stay honest ("● 记录已开启", NOT "○ 试点已暂停"); dialog shows prefs verification failure (NOT pilot paused / personal paused / deleted)
+    await expect(page.locator('.qp-panel')).toContainText('● 记录已开启')
+    await expect(page.locator('.qp-panel')).not.toContainText('○ 试点已暂停')
+    await expect(page.locator('.qp-evidence-card')).toHaveCount(0)
+    await expect(page.getByText('近四周物理，3道可核对的题中')).toHaveCount(0)
+    await expect(page.getByRole('button', { name: '定位原对话' })).toHaveCount(0)
+    await expect(page.getByRole('button', { name: '加载更多记录' })).toHaveCount(0)
+    await expect(corrDialog).toContainText('暂时无法确认当前权限')
+    await expect(corrDialog).not.toContainText('试点已暂停')
+    await expect(corrDialog).not.toContainText('你已暂停保存提问记录')
+    await expect(corrDialog.locator('input[value="wrong_action"]')).toBeChecked()
+    await expect(corrDialog.getByRole('button', { name: '保存更正' })).toBeDisabled()
+    assert.equal(state.patchCount, patchesAfter409, 'no automatic write replay on 403+503')
+    await shot(page, 'm4a-tablet-1024-correction-403-prefs-503-honest-header')
+
+    // Manual read-only refresh recovers #11 with bumped ETag -> explicit submit sends single write
+    const item11 = state.evidenceBySubject['物理'].find((i) => i.id === 511)
+    item11.revision = 5
+    await corrDialog.getByRole('button', { name: '刷新最新版本' }).tap()
+    await expect(corrDialog.getByRole('button', { name: '保存更正' })).toBeEnabled()
+    await expect(corrDialog.locator('input[value="wrong_action"]')).toBeChecked()
+    assert.equal(state.patchCount, patchesAfter409, 'manual refresh must stay read-only')
+    await corrDialog.getByRole('button', { name: '保存更正' }).tap()
+    await expect(corrDialog).toBeHidden()
+    assert.equal(state.patchCount, patchesAfter409 + 1)
+    assert.equal(item11.correction_code, 'wrong_action')
+
+    // Part 2: Contrast — confirmed global pilot pause (Page-2 403 -> prefs 200 pilot_available=false) DOES switch header to "○ 试点已暂停" and keeps opt-out/delete-all usable
+    await page.getByRole('button', { name: /展开核对逐条记录/ }).tap()
+    await expect(page.locator('.qp-evidence-card')).toHaveCount(11)
+    state.failNextPatch409 = true
+    await page.locator('.qp-evidence-card').filter({ hasText: '第11条物理第二页记录' }).getByRole('button', { name: '修改更正原因' }).tap()
+    await corrDialog.getByRole('button', { name: '保存更正' }).tap()
+    await expect(corrDialog).toContainText('这条记录的版本已变化')
+    const p2DisableGate = createGate()
+    state.gates.physicsPage2 = p2DisableGate
+    state.failNextPhysicsPage2Status = 403
+    await corrDialog.getByRole('button', { name: '刷新最新版本' }).tap()
+    await page.waitForTimeout(120)
+    state.preferences.pilot_available = false
+    state.preferences.available_subjects = []
+    p2DisableGate.release()
+    await expect(corrDialog).toContainText('试点已暂停')
+    await expect(corrDialog.getByRole('button', { name: '保存更正' })).toBeDisabled()
+    await corrDialog.getByRole('button', { name: '取消' }).tap()
+    await expect(page.locator('.qp-panel')).toContainText('○ 试点已暂停')
+    await expect(page.getByRole('button', { name: '关闭我的记录' })).toBeVisible()
+    await expect(page.getByRole('button', { name: '删除我的提问记录' })).toBeVisible()
+    assert.deepEqual(errors, [])
+    await context.close()
+  })
+
+  // M4b: Mobile 360x780 — single-delete Page-2 403 + prefs 503 AND Page-1 403 + prefs 503 keep header honest, clear stale view, disable old ETag, recover manually, and confirm prefs 403 revocation
+  await runCase('M4b single-delete Page-2 and Page-1 403 then prefs 503 keeps header honest on mobile, recovers manually, and confirms prefs 403 revocation', async () => {
+    state = createState()
+    const { context, page, errors } = await openContext({ width: 360, height: 780 }, true)
+    await page.goto('/student/growth')
+    await page.getByRole('button', { name: /展开核对逐条记录/ }).tap()
+    await page.getByRole('button', { name: '加载更多记录' }).tap()
+    await expect(page.locator('.qp-evidence-card')).toHaveCount(11)
+
+    // Part 1: Single-delete 409 -> Page-2 403 -> prefs 503
+    state.failNextDelete409 = true
+    await page.locator('.qp-evidence-card').filter({ hasText: '第11条物理第二页记录' }).getByRole('button', { name: '删除这条' }).tap()
+    const delDialog = page.getByRole('dialog', { name: '删除这条提问记录' })
+    await delDialog.getByRole('button', { name: '确认删除' }).tap()
+    await expect(delDialog).toContainText('记录版本已变化')
+
+    const p2Gate = createGate()
+    const prefs503Gate = createGate()
+    state.gates.physicsPage2 = p2Gate
+    state.failNextPhysicsPage2Status = 403
+    const deletesAfter409 = state.deleteCount
+    await delDialog.getByRole('button', { name: '刷新最新状态' }).tap()
+    await page.waitForTimeout(120)
+    state.gates.prefsGet = prefs503Gate
+    p2Gate.release()
+    await page.waitForTimeout(80)
+    prefs503Gate.release({ status: 503, data: { detail: '偏好服务暂时不可用' } })
+
+    await expect(page.locator('.qp-panel')).toContainText('● 记录已开启')
+    await expect(page.locator('.qp-panel')).not.toContainText('○ 试点已暂停')
+    await expect(page.locator('.qp-evidence-card')).toHaveCount(0)
+    await expect(delDialog).toContainText('暂时无法确认当前权限')
+    await expect(delDialog).not.toContainText('试点已暂停')
+    await expect(delDialog.getByRole('button', { name: '确认删除' })).toBeDisabled()
+    assert.equal(state.deleteCount, deletesAfter409)
+    await shot(page, 'm4b-mobile-360-delete-403-prefs-503-honest-header')
+
+    // Part 2: Page-1 403 -> prefs 503 also keeps header honest and shows prefs verification failure
+    const p1Gate = createGate()
+    const p1Prefs503Gate = createGate()
+    state.gates.physicsPage1 = p1Gate
+    state.failNextPhysicsPage1Status = 403
+    await delDialog.getByRole('button', { name: '刷新最新状态' }).tap()
+    await page.waitForTimeout(100)
+    state.gates.prefsGet = p1Prefs503Gate
+    p1Gate.release()
+    await page.waitForTimeout(80)
+    p1Prefs503Gate.release({ status: 503, data: { detail: '偏好服务暂时不可用' } })
+    await expect(page.locator('.qp-panel')).toContainText('● 记录已开启')
+    await expect(page.locator('.qp-panel')).not.toContainText('○ 试点已暂停')
+    await expect(delDialog).toContainText('暂时无法确认当前权限')
+    await expect(delDialog.getByRole('button', { name: '确认删除' })).toBeDisabled()
+
+    // Manual recovery succeeds and explicit delete commits
+    await delDialog.getByRole('button', { name: '刷新最新状态' }).tap()
+    await expect(delDialog.getByRole('button', { name: '确认删除' })).toBeEnabled()
+    assert.equal(state.deleteCount, deletesAfter409)
+    await delDialog.getByRole('button', { name: '确认删除' }).tap()
+    await expect(delDialog).toBeHidden()
+    assert.equal(state.deleteCount, deletesAfter409 + 1)
     assert.deepEqual(errors, [])
     await context.close()
   })

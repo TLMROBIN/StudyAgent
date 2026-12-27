@@ -502,49 +502,36 @@ async function verifySubjectVisibility(
   }
 }
 
+type SyncReadDenialOutcome = ReadDenialReason | 'failed' | 'aborted'
+
 async function syncDisabledStateAfterRead(
   opEpoch: number,
   opGen: string,
   opUserId: number | undefined,
   subject: string,
   viewEpoch: number,
-): Promise<ReadDenialReason | 'aborted'> {
+): Promise<SyncReadDenialOutcome> {
   if (!isSameSubjectContext(opEpoch, opGen, opUserId, subject, viewEpoch)) {
     return 'aborted'
   }
   clearLocalProfileView('temporarily_unreadable')
   const syncReadEpoch = subjectReadEpoch
-  const isStillCurrent = () => isSubjectReadValid({
+  const vis = await verifySubjectVisibility(subject, {
     opEpoch,
     opGen,
     opUserId,
-    subject,
     viewEpoch,
-    subEpoch: syncReadEpoch,
-    requireReadable: false,
+    stillActive: () => syncReadEpoch === subjectReadEpoch,
   })
-  try {
-    const refreshed = await fetchQuestionProfilePreferences()
-    if (!isStillCurrent()) return 'aborted'
-    preferences.value = refreshed
-    available.value = shouldShowQuestionProfileCard(refreshed)
-    const reason = classifyReadDenialReason(refreshed, subject)
-    invalidateOpenItemDialogs(reason)
-    if (reason === 'temporarily_unreadable') {
-      subjectError.value = postMutationNotice.value
-        ? `${postMutationNotice.value}，但当前暂时无法读取这条记录，已先隐藏旧结论。请稍后重试读取（不会重复提交刚才的操作）。`
-        : '暂时无法读取当前记录，已先隐藏旧摘要与记录，请刷新后再试。'
-    }
-    return reason
-  } catch {
-    if (!isStillCurrent()) return 'aborted'
-    if (preferences.value) {
-      preferences.value = { ...preferences.value, pilot_available: false, available_subjects: [] }
-      available.value = shouldShowQuestionProfileCard(preferences.value)
-    }
-    invalidateOpenItemDialogs('pilot_disabled')
-    return 'pilot_disabled'
-  }
+  if (vis.status === 'aborted') return 'aborted'
+  if (vis.status === 'disabled') return vis.reason
+  if (vis.status === 'failed') return 'failed'
+  // Preferences 200 confirms subject is still readable despite read 403/404 or disabled summary (G4).
+  invalidateOpenItemDialogs('temporarily_unreadable')
+  subjectError.value = postMutationNotice.value
+    ? `${postMutationNotice.value}，但当前暂时无法读取这条记录，已先隐藏旧结论。请稍后重试读取（不会重复提交刚才的操作）。`
+    : '暂时无法读取当前记录，已先隐藏旧摘要与记录，请刷新后再试。'
+  return 'temporarily_unreadable'
 }
 
 async function fetchSubjectRange(
@@ -593,6 +580,7 @@ async function fetchSubjectRange(
     if (summaryData.status === 'disabled') {
       const synced = await syncDisabledStateAfterRead(opEpoch, opGen, opUserId, subject, viewEpoch)
       if (synced === 'aborted') return 'aborted'
+      if (synced === 'failed') return 'failed'
       return synced === 'temporarily_unreadable' ? 'unreadable' : 'disabled'
     }
 
@@ -694,6 +682,7 @@ async function fetchSubjectRange(
     if (status === 403 || status === 404) {
       const synced = await syncDisabledStateAfterRead(opEpoch, opGen, opUserId, subject, viewEpoch)
       if (synced === 'aborted') return 'aborted'
+      if (synced === 'failed') return 'failed'
       return synced === 'temporarily_unreadable' ? 'unreadable' : 'disabled'
     }
     if (opts.isOperationActive && !opts.isOperationActive()) {
@@ -1259,6 +1248,7 @@ async function findLatestEvidenceItemById(
     if (status === 403 || status === 404) {
       const synced = await syncDisabledStateAfterRead(ctx.opEpoch, ctx.opGen, ctx.opUserId, subject, ctx.viewEpoch)
       if (synced === 'aborted' || !ctx.stillOpen()) return { status: 'aborted' }
+      if (synced === 'failed') return { status: 'refresh_failed' }
       if (synced === 'temporarily_unreadable') return { status: 'unreadable' }
       return { status: 'disabled', reason: synced }
     }
