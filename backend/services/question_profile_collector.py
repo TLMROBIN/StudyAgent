@@ -18,6 +18,7 @@ from backend.database import SQLITE_BUSY_TIMEOUT_MS, SessionLocal
 from backend.models.conversation import Conversation, Message, MessageRole
 from backend.models.question_profile import QuestionProfileEvidence as Evidence, QuestionProfilePreference as Preference
 from backend.models.user import User, UserRole
+from backend.services import question_profile_ai as help_ai
 from backend.services import question_profile_rules as rules
 from backend.services import question_profile_service as profiles
 
@@ -276,12 +277,51 @@ def claim(factory) -> RuleJob | None:
                        context, key, hint.id if hint else None, prior.revision if prior else None, row.source_at)
 
 
-def finish(factory, job: RuleJob, extracted: dict | None) -> str:
+def _current_lease(row: Evidence | None, job: RuleJob, now: datetime) -> bool:
+    return (
+        row is not None and row.state == "running" and row.lease_token == job.lease_token
+        and row.revision == job.revision and row.lease_until is not None
+        and profiles.naive_utc(row.lease_until) > now
+    )
+
+
+def _ai_permission(db, row, question, ai: help_ai.HelpGoalAI) -> str | None:
+    if (row.attempts != 1 or row.correction_code or row.image_anchor or row.origin_ref
+            or question.turn_index != 0 or question.attachment is not None or question.assets
+            or profiles.naive_utc(question.created_at) < profiles.naive_utc(ai.enabled_since)
+            or question.conversation.subject != row.subject):
+        return None
+    if db.scalar(select(Message.id).where(
+        Message.conversation_id == row.conversation_id, Message.id < question.id,
+    ).limit(1)) is not None:
+        return None
+    try:
+        permission = ai.authorize(db, row, question)
+    except Exception:
+        return None
+    return permission if isinstance(permission, str) and permission else None
+
+
+def _allow_ai_attempt(factory, job, ai: help_ai.HelpGoalAI) -> str | None:
+    with factory() as db:
+        row = db.get(Evidence, job.evidence_id)
+        now = profiles.now_utc()
+        if (not _current_lease(row, job, now) or profiles.naive_utc(row.expires_at) <= now
+                or profiles.naive_utc(row.created_at) <= profiles.retry_cutoff(now)):
+            return None
+        sources = _sources(db, row)
+        if (not sources or sources[0].content != job.text
+                or not _authorized(db, row, row.classroom_id_at_capture, sources[0].created_at)):
+            return None
+        return _ai_permission(db, row, sources[0], ai)
+
+
+def finish(factory, job: RuleJob, extracted: dict | None, *,
+           ai: help_ai.HelpGoalAI | None = None, ai_result: help_ai.HelpGoalResult | None = None) -> str:
     with _write_session(factory) as db:
         row = db.get(Evidence, job.evidence_id)
         now = profiles.now_utc()
-        if (row is None or row.state != "running" or row.lease_token != job.lease_token
-                or row.revision != job.revision or not row.lease_until or profiles.naive_utc(row.lease_until) <= now):
+        if not _current_lease(row, job, now):
             return "lost"
         if profiles.naive_utc(row.created_at) <= profiles.retry_cutoff(now):
             db.delete(row)
@@ -313,6 +353,8 @@ def finish(factory, job: RuleJob, extracted: dict | None) -> str:
                 row.next_attempt_at = now
                 return "retry"
             row.prior_hint_message_id = hint.id
+        if ai_result and ai and ai_result.permission == _ai_permission(db, row, sources[0], ai):
+            help_ai.add_goal(extracted["segments"][0], ai_result.goal)
         row.problem_key = job.problem_key
         row.problem_identity_kind = "explicit_stem" if job.problem_key else "unconfirmed"
         row.evidence_json = extracted
@@ -323,8 +365,9 @@ def finish(factory, job: RuleJob, extracted: dict | None) -> str:
 
 
 class QuestionProfileCollector:
-    def __init__(self, factory=SessionLocal):
+    def __init__(self, factory=SessionLocal, *, help_goal_ai: help_ai.HelpGoalAI | None = None):
         self.factory = factory
+        self.help_goal_ai = help_goal_ai
         self.queue = asyncio.Queue(maxsize=QUEUE_CAPACITY)
         self.snapshot = None
         self.counters = Counter()
@@ -448,15 +491,23 @@ class QuestionProfileCollector:
         else:
             self.counters["queued"] += 1
 
-    def _process_job(self):
-        job = claim(self.factory)
+    async def _process_job(self):
+        job = await asyncio.to_thread(claim, self.factory)
         if job is None:
             return None, None
         try:
-            extracted = rules.classify(job.text, job.reply, context=job.context)
+            extracted = await asyncio.to_thread(rules.classify, job.text, job.reply, context=job.context)
         except Exception:
             extracted = None
-        return finish(self.factory, job, extracted), job.source_at
+        ai = self.help_goal_ai
+        ai_result = None
+        if ai and extracted and help_ai.eligible_text(job.text, extracted):
+            permission = await asyncio.to_thread(_allow_ai_attempt, self.factory, job, ai)
+            # Claim commits attempt 1 before this call, so any lease retry runs only the local rules.
+            if permission and (goal := await ai.classify(job.text)):
+                ai_result = help_ai.HelpGoalResult(goal, permission)
+        outcome = await asyncio.to_thread(finish, self.factory, job, extracted, ai=ai, ai_result=ai_result)
+        return outcome, job.source_at
 
     async def run(self):
         # Create the Queue per event loop, including subsequent app lifespans.
@@ -491,7 +542,7 @@ class QuestionProfileCollector:
                         self.counters["registration_failed"] += 1
                 if self.snapshot:
                     try:
-                        outcome, source_at = await asyncio.to_thread(self._process_job)
+                        outcome, source_at = await self._process_job()
                         if outcome:
                             self.counters[outcome] += 1
                         if source_at and outcome in {"ready", "abstained"}:

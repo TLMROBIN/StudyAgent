@@ -1,4 +1,5 @@
 import asyncio
+import json
 from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
 from time import perf_counter
@@ -17,6 +18,7 @@ from backend.models.question_profile import QuestionProfileEvidence as Evidence,
 from backend.models.user import Classroom, User, UserRole
 from backend.routers.question_profile import router
 from backend.routers.stats import router as stats_router
+from backend.services import question_profile_ai as help_ai
 from backend.services import question_profile_collector as worker, question_profile_rules as rules
 from backend.services import question_profile_service as profiles
 
@@ -671,3 +673,197 @@ def test_attachment_source_requires_a_current_verified_task_snapshot(local):
     with factory.begin() as db:
         db.get(Message, turn.user_message_id).attachment.ocr_confidence = .25
     assert worker.finish(factory, job, evidence) == "retry"
+
+
+AI_TEXT = "甲车碰撞后的速度数值我想现在就看到。"
+
+
+def _ai_reply(**overrides):
+    return json.dumps({"request_goal": "answer_requested", "confidence": "high", "evidence": AI_TEXT, **overrides})
+
+
+def _ai_segment(factory, turn):
+    with factory() as db:
+        row = db.scalar(select(Evidence).where(Evidence.user_message_id == turn.user_message_id))
+        return row.evidence_json["segments"][0] if row and row.evidence_json else None
+
+
+def test_ai_classifier_sends_only_current_text_and_preserves_rule_fields(local):
+    factory, client = local
+    _enable_history_fixture(local)
+    enabled_since = profiles.now_utc()
+    turn = _seed(factory, utterance=AI_TEXT, reply="这里是本机测试答复，不发给分类器。")
+    baseline = _seed(factory, utterance=AI_TEXT, reply="这里是本机测试答复，不发给分类器。")
+    assert worker.register(factory, turn)
+    requests, authorizations = [], []
+
+    def authorize(_db, row, question):
+        assert row.student_id == turn.student_id and question.id == turn.user_message_id
+        authorizations.append(question.id)
+        return "fixture-verified-source-and-consent"
+
+    async def complete(messages):
+        requests.append(messages)
+        # A writer can acquire SQLite's lock while the client is running.
+        with worker._write_session(factory) as db:
+            assert db.scalar(select(Evidence.attempts)) == 1
+        return _ai_reply()
+
+    ai = help_ai.HelpGoalAI(enabled_since, authorize, complete)
+    collector = worker.QuestionProfileCollector(factory, help_goal_ai=ai)
+    assert asyncio.run(collector._process_job())[0] == "ready"
+    assert requests == [[{"role": "system", "content": help_ai.PROMPT}, {"role": "user", "content": AI_TEXT}]]
+    assert authorizations == [turn.user_message_id, turn.user_message_id]
+
+    assert worker.register(factory, baseline)
+    assert asyncio.run(worker.QuestionProfileCollector(factory)._process_job())[0] == "abstained"
+    assert worker.question_profile_collector.help_goal_ai is None
+    previous = _ai_segment(factory, baseline)
+    result = _ai_segment(factory, turn)
+    assert previous["request_goal"] == "unknown"
+    assert result.pop("request_goal") == "answer_requested"
+    assert result.pop("request_goal_method") == help_ai.METHOD
+    assert result["confidence_by_field"].pop("request_goal") == "high"
+    assert result["field_spans"].pop("request_goal") == [[0, len(AI_TEXT)]]
+    assert result.pop("abstain_reason") is None
+    previous.pop("request_goal")
+    assert previous.pop("abstain_reason") == "unresolved_request"
+    assert result == previous
+    items = client.get(f"{BASE_URL}/evidence?subject=物理").json()["items"]
+    assert items[0]["actions"] == ["请求结论"]
+    assert AI_TEXT not in json.dumps(items, ensure_ascii=False)
+    assert "request_goal_method" not in items[0]
+
+
+@pytest.mark.parametrize("reason", ["no_permission", "old", "image", "attachment", "button", "followup",
+                                  "reported", "multiline", "known_rule", "paused_before_call"])
+def test_ai_classifier_rejects_ineligible_turns_before_client(local, monkeypatch, reason):
+    from dataclasses import replace
+
+    from backend.models.conversation import ChatMessageAttachment
+
+    factory, client = local
+    _enable_history_fixture(local)
+    enabled_since = profiles.now_utc()
+    prior = _seed(factory, suggested=[AI_TEXT]) if reason in {"button", "followup"} else None
+    message = {
+        "known_rule": "只给一点提示，我继续算甲车速度。",
+        "multiline": AI_TEXT + "\n还有一个问题。",
+        "reported": f"同学说：「{AI_TEXT}」",
+    }.get(reason, AI_TEXT)
+    turn = _seed(factory, utterance=message, conversation_id=prior.conversation_id if prior else None,
+                 origin=(prior.assistant_message_id, 0) if reason == "button" else None)
+    if reason == "old":
+        enabled_since = turn.started_at + timedelta(microseconds=1)
+    if reason == "image":
+        turn = replace(turn, image_anchor=True)
+    if reason == "attachment":
+        with factory.begin() as db:
+            db.add(ChatMessageAttachment(message_id=turn.user_message_id, owner_student_id=1,
+                                         storage_key="fixture/unused", original_filename="fixture.png",
+                                         mime_type="image/png", file_size=20, sha256="0" * 64))
+    assert worker.register(factory, turn)
+    if reason == "paused_before_call":
+        original_claim = worker.claim
+
+        def claim_then_pause(db_factory):
+            job = original_claim(db_factory)
+            assert _preference(client, revision=1, enabled=False).status_code == 200
+            return job
+
+        monkeypatch.setattr(worker, "claim", claim_then_pause)
+    requests = []
+
+    async def complete(messages):
+        requests.append(messages)
+        return _ai_reply()
+
+    ai = help_ai.HelpGoalAI(enabled_since, lambda *_: None if reason == "no_permission" else "receipt", complete)
+    asyncio.run(worker.QuestionProfileCollector(factory, help_goal_ai=ai)._process_job())
+    assert requests == []
+    assert "request_goal_method" not in (_ai_segment(factory, turn) or {})
+
+
+@pytest.mark.parametrize("raw", [
+    _ai_reply(confidence="limited"), _ai_reply(request_goal="unknown"), _ai_reply(request_goal=[]),
+    _ai_reply(request_goal="made_up"), _ai_reply(evidence="甲车"),
+    _ai_reply(evidence="模型补写的依据"), _ai_reply(labels=[]),
+    "not json", "null", "```json\n" + _ai_reply() + "\n```",
+    _ai_reply()[:-1] + ', "confidence": "high"}',
+])
+def test_ai_classifier_discards_invalid_output_without_a_second_attempt(local, raw):
+    factory, client = local
+    _enable_history_fixture(local)
+    enabled_since = profiles.now_utc()
+    turn = _seed(factory, utterance=AI_TEXT)
+    assert worker.register(factory, turn)
+    requests = []
+
+    async def complete(messages):
+        requests.append(messages)
+        return raw
+
+    ai = help_ai.HelpGoalAI(enabled_since, lambda *_: "receipt", complete)
+    collector = worker.QuestionProfileCollector(factory, help_goal_ai=ai)
+    assert asyncio.run(collector._process_job())[0] == "abstained"
+    assert asyncio.run(collector._process_job()) == (None, None)
+    assert len(requests) == 1
+    assert _ai_segment(factory, turn)["request_goal"] == "unknown"
+    assert client.get(f"{BASE_URL}/evidence?subject=物理").json()["items"] == []
+
+
+@pytest.mark.parametrize("reason", ["permission_revoked", "permission_replaced", "paused", "pilot_off",
+                                  "delete_one", "delete_subject", "delete_all", "delete_conversation",
+                                  "lease_reclaimed", "timeout", "error"])
+def test_ai_classifier_discards_late_or_revoked_goal(local, monkeypatch, reason):
+    factory, client = local
+    _enable_history_fixture(local)
+    enabled_since = profiles.now_utc()
+    turn = _seed(factory, utterance=AI_TEXT)
+    assert worker.register(factory, turn)
+    permission, calls, completed = "fixture-permission", [], []
+    with factory() as db:
+        evidence_id = db.scalar(select(Evidence.id))
+
+    async def complete(messages):
+        nonlocal permission
+        calls.append(messages)
+        if reason == "permission_revoked":
+            permission = None
+        elif reason == "permission_replaced":
+            permission = "new-consent-generation"
+        elif reason == "paused":
+            assert _preference(client, revision=1, enabled=False).status_code == 200
+        elif reason == "pilot_off":
+            assert _configure(client, revision=1, enabled=False).status_code == 200
+        elif reason.startswith("delete_") and reason != "delete_conversation":
+            scope = {"delete_one": f"/{evidence_id}", "delete_subject": "?subject=物理",
+                     "delete_all": "?scope=all&generation=1"}[reason]
+            assert client.delete(f"{BASE_URL}/evidence{scope}", headers={"If-Match": "1"}).status_code == 204
+        elif reason == "delete_conversation":
+            with factory.begin() as db:
+                db.get(Conversation, turn.conversation_id).deleted_by_student_at = profiles.now_utc()
+        elif reason == "lease_reclaimed":
+            with factory.begin() as db:
+                db.get(Evidence, evidence_id).lease_until = profiles.now_utc() - timedelta(seconds=1)
+            assert (await collector._process_job())[0] == "abstained"
+        elif reason == "timeout":
+            # Even a client that catches cancellation cannot turn a timeout into evidence.
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.sleep(10)
+        elif reason == "error":
+            completed.append(reason)
+            raise RuntimeError("fake client failed")
+        completed.append(reason)
+        return _ai_reply()
+
+    monkeypatch.setattr(help_ai, "TIMEOUT_SECONDS", .01 if reason == "timeout" else 10)
+    ai = help_ai.HelpGoalAI(enabled_since, lambda *_: permission, complete)
+    collector = worker.QuestionProfileCollector(factory, help_goal_ai=ai)
+    outcome, _ = asyncio.run(collector._process_job())
+    assert outcome in {"lost", "abstained"}
+    assert asyncio.run(collector._process_job()) == (None, None)
+    assert len(calls) == 1
+    assert completed == [reason]
+    assert (_ai_segment(factory, turn) or {}).get("request_goal", "unknown") == "unknown"
+    assert client.get(f"{BASE_URL}/evidence?subject=物理").json()["items"] == []
