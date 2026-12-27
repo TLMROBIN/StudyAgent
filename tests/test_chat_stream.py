@@ -5257,10 +5257,11 @@ def test_question_profile_origin_multipart_validation_and_legacy_request_shape(m
     assert client.post("/api/chat/stream", json={"subject": "物理", "message": "旧请求"}).json() == {"origin": None}
 
 
-@pytest.mark.parametrize("failure_point", ("admits", "offer"))
-def test_profile_hook_failure_keeps_successful_paid_sse_done_and_replay(monkeypatch, failure_point):
+@pytest.fixture
+def paid_profile_chat(monkeypatch):
     session_factory = _build_session_factory()
     current_user = _create_student(session_factory)
+    monkeypatch.setattr(chat_router.llm_quota_service, "store", MemoryStore())
     _create_request_count_model(session_factory, limit=2)
     monkeypatch.setattr(chat_router.llm_service, "_session_factory", session_factory)
     provider_calls = []
@@ -5276,14 +5277,22 @@ def test_profile_hook_failure_keeps_successful_paid_sse_done_and_replay(monkeypa
     async def suggestions(**kwargs):
         return []
 
-    def fail(*args, **kwargs):
-        raise RuntimeError("synthetic profile failure")
-
     monkeypatch.setattr(chat_router, "_stream_llm_events", stream)
     monkeypatch.setattr(chat_router, "_check_chat_question", topic)
     monkeypatch.setattr(chat_router, "_generate_suggested_replies", suggestions)
     monkeypatch.setattr(chat_router.rag_service, "retrieve", lambda *args, **kwargs: RetrievalResult(context="", chunks=[]))
     monkeypatch.setattr(chat_router.question_cache_service, "is_cacheable", lambda **kwargs: False)
+    monkeypatch.setattr(chat_router.request_replay_service, "store_backend", MemoryStore())
+    return session_factory, current_user, provider_calls
+
+
+@pytest.mark.parametrize("failure_point", ("admits", "offer"))
+def test_profile_hook_failure_keeps_successful_paid_sse_done_and_replay(monkeypatch, failure_point, paid_profile_chat):
+    session_factory, current_user, provider_calls = paid_profile_chat
+
+    def fail(*args, **kwargs):
+        raise RuntimeError("synthetic profile failure")
+
     monkeypatch.setattr(chat_router.question_profile_collector, "admits", lambda *args: True)
     monkeypatch.setattr(chat_router.question_profile_collector, failure_point, fail)
     client = _build_chat_test_client(session_factory, current_user)
@@ -5297,6 +5306,45 @@ def test_profile_hook_failure_keeps_successful_paid_sse_done_and_replay(monkeypa
         assert len(db.scalars(select(LLMUsageEvent)).all()) == 1
         assert [row.delivery_status for row in db.scalars(select(Message).order_by(Message.id))] == ["completed", "completed"]
     assert provider_calls == [1]
+
+
+def test_first_chat_turn_can_reach_profile_ai_once_without_a_second_charge(monkeypatch, paid_profile_chat):
+    from backend.models.question_profile import QuestionProfilePreference
+    from backend.services import question_profile_ai as ai, question_profile_collector as worker
+    from backend.services import question_profile_service as profiles
+
+    factory, student, calls = paid_profile_chat
+    start = profiles.now_utc()
+    with factory.begin() as db:
+        profiles.record_config(db, profiles.PilotConfig(
+            enabled=True, student_ids=[student.id], revision=1, changed_at=start,
+        ), student.id)
+        db.add(QuestionProfilePreference(
+            student_id=student.id, generation=1, revision=1, record_enabled=True, ai_enabled=True,
+            notice_version=profiles.NOTICE_VERSION, record_since=start,
+        ))
+    seen = []
+
+    async def classify(receive):
+        seen.append(receive())
+        return None
+
+    collector = worker.QuestionProfileCollector(
+        factory, help_goal_ai=ai.HelpGoalAI(start, worker._trial_permission, classify),
+    )
+    collector.snapshot, collector.pilot_size = collector.refresh()
+    monkeypatch.setattr(chat_router, "question_profile_collector", collector)
+    client = _build_chat_test_client(factory, student)
+    payload = {"subject": "物理", "message": "甲车碰撞后的速度数值我想现在就看到。", "request_id": "qp-actual-turn",
+               "llm_model": "minimax-m27", "explicit_model": True}
+    for _ in range(2):
+        assert "event: done" in client.post("/api/chat/stream", json=payload).text
+    assert calls == [1] and not seen and collector.queue.qsize() == 1
+    assert worker.register(factory, collector.queue.get_nowait())
+    asyncio.run(collector._process_job())
+    assert seen == [[{"role": "system", "content": ai.PROMPT}, {"role": "user", "content": payload["message"]}]]
+    with factory() as db:
+        assert len(db.scalars(select(LLMUsageEvent)).all()) == 1
 
 
 def test_verified_suggestion_origin_survives_only_qualified_failed_turn_and_retry(monkeypatch):

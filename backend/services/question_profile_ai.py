@@ -22,7 +22,6 @@ from scripts.topic_model.topic_model_common import mask_pii
 TIMEOUT_SECONDS = 2
 MAX_TEXT = 1200
 METHOD = "ai-explicit-v1"
-TRIAL_NOTICE = "question-profile-trial-v2"
 SCHOOL_KEY = "esm-qwen3-8-flash"
 SCHOOL_MODEL = "qwen/qwen3.8-flash"
 SCHOOL_RESPONSE_MODELS = (SCHOOL_MODEL, "qwen3.8-flash")

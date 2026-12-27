@@ -22,16 +22,12 @@ from test_question_profile import AI_TEXT, _ai_segment, _configure, _seed, local
 
 
 @pytest.fixture
-def trial(local, monkeypatch):
-    monkeypatch.setattr(profiles, "NOTICE_VERSION", ai.TRIAL_NOTICE)
-    if not hasattr(Preference, "ai_enabled"):
-        monkeypatch.setattr(Preference, "ai_enabled", property(lambda pref: pref.last_mutation == "fixture_ai_on"),
-                            raising=False)
+def trial(local):
     factory, client = local
     assert _configure(client).status_code == 200
     with factory.begin() as db:
         consent_at = profiles.now_utc()
-        db.add(Preference(student_id=1, record_enabled=True, notice_version=ai.TRIAL_NOTICE,
+        db.add(Preference(student_id=1, record_enabled=True, notice_version=profiles.NOTICE_VERSION,
                           generation=1, revision=1, record_since=consent_at, updated_at=consent_at))
         account = LLMProviderAccount(provider_name="ESM", display_name="Synthetic ESM",
                                      base_url="https://model-router.edu-aliyun.com/v1", api_key="fixture-unused")
@@ -46,10 +42,7 @@ def trial(local, monkeypatch):
 def _set_consent(factory, enabled):
     with factory.begin() as db:
         pref = db.get(Preference, 1)
-        if isinstance(Preference.ai_enabled, property):
-            pref.last_mutation = "fixture_ai_on" if enabled else "fixture_ai_off"
-        else:
-            pref.ai_enabled = enabled
+        pref.ai_enabled = enabled
         pref.revision += 1
 
 
@@ -195,7 +188,7 @@ def test_unsafe_sources_do_not_open_transport(trial, monkeypatch, reason):
     analyzer = _school_ai(factory)
     if reason == "legacy":
         with factory.begin() as db:
-            db.get(Preference, 1).notice_version = worker.LEGACY_NOTICE
+            db.get(Preference, 1).notice_version = profiles.LEGACY_NOTICE_VERSION
     if reason == "ai_off":
         _set_consent(factory, False)
     earlier = _seed(factory) if reason in {"prior_turn", "unverified_origin"} else None
@@ -335,7 +328,7 @@ def test_global_scope_requires_explicit_flag_and_v2_opt_in(trial, monkeypatch):
     with factory.begin() as db:
         config = Config(enabled=True, revision=2, changed_at=profiles.now_utc())
         profiles.record_config(db, config, 3)
-        db.add(Preference(student_id=2, record_enabled=True, notice_version=worker.LEGACY_NOTICE,
+        db.add(Preference(student_id=2, record_enabled=True, notice_version=profiles.LEGACY_NOTICE_VERSION,
                           generation=1, revision=1, record_since=profiles.now_utc()))
     collector = worker.QuestionProfileCollector(factory)
     assert collector.refresh()[0][1] == {}

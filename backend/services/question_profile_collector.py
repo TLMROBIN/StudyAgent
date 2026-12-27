@@ -28,7 +28,6 @@ SNAPSHOT_PERIOD = 2
 PILOT_LIMIT = 5000
 LEASE = timedelta(seconds=60)
 MAX_ATTEMPTS = 3
-LEGACY_NOTICE = "question-profile-p1"
 
 
 @dataclass(frozen=True)
@@ -105,21 +104,14 @@ def _sources(db, row):
     return question, reply
 
 
-def _recording_notice_allowed(pref, user, config):
-    if pref.notice_version == help_ai.TRIAL_NOTICE == profiles.NOTICE_VERSION:
-        return True
-    return (pref.notice_version == LEGACY_NOTICE
-            and (user.id in config.student_ids or user.classroom_id in config.classroom_ids))
-
-
 def _authorized(db, row, classroom_id, at):
     config = profiles.read_config(db)
     user = db.get(User, row.student_id)
     pref = db.get(Preference, row.student_id)
     return (
         config.revision == row.config_revision and config.changed_at is not None
-        and user is not None and user.classroom_id == classroom_id and profiles.eligible_user(user, config, row.subject)
-        and pref is not None and pref.record_enabled and _recording_notice_allowed(pref, user, config)
+        and user is not None and user.classroom_id == classroom_id
+        and profiles.can_read(pref, user, config, row.subject)
         and pref.generation == row.generation and pref.record_since is not None
         and profiles.naive_utc(at) >= max(profiles.cutoff(pref, row.subject), profiles.naive_utc(config.changed_at))
     )
@@ -146,8 +138,8 @@ def _verified_origin(db, question, origin):
 
 
 def _trial_consent(pref, generation, at):
-    if (pref is None or pref.notice_version != help_ai.TRIAL_NOTICE or profiles.NOTICE_VERSION != help_ai.TRIAL_NOTICE
-            or not pref.record_enabled or getattr(pref, "ai_enabled", False) is not True
+    if (pref is None or pref.notice_version != profiles.NOTICE_VERSION
+            or not pref.record_enabled or pref.ai_enabled is not True
             or pref.generation != generation or pref.updated_at is None
             or profiles.naive_utc(at) < profiles.naive_utc(pref.updated_at)):
         return None
@@ -490,14 +482,12 @@ class QuestionProfileCollector:
             if not config.enabled:
                 return None, 0
             listed = or_(User.id.in_(config.student_ids), User.classroom_id.in_(config.classroom_ids))
-            notice_scopes = [and_(Preference.notice_version == LEGACY_NOTICE, listed)]
-            if profiles.NOTICE_VERSION == help_ai.TRIAL_NOTICE:
-                current = Preference.notice_version == help_ai.TRIAL_NOTICE
-                if getattr(config, "all_students", False) is not True:
-                    current = and_(current, listed)
-                notice_scopes.append(current)
+            current = Preference.notice_version == profiles.NOTICE_VERSION
+            if not config.all_students:
+                current = and_(current, listed)
+            legacy = and_(Preference.notice_version == profiles.LEGACY_NOTICE_VERSION, listed)
             pairs = db.execute(select(User, Preference).join(Preference, User.id == Preference.student_id).where(
-                Preference.record_enabled.is_(True), or_(*notice_scopes),
+                Preference.record_enabled.is_(True), or_(current, legacy),
                 User.role == UserRole.STUDENT, User.is_active.is_(True), User.graduated_at.is_(None),
             ).limit(PILOT_LIMIT + 1)).all()
             if len(pairs) > PILOT_LIMIT:
