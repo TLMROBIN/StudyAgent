@@ -1,6 +1,6 @@
 from datetime import datetime
 
-from sqlalchemy import JSON, DateTime, ForeignKey, Index, String
+from sqlalchemy import JSON, CheckConstraint, DateTime, ForeignKey, Index, String
 from sqlalchemy.orm import Mapped, mapped_column
 
 from backend.database import Base
@@ -12,6 +12,7 @@ class QuestionProfilePreference(TimestampMixin, Base):
 
     student_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), primary_key=True)
     record_enabled: Mapped[bool] = mapped_column(default=False, server_default="0")
+    ai_enabled: Mapped[bool] = mapped_column(default=False, server_default="0")
     generation: Mapped[int] = mapped_column(default=0, server_default="0")
     revision: Mapped[int] = mapped_column(default=0, server_default="0")
     record_since: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
@@ -58,3 +59,16 @@ class QuestionProfileEvidence(TimestampMixin, Base):
     revision: Mapped[int] = mapped_column(default=1, server_default="1")
     evidence_json: Mapped[dict | None] = mapped_column(JSON(none_as_null=True))
     correction_code: Mapped[str | None] = mapped_column(String(24))
+
+
+class QuestionProfileFeedback(Base):
+    __tablename__ = "question_profile_feedback"
+    __table_args__ = (CheckConstraint("rating IN ('accurate', 'inaccurate')", name="ck_qp_feedback_rating"),)
+
+    observation_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    student_id: Mapped[int] = mapped_column(
+        ForeignKey("question_profile_preferences.student_id", ondelete="CASCADE"), index=True,
+    )
+    subject: Mapped[str] = mapped_column(String(16))
+    rating: Mapped[str] = mapped_column(String(10))
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)

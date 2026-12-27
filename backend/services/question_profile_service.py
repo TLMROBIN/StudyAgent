@@ -1,20 +1,29 @@
-"""Authorization, source visibility and bounded read-time aggregation for P1."""
-from dataclasses import dataclass
+"""Authorization, source visibility and bounded read-time aggregation for question profiles."""
+import hmac
+import json
 from datetime import UTC, datetime, timedelta
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
-from sqlalchemy import and_, delete, or_, select
+from sqlalchemy import and_, delete, func, or_, select
 from sqlalchemy.orm import Session, aliased
 
+from backend.config import get_settings
 from backend.models.conversation import Conversation, Message, MessageRole
-from backend.models.question_profile import QuestionProfileEvidence as Evidence, QuestionProfilePreference as Preference
+from backend.models.question_profile import (
+    QuestionProfileEvidence as Evidence,
+    QuestionProfileFeedback as Feedback,
+    QuestionProfilePreference as Preference,
+)
 from backend.models.system_config import SystemConfig
 from backend.models.user import User, UserRole
-from backend.services.question_profile_rules import ACTIONS, EXTRACTOR_VERSION, RULEBOOK_VERSION, SCHEMA_VERSION, SUBJECTS, Label
+from backend.services.question_profile_rules import (
+    ACTIONS, EXTRACTOR_VERSION, QUOTED, RULEBOOK_VERSION, SCHEMA_VERSION, SUBJECTS, Label,
+)
 from backend.time_utils import to_beijing
 
 CONFIG_KEY = "question_profile_pilot"
-NOTICE_VERSION = "question-profile-p1"
+LEGACY_NOTICE_VERSION = "question-profile-p1"
+NOTICE_VERSION = "question-profile-trial-v2"
 WINDOW = timedelta(days=28)
 HALF_WINDOW = timedelta(days=14)
 RETRY_RETENTION = timedelta(days=7)
@@ -26,6 +35,17 @@ JOB_STATES = ("pending", "running")
 CONTEXT_CORRECTIONS = {"wrong_context", "wrong_image_or_question"}
 SOURCE_CORRECTIONS = {"wrong_source", "from_teacher_or_template", "from_assistant_option"}
 REQUEST_PROVENANCES = {"student_typed_source_unknown", "self_explicit"}
+REPRESENTED_DIALOGUE = (
+    r"^\s*(?:(?:题干|原题|材料|题目要求|题目问|课堂模板|老师原话|按模板)\s*[：:]"
+    r"|(?:老师|教师|同学|助教|AI)(?:刚才|之前)?(?:说|问|要求|让|给的))"
+)
+HELP_GOALS = {
+    "hint_to_continue": "请求有限提示",
+    "check_attempt": "请核对已说出的尝试",
+    "answer_requested": "请求结论",
+    "explain_concept": "请求解释概念或原理",
+}
+PROFILE_ACTIONS = {label: text for label, text in ACTIONS.items() if label not in {Label.COORDINATION, Label.UNCLEAR}}
 
 
 def now_utc() -> datetime:
@@ -55,23 +75,31 @@ def iso_utc(value: datetime | None) -> str | None:
 class PilotConfig(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
     enabled: bool = False
+    all_students: bool = False
     subjects: list[str] = Field(default_factory=lambda: list(SUBJECTS), max_length=2)
     classroom_ids: list[int] = Field(default_factory=list, max_length=64)
     student_ids: list[int] = Field(default_factory=list, max_length=64)
     revision: int = Field(default=0, ge=0)
     changed_at: datetime | None = None
 
-    def includes(self, user_id: int, classroom_id: int | None, subject: str | None = None) -> bool:
+    def includes(self, user_id: int, classroom_id: int | None, subject: str | None = None,
+                 *, allow_all_students: bool = True) -> bool:
         return bool(
             self.enabled and self.changed_at and self.subjects
-            and (user_id in self.student_ids or classroom_id in self.classroom_ids)
+            and ((allow_all_students and self.all_students) or user_id in self.student_ids
+                 or classroom_id in self.classroom_ids)
             and (subject is None or subject in self.subjects)
         )
 
 
 def read_config(db: Session) -> PilotConfig:
-    row = db.get(SystemConfig, CONFIG_KEY, populate_existing=True)
-    if row and not row.is_secret and db.get_bind().dialect.name == "sqlite":
+    if db.get_bind().dialect.name != "sqlite":
+        return PilotConfig()
+    return _parse_config(db.get(SystemConfig, CONFIG_KEY, populate_existing=True))
+
+
+def _parse_config(row: SystemConfig | None) -> PilotConfig:
+    if row and not row.is_secret:
         try:
             config = PilotConfig.model_validate_json(row.value)
             if set(config.subjects) <= set(SUBJECTS) and config.revision > 0 and config.changed_at:
@@ -87,11 +115,21 @@ def begin_write(db: Session) -> None:
         db.connection().exec_driver_sql("BEGIN IMMEDIATE")
 
 
-def eligible_user(user: User, config: PilotConfig, subject: str | None = None) -> bool:
+def eligible_user(user: User, config: PilotConfig, subject: str | None = None,
+                  *, allow_all_students: bool = True) -> bool:
     return (
         user.role == UserRole.STUDENT and user.is_active and user.graduated_at is None and not user.chat_banned
-        and config.includes(user.id, user.classroom_id, subject)
+        and config.includes(user.id, user.classroom_id, subject, allow_all_students=allow_all_students)
     )
+
+
+def can_read(pref: Preference | None, user: User, config: PilotConfig, subject: str, *, admin: bool = False) -> bool:
+    if not pref or not pref.record_enabled or pref.student_id != user.id:
+        return False
+    if pref.notice_version == NOTICE_VERSION:
+        return eligible_user(user, config, subject)
+    return (not admin and pref.notice_version == LEGACY_NOTICE_VERSION
+            and eligible_user(user, config, subject, allow_all_students=False))
 
 
 def current_preference(db: Session, student_id: int) -> Preference | None:
@@ -102,6 +140,7 @@ def preference_payload(pref: Preference | None, user: User, config: PilotConfig)
     available = eligible_user(user, config)
     return {
         "record_enabled": bool(pref and pref.record_enabled),
+        "ai_enabled": bool(pref and pref.record_enabled and pref.notice_version == NOTICE_VERSION and pref.ai_enabled),
         "teacher_share_enabled": False,
         "history_enabled": False,
         "pilot_available": available,
@@ -109,9 +148,38 @@ def preference_payload(pref: Preference | None, user: User, config: PilotConfig)
         "share_scope": [],
         "revision": pref.revision if pref else 0,
         "generation": pref.generation if pref else 0,
-        "notice_version": NOTICE_VERSION,
+        "notice_version": pref.notice_version if pref and pref.record_enabled else NOTICE_VERSION,
         "updated_at": iso_utc(pref.updated_at) if pref else None,
     }
+
+
+def still_visible(db: Session, pref: Preference, subject: str, config_revision: int, *, admin_id: int | None = None,
+                  evidence_snapshot: list[tuple[int, int]] | None = None) -> bool:
+    # The final permission and evidence checks must use the same SQLite snapshot.
+    query = (
+        select(User, Preference, SystemConfig)
+        .join(Preference, Preference.student_id == User.id)
+        .join(SystemConfig, SystemConfig.key == CONFIG_KEY)
+        .where(User.id == pref.student_id, Preference.revision == pref.revision)
+    )
+    if admin_id is not None:
+        admin = aliased(User)
+        query = query.where(select(admin.id).where(
+            admin.id == admin_id, admin.is_active.is_(True), admin.role == UserRole.ADMIN,
+        ).exists())
+    if evidence_snapshot is not None:
+        rows = _summary_query(pref, subject, now_utc()).with_only_columns(Evidence.id, Evidence.revision).subquery()
+        signatures = select(func.json_group_array(func.json_array(rows.c.id, rows.c.revision))).scalar_subquery()
+        query = query.add_columns(signatures)
+    current = db.execute(query.execution_options(populate_existing=True)).one_or_none()
+    if current is None:
+        return False
+    user, latest_pref, config_row, *signatures = current
+    config = _parse_config(config_row)
+    if evidence_snapshot is not None and json.loads(signatures[0]) != [list(pair) for pair in evidence_snapshot]:
+        return False
+    return (config.revision == config_revision
+            and can_read(latest_pref, user, config, subject, admin=admin_id is not None))
 
 
 def cutoff(pref: Preference, subject: str) -> datetime:
@@ -199,8 +267,9 @@ def summarize_row(row: Evidence) -> dict:
         actions.append("请求有限提示")
     if "check_attempt" in goals and Label.VERIFY not in labels:
         actions.append("请核对已说出的尝试")
-    if "answer_requested" in goals:
-        actions.append("请求结论")
+    for goal in ("answer_requested", "explain_concept"):
+        if goal in goals:
+            actions.append(HELP_GOALS[goal])
     uptake = next((seg["uptake"] for seg in segments if seg["uptake"] != "unknown"), "unknown")
     if row.correction_code in CONTEXT_CORRECTIONS | {"wrong_action"}:
         actions = []
@@ -220,100 +289,213 @@ def summarize_row(row: Evidence) -> dict:
     }
 
 
-def _task_votes(by_task: dict, label: Label, *, earliest: datetime, latest: datetime):
-    """One observed request opportunity per task and action in each window."""
+def _request_forms(row: Evidence) -> tuple[set, set]:
+    labels, goals = set(), set()
+    for segment in (row.evidence_json or {}).get("segments", []):
+        if segment["provenance"] not in REQUEST_PROVENANCES:
+            continue
+        confidence = segment["confidence_by_field"]
+        if confidence.get("labels") == "high":
+            labels.update(segment["labels"])
+        if confidence.get("request_goal") == "high" and segment["request_goal"] in HELP_GOALS:
+            goals.add(segment["request_goal"])
+    return labels, goals if len(goals) == 1 else set()
+
+
+def _votes(by_unit, action, *, earliest: datetime, latest: datetime, conversation: bool = False):
+    """Count a single reliable opportunity per task or conversation."""
     votes = {}
-    for key, rows in by_task.items():
-        qualifying = []
-        for row in rows:
-            if not earliest <= naive_utc(row.source_at) < latest or row.correction_code:
+    for key, rows in by_unit.items():
+        for row, labels, goals in rows if conversation else reversed(rows):
+            if not earliest <= naive_utc(row.source_at) < latest:
                 continue
-            segments = (row.evidence_json or {}).get("segments", [])
-            labeled = [segment for segment in segments if segment["confidence_by_field"].get("labels") == "high"
-                       and segment["provenance"] in REQUEST_PROVENANCES]
-            if labeled:
-                qualifying.append((row, any(label in segment["labels"] for segment in labeled)))
-        if qualifying:
-            # For request labels only, another observed request form is a comparable opportunity.
-            # A second form on the same task never creates another vote.
-            positive = next(((row, supported) for row, supported in reversed(qualifying) if supported), None)
-            votes[key] = positive or qualifying[-1]
+            forms = goals if action in HELP_GOALS else labels
+            if forms:
+                # Any confirmed occurrence supports the observation once in this unit.
+                votes.setdefault(key, (row, False))
+                if action in forms:
+                    votes[key] = (row, True)
+                    break
     return votes
 
 
-def summary(db: Session, pref: Preference | None, user: User, config: PilotConfig, subject: str, *, now: datetime) -> dict:
-    result = {
-        "status": "disabled", "window_days": WINDOW.days, "distinct_tasks": 0, "known_tasks": 0,
-        "observations": [], "coverage_truncated": False, "updated_at": None,
-        "records_may_be_incomplete": False,
-    }
-    if not pref or not pref.record_enabled or not eligible_user(user, config, subject):
-        return result
-    rows = db.scalars(visible_query(pref, subject, now)
-                      .where(Evidence.state.not_in(DELETION_STATES), ~expired_retry_job(now))
-                      .order_by(Evidence.source_at.desc(), Evidence.id.desc()).limit(MAX_SUMMARY_ROWS + 1)).all()
-    result.update(status="no_evidence", records_may_be_incomplete=True)
-    if not rows:
-        return result
-    result.update(
-        status="collecting", updated_at=iso_utc(max(row.updated_at for row in rows)),
-        coverage_truncated=len(rows) > MAX_SUMMARY_ROWS,
-    )
-    by_task: dict[str, list[Evidence]] = {}
-    for row in rows[:MAX_SUMMARY_ROWS]:
-        if (row.problem_key and row.state in RESULT_STATES and row.correction_code not in CONTEXT_CORRECTIONS
-                and row.schema_version == SCHEMA_VERSION and row.rulebook_version == RULEBOOK_VERSION
-                and row.extractor_version == EXTRACTOR_VERSION):
-            by_task.setdefault(row.problem_key, []).append(row)
-    result["distinct_tasks"] = len(by_task)
-    if result["coverage_truncated"]:
-        return result
-    for label in ACTIONS:
-        if label in {Label.COORDINATION, Label.UNCLEAR}:
-            continue
-        votes = _task_votes(by_task, label, earliest=now - WINDOW, latest=now)
+def _comparison(first, last):
+    if len(first) < 3 or len(last) < 3 or first.keys() & last.keys():
+        return None
+
+    def source_kinds(votes):
+        return {
+            (row.problem_identity_kind, tuple(seg["provenance"] for seg in row.evidence_json["segments"]))
+            for row, _ in votes.values()
+        }
+
+    earlier_kinds = source_kinds(first)
+    if len(earlier_kinds) == 1 and earlier_kinds == source_kinds(last):
+        return {
+            "previous": {"known_tasks": len(first), "supporting_tasks": sum(v for _, v in first.values())},
+            "recent": {"known_tasks": len(last), "supporting_tasks": sum(v for _, v in last.values())},
+        }
+    return None
+
+
+def _observations(by_unit, pref, config, subject, now, *, trial: bool, conversation: bool, admin: bool,
+                  truncated: bool = False):
+    known = 0
+    observations = []
+    actions = PROFILE_ACTIONS | HELP_GOALS if trial else PROFILE_ACTIONS
+    recent = now - timedelta(days=7)
+    for action, text in actions.items():
+        votes = _votes(by_unit, action, earliest=now - WINDOW, latest=now, conversation=conversation)
         positives = [row for row, supported in votes.values() if supported]
-        result["known_tasks"] = max(result["known_tasks"], len(votes))
+        known = max(known, len(votes))
         days = {to_beijing(row.source_at).date() for row, _ in votes.values()}
-        if len(votes) < 3 or len(days) < 2 or len(positives) < 2 or len(votes) / len(by_task) < .6:
+        if len(votes) < 3 or len(days) < 2 or len(positives) < 2 or len(votes) / len(by_unit) < .6:
             continue
-        recent = now - timedelta(days=7)
-        if not any(naive_utc(row.source_at) >= recent for row in positives):
+        latest_positive = max(naive_utc(row.source_at) for row in positives)
+        if latest_positive < recent:
             continue
         if any(naive_utc(row.source_at) >= recent for row, supported in votes.values() if not supported):
             continue
+
         def weight(row):
             return 2 ** (-(now - naive_utc(row.source_at)).total_seconds() / HALF_WINDOW.total_seconds())
 
         if sum(map(weight, positives)) / sum(weight(row) for row, _ in votes.values()) < .70:
             continue
+        period = f"近四周最近{MAX_SUMMARY_ROWS}条记录中，{subject}" if truncated else f"近四周{subject}"
+        unit, noun = ("次", "对话") if conversation else ("道", "题")
         observation = {
-            "action": label.value, "description": f"近四周{subject}，{len(votes)}道可核对的题中，有{len(positives)}道出现过「{ACTIONS[label]}」。",
+            "action": str(action),
+            "description": f"{period}，{len(votes)}{unit}可核对的{noun}中，有{len(positives)}{unit}出现过「{text}」。",
             "source_count": len(votes), "supporting_tasks": len(positives),
-            "after_hint": True if all(row.prior_hint_message_id is not None for row in positives) else None,
-            "evidence_ids": [row.id for row in positives[:2]],
+            "after_hint": True if not conversation and all(row.prior_hint_message_id is not None for row in positives)
+            else None,
         }
-        if pref.record_since and now - cutoff(pref, subject) >= WINDOW:
-            first = _task_votes(by_task, label, earliest=now - WINDOW, latest=now - HALF_WINDOW)
-            last = _task_votes(by_task, label, earliest=now - HALF_WINDOW, latest=now)
-            # Comparing repeated tasks or relying on a mix of uncertain sources overstates change.
-            if len(first) >= 3 and len(last) >= 3 and not first.keys() & last.keys():
-                def source_kinds(rows):
-                    return {
-                        (row.problem_identity_kind, tuple(seg["provenance"] for seg in row.evidence_json["segments"]))
-                        for row, _ in rows.values()
-                    }
+        if conversation:
+            observation["unit"] = "conversation"
+        if not conversation and pref.record_since and now - cutoff(pref, subject) >= WINDOW:
+            first = _votes(by_unit, action, earliest=now - WINDOW, latest=now - HALF_WINDOW)
+            last = _votes(by_unit, action, earliest=now - HALF_WINDOW, latest=now)
+            if comparison := _comparison(first, last):
+                observation["comparison"] = comparison
+        if not admin:
+            payload = json.dumps([
+                pref.student_id, pref.generation, config.revision, subject, observation,
+                sorted((row.id, row.revision, supported) for row, supported in votes.values()),
+            ], sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()
+            observation["observation_id"] = hmac.digest(
+                get_settings().jwt_secret_key.encode(), b"question-profile-observation:" + payload, "sha256",
+            ).hex()
+            observation["evidence_ids"] = [row.id for row in positives[:2]]
+        expires = min(latest_positive + timedelta(days=7), *(naive_utc(row.expires_at) for row, _ in votes.values()))
+        observations.append((observation, expires))
+    return known, observations
 
-                earlier_kinds = source_kinds(first)
-                if len(earlier_kinds) == 1 and earlier_kinds == source_kinds(last):
-                    observation["comparison"] = {
-                        "previous": {"known_tasks": len(first), "supporting_tasks": sum(v for _, v in first.values())},
-                        "recent": {"known_tasks": len(last), "supporting_tasks": sum(v for _, v in last.values())},
-                    }
-        result["observations"].append(observation)
-    if result["observations"]:
-        result["status"] = "ready"
+
+def _summary_query(pref: Preference, subject: str, now: datetime):
+    return (visible_query(pref, subject, now)
+            .where(Evidence.state.not_in(DELETION_STATES), ~expired_retry_job(now))
+            .order_by(Evidence.source_at.desc(), Evidence.id.desc()).limit(MAX_SUMMARY_ROWS + 1))
+
+
+def summary(db: Session, pref: Preference | None, user: User, config: PilotConfig, subject: str, *, now: datetime,
+            admin: bool = False, observation_expiries: dict | None = None,
+            evidence_snapshot: list[tuple[int, int]] | None = None) -> dict:
+    result = {
+        "status": "disabled", "window_days": WINDOW.days, "distinct_tasks": 0, "known_tasks": 0,
+        "distinct_conversations": 0, "known_conversations": 0,
+        "observations": [], "coverage_truncated": False, "updated_at": None,
+        "records_may_be_incomplete": False,
+    }
+    if not can_read(pref, user, config, subject, admin=admin):
+        return result
+    rows = db.scalars(_summary_query(pref, subject, now)).all()
+    if evidence_snapshot is not None:
+        evidence_snapshot.extend((row.id, row.revision) for row in rows)
+    result.update(status="no_evidence", records_may_be_incomplete=True)
+    if not rows:
+        return result
+    result.update(
+        status="collecting", updated_at=iso_utc(max(naive_utc(row.updated_at) for row in rows)),
+        coverage_truncated=len(rows) > MAX_SUMMARY_ROWS,
+    )
+    trial = pref.notice_version == NOTICE_VERSION
+    by_task, natural = {}, []
+    task_conversations = set()
+    for row in rows[:MAX_SUMMARY_ROWS]:
+        if (row.state not in RESULT_STATES or row.schema_version != SCHEMA_VERSION
+                or row.rulebook_version != RULEBOOK_VERSION or row.extractor_version != EXTRACTOR_VERSION):
+            continue
+        if row.problem_key:
+            task_conversations.add(row.conversation_id)
+            if row.correction_code not in CONTEXT_CORRECTIONS:
+                by_task.setdefault(row.problem_key, [])
+                if not row.correction_code:
+                    by_task[row.problem_key].append((row, *_request_forms(row)))
+        elif trial and not (row.correction_code or row.image_anchor or row.origin_ref
+                            or row.origin_assistant_message_id or row.prior_hint_message_id):
+            labels, goals = _request_forms(row)
+            labels.intersection_update(PROFILE_ACTIONS)
+            if labels or goals:
+                natural.append((row, labels, goals))
+
+    by_conversation = {}
+    if natural:
+        plain_messages = {
+            message_id for message_id, assets in db.execute(select(Message.id, Message.assets).where(
+                Message.id.in_([row.user_message_id for row, _, _ in natural]), ~Message.attachment.has(),
+                ~Message.content.regexp_match(REPRESENTED_DIALOGUE), ~Message.content.regexp_match(QUOTED.pattern),
+            )) if not assets
+        }
+        for row, labels, goals in natural:
+            if row.conversation_id not in task_conversations and row.user_message_id in plain_messages:
+                by_conversation.setdefault(row.conversation_id, []).append((row, labels, goals))
+    result.update(distinct_tasks=len(by_task), distinct_conversations=len(by_conversation))
+    truncated = result["coverage_truncated"]
+    if truncated and not trial:
+        return result
+
+    known_tasks, task_observations = (0, []) if truncated else _observations(
+        by_task, pref, config, subject, now, trial=trial, conversation=False, admin=admin,
+    )
+    known_conversations, conversation_observations = _observations(
+        by_conversation, pref, config, subject, now, trial=trial, conversation=True, admin=admin, truncated=truncated,
+    )
+    result.update(known_tasks=known_tasks, known_conversations=known_conversations)
+    observations = task_observations + conversation_observations
+    if observations and not admin:
+        ids = [observation["observation_id"] for observation, _ in observations]
+        ratings = dict(db.execute(select(Feedback.observation_id, Feedback.rating).where(
+            Feedback.student_id == pref.student_id, Feedback.subject == subject,
+            Feedback.observation_id.in_(ids), Feedback.expires_at > now,
+        )).all())
+        for observation, expires in observations:
+            observation_id = observation["observation_id"]
+            observation["rating"] = ratings.get(observation_id)
+            if observation_expiries is not None:
+                observation_expiries[observation_id] = expires
+    if observations:
+        result.update(status="ready", observations=[observation for observation, _ in observations])
     return result
+
+
+def delete_feedback(db: Session, student_id: int, subject: str | None = None, *, current_ids=()) -> None:
+    query = delete(Feedback).where(Feedback.student_id == student_id)
+    if subject:
+        query = query.where(Feedback.subject == subject)
+    if current_ids:
+        query = query.where(Feedback.observation_id.not_in(current_ids))
+    db.execute(query)
+
+
+def prune_feedback(db: Session, pref: Preference | None, user: User, config: PilotConfig, subject: str) -> None:
+    if db.scalar(select(Feedback.observation_id).where(
+        Feedback.student_id == user.id, Feedback.subject == subject,
+    ).limit(1)) is None:
+        return
+    db.flush()
+    current = summary(db, pref, user, config, subject, now=now_utc())
+    delete_feedback(db, user.id, subject, current_ids=[row["observation_id"] for row in current["observations"]])
 
 
 def purge_expired(db: Session, now: datetime) -> None:
@@ -330,6 +512,13 @@ def purge_expired(db: Session, now: datetime) -> None:
         and_(Evidence.origin_assistant_message_id.is_not(None), ~origin_exists()),
     )).limit(100)
     db.execute(delete(Evidence).where(Evidence.id.in_(stale_rows)).execution_options(synchronize_session=False))
+    db.execute(delete(Feedback).where(or_(
+        Feedback.expires_at <= now,
+        ~select(Preference.student_id).where(
+            Preference.student_id == Feedback.student_id,
+            select(User.id).where(User.id == Preference.student_id).correlate(Preference).exists(),
+        ).correlate(Feedback).exists(),
+    )))
     db.execute(delete(Preference).where(
         ~select(User.id).where(User.id == Preference.student_id).correlate(Preference).exists()
     ))

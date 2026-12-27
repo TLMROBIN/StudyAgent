@@ -70,7 +70,9 @@ def _configure(client, revision=0, enabled=True):
 
 
 def _preference(client, revision=0, enabled=True):
-    return client.put(f"{BASE_URL}/preferences", headers={"If-Match": str(revision)}, json={"record_enabled": enabled})
+    return client.put(f"{BASE_URL}/preferences", headers={"If-Match": str(revision)}, json={
+        "record_enabled": enabled, "notice_version": profiles.NOTICE_VERSION if enabled else None,
+    })
 
 
 def _seed(factory, *, user=1, subject="物理", offset=0, stem=None, utterance="速度方向为什么发生变化？",
