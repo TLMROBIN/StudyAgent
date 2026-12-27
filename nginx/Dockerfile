@@ -3,7 +3,7 @@ FROM node:22-alpine AS frontend-builder
 WORKDIR /app/frontend
 
 COPY frontend/package*.json ./
-RUN npm ci
+RUN npm ci --registry=https://registry.npmmirror.com/
 
 COPY frontend ./
 ARG VITE_PUBLIC_BASE=/studyagent/
