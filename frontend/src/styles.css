@@ -454,12 +454,14 @@ textarea {
 }
 
 .student-study-page {
+  display: flex;
+  flex-direction: column;
   width: min(100%, 1180px);
   margin: 0 auto;
-  /* 内容不出框：限高在框内滚动，不留白溢出 */
+  /* 内容不出框：整页锁视口高，阅读区内部滚动 */
   height: var(--student-panel-height);
   max-height: var(--student-panel-height);
-  overflow-y: auto;
+  overflow: hidden;
   overscroll-behavior: contain;
 }
 
@@ -1159,37 +1161,7 @@ textarea {
   text-wrap: pretty;
 }
 
-.starter-prompts {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 10px;
-}
-
-.starter-prompt {
-  min-height: 44px;
-  max-width: min(100%, 360px);
-  padding: 10px 14px;
-  border: 1px solid rgba(51, 65, 85, 0.24);
-  border-radius: 12px;
-  background: transparent;
-  color: var(--ink);
-  font-weight: 650;
-  line-height: 1.45;
-  text-align: left;
-  cursor: pointer;
-  transition: background 180ms var(--ease-out-quart), border-color 180ms var(--ease-out-quart);
-}
-
-.starter-prompt:hover,
-.starter-prompt:focus-visible {
-  border-color: rgba(51, 65, 85, 0.55);
-  background: rgba(51, 65, 85, 0.06);
-  outline: none;
-}
-
-.starter-prompt:focus-visible {
-  box-shadow: var(--focus-ring);
-}
+/* 起步示例已移除：空态只保留一句标题，引导靠输入框占位文案 */
 
 .message-row {
   flex: 0 0 auto;
@@ -1542,12 +1514,224 @@ textarea {
   gap: 14px;
 }
 
-.chat-controls {
+/* ============================================================
+   输入区（照 Servant AI 原版抄）：单个常驻胶囊 shell，
+   绝对定位——空会话垂直居中 + 窄（580px），有消息沉底 + 宽（680px），
+   聚焦时变宽变胖（radius 28→24、textarea 基线 44→66px）。
+   位置/宽度/圆角均走 spring-soft 缓动，切换是连续滑动。
+   ============================================================ */
+.chat-composer {
+  position: relative;
+  flex: 0 0 auto;
+  min-height: 0;
+}
+
+.student-study-page .chat-composer {
+  position: absolute;
+  left: 50%;
+  bottom: 10px;
+  transform: translateX(-50%);
+  width: min(680px, calc(100% - 48px));
+  max-width: calc(100% - 48px);
+  padding: 0 4px;
+  z-index: 5;
+  transition:
+    bottom 0.5s cubic-bezier(0.22, 1.3, 0.5, 1),
+    width 0.5s cubic-bezier(0.22, 1.3, 0.5, 1);
+}
+
+.student-study-page .chat-composer--centered {
+  bottom: calc(50% - 28px);
+  width: min(580px, calc(100% - 48px));
+}
+
+.student-study-page .chat-composer--centered.chat-composer--focused {
+  width: min(720px, calc(100% - 48px));
+}
+
+.student-study-page .chat-composer:not(.chat-composer--centered).chat-composer--focused {
+  width: min(800px, calc(100% - 48px));
+}
+
+/* 空会话时阅读区让出高度（输入框居中不被挤） */
+.student-study-page .chat-reading-area:has(+ .chat-composer--centered) {
+  flex-grow: 0.0001;
+}
+
+/* 胶囊输入壳 */
+.composer-pill {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  width: 100%;
+}
+
+.input-shell {
+  display: flex;
+  align-items: flex-end;
+  gap: 4px;
+  width: 100%;
+  padding: 6px;
+  border: 1px solid #d9d9d9;
+  border-radius: 28px;
+  background: #ffffff;
+  transition:
+    border-radius 0.3s cubic-bezier(0.22, 1.3, 0.5, 1),
+    border-color 0.2s,
+    box-shadow 0.2s,
+    padding 0.3s cubic-bezier(0.22, 1.3, 0.5, 1);
+}
+
+.input-shell:focus-within {
+  border-color: #8a8a8a;
+  box-shadow: inset 0 0 0 1px #8a8a8a;
+}
+
+.chat-composer--focused .input-shell {
+  border-radius: 24px;
+  padding: 10px 6px;
+}
+
+/* 左侧 + 按钮 */
+.input-plus {
   display: grid;
-  gap: 12px;
+  place-items: center;
+  flex: 0 0 auto;
+  width: 44px;
+  height: 44px;
+  padding: 0;
+  border: none;
+  border-radius: 50%;
+  background: transparent;
+  color: #565656;
+  cursor: pointer;
+  transition: background-color 0.2s, color 0.2s, width 0.2s cubic-bezier(0.22, 1.3, 0.5, 1), border-radius 0.2s cubic-bezier(0.22, 1.3, 0.5, 1);
+}
+
+.input-plus:hover:not(:disabled),
+.input-plus:focus-visible {
+  background: rgba(0, 0, 0, 0.08);
+  color: #1a1a1a;
+  outline: none;
+}
+
+/* textarea 容器 */
+.input-body {
+  display: flex;
+  align-items: flex-end;
+  flex: 1 1 auto;
   min-width: 0;
-  padding-top: 14px;
-  border-top: 1px solid var(--study-line);
+}
+
+.chat-composer .chat-message-input--vant {
+  display: block;
+  width: 100%;
+  height: 44px;
+  min-height: 44px !important;
+  max-height: 180px;
+  padding: 11px 8px;
+  border: none;
+  border-radius: 0;
+  background: transparent;
+  color: var(--ink);
+  font-size: 16px;
+  line-height: 22px;
+  box-shadow: none;
+  resize: none;
+  box-sizing: border-box;
+  overflow-y: auto;
+  transition: height 0.3s cubic-bezier(0.22, 1.3, 0.5, 1);
+}
+
+.chat-composer .chat-message-input--vant:focus {
+  border: none;
+  box-shadow: none;
+  outline: none;
+}
+
+.chat-composer .chat-message-input--vant::placeholder {
+  color: #8a8a8a;
+}
+
+/* shell 内文字型开关（公式编辑 / 模型 / 深度推理） */
+.reason-toggle {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: 0 0 auto;
+  height: 44px;
+  padding: 0 12px;
+  border: none;
+  border-radius: 22px;
+  background: transparent;
+  color: #565656;
+  font-size: 13px;
+  font-weight: 500;
+  line-height: 1;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background-color 0.2s, color 0.2s, filter 0.2s;
+}
+
+.reason-toggle svg {
+  flex: 0 0 auto;
+}
+
+.reason-toggle:hover:not(:disabled),
+.reason-toggle:focus-visible {
+  color: #1a1a1a;
+  background: rgba(0, 0, 0, 0.06);
+  outline: none;
+}
+
+.reason-toggle--active {
+  color: #1a1a1a;
+  background: #e3e3e3;
+}
+
+.reason-toggle--problem {
+  color: #b42318;
+}
+
+.reason-toggle__text {
+  max-width: 120px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* 发送按钮：圆形实底上箭头 */
+.hero-send {
+  display: grid;
+  place-items: center;
+  flex: 0 0 auto;
+  width: 44px;
+  height: 44px;
+  padding: 0;
+  border: none;
+  border-radius: 50%;
+  background: #1a1a1a;
+  color: #ffffff;
+  cursor: pointer;
+  transition: background-color 0.2s, box-shadow 0.2s, width 0.2s cubic-bezier(0.22, 1.3, 0.5, 1), border-radius 0.2s cubic-bezier(0.22, 1.3, 0.5, 1);
+}
+
+.hero-send:hover:not(:disabled) {
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.18);
+}
+
+.hero-send:disabled {
+  background: #e3e3e3;
+  color: #8a8a8a;
+  cursor: not-allowed;
+  box-shadow: none;
+}
+
+.hero-send--stop {
+  background: #b42318;
+}
+
+.chat-composer .formula-editor-actions {
+  display: none;
 }
 
 .chat-role-option {
@@ -1575,44 +1759,12 @@ textarea {
   min-width: 0;
 }
 
-.chat-controls .chat-message-input--vant,
-.chat-controls .chat-message-input .el-textarea__inner {
-  height: 84px;
-  min-height: 84px !important;
-  padding: 13px 14px;
-  border: 1px solid rgba(24, 33, 47, 0.14);
-  border-radius: 12px;
-  background: #fff;
-  color: var(--ink);
-  font-size: 16px;
-  line-height: 1.55;
-  box-shadow: none;
-  transition: border-color 180ms var(--ease-out-quart), box-shadow 180ms var(--ease-out-quart);
-}
-
-.chat-controls .chat-message-input--vant:focus,
-.chat-controls .chat-message-input .el-textarea__inner:focus {
-  border-color: rgba(51, 65, 85, 0.62);
-  box-shadow: var(--focus-ring);
-}
-
-.chat-controls .chat-message-input--vant::placeholder,
-.chat-controls .chat-message-input .el-textarea__inner::placeholder {
-  color: #536579;
-}
-
 .composer-attachment-preview {
   display: flex;
   align-items: center;
   gap: 4px;
 }
 
-.chat-composer-footer .composer-attachment-preview .composer-image-thumbnail {
-  display: grid;
-  place-items: center;
-  width: 44px;
-  padding: 3px;
-}
 
 .composer-image-thumbnail img {
   display: block;
@@ -1628,40 +1780,6 @@ textarea {
   font-weight: 700;
 }
 
-.chat-composer-footer,
-.chat-secondary-actions,
-.chat-primary-actions {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-}
-
-.chat-composer-footer {
-  justify-content: space-between;
-  min-width: 0;
-}
-
-.chat-secondary-actions,
-.chat-primary-actions {
-  flex-wrap: wrap;
-}
-
-.composer-helper {
-  color: var(--muted);
-  font-size: 13px;
-}
-
-.attachment-trigger,
-.send-question-button,
-.chat-primary-actions .ghost-button {
-  min-height: 44px;
-}
-
-.send-question-button {
-  min-width: 118px;
-  border-radius: 10px;
-  background: var(--brand);
-}
 
 .sr-only {
   position: absolute !important;
@@ -2813,15 +2931,13 @@ textarea {
     margin-bottom: 4px;
   }
 
-  .chat-controls {
+  .chat-composer {
     gap: 8px;
     padding-top: 8px;
   }
 
-  .chat-controls .chat-message-input--vant,
-  .chat-controls .chat-message-input .el-textarea__inner {
-    height: 56px;
-    min-height: 56px !important;
+  .chat-composer .chat-message-input--vant {
+    max-height: 72px;
   }
 
   .chat-empty-state {
@@ -2834,11 +2950,6 @@ textarea {
 
   .chat-empty-copy h2 {
     font-size: 22px;
-  }
-
-  .starter-prompt {
-    min-height: 40px;
-    padding-block: 7px;
   }
 }
 
@@ -2881,12 +2992,6 @@ textarea {
     border-radius: 0;
   }
 
-  .study-session-header,
-  .study-session-settings,
-  .chat-composer-footer {
-    align-items: stretch;
-    flex-direction: column;
-  }
 
   .study-session-tools {
     justify-content: flex-start;
@@ -2911,21 +3016,9 @@ textarea {
     max-width: 92%;
   }
 
-  .chat-primary-actions {
-    justify-content: flex-end;
-  }
 
   .chat-empty-copy h2 {
     font-size: 24px;
-  }
-
-  .starter-prompts {
-    display: grid;
-    width: 100%;
-  }
-
-  .starter-prompt {
-    max-width: none;
   }
 
   .resolve-dialog__actions {
@@ -2973,26 +3066,10 @@ textarea {
 .app-sidebar .toolbox-link:hover { background: #3d3d3d; }
 .app-sidebar--collapsed .toolbox-link { display: flex; flex-direction: column; padding: 8px 2px; }
 .login-hero > .toolbox-link { margin-bottom: 16px; }
-.deep-reasoning-control {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  min-height: 44px;
-  flex-wrap: wrap;
-  cursor: pointer;
-}
-.deep-reasoning-control input {
-  width: 18px;
-  height: 18px;
-  accent-color: var(--primary, #3d3d3d);
-}
-.deep-reasoning-control .composer-helper { display: inline; }
-.deep-reasoning-control .reasoning-default {
-  display: block;
-  color: var(--muted);
-  font-size: 0.75rem;
-  white-space: normal;
-}
+
+
+
+
 .reasoning-progress {
   margin: 8px 0 12px;
   color: var(--muted, #617287);
@@ -3079,6 +3156,11 @@ html[data-android-viewport="true"][data-compact-viewport="true"] {
 .student-study-page .session-subject-capability { display: none; }
 .student-study-page .study-session-tools { width: auto; flex-wrap: nowrap; }
 .chat-reading-area { position: relative; display: flex; flex: 1 1 0; min-height: 0; overflow: hidden; }
+
+/* 空会话：阅读区让位给 composer 居中布局（chat-composer 撑满 + spacer 上下均分） */
+.chat-reading-area:has(+ .chat-composer--centered) {
+  flex-grow: 0.0001;
+}
 .chat-reading-area .chat-stream { width: 100%; padding-bottom: 56px; }
 .chat-return-latest {
   position: absolute;
@@ -3096,28 +3178,11 @@ html[data-android-viewport="true"][data-compact-viewport="true"] {
   cursor: pointer;
 }
 .chat-return-latest:focus-visible { outline: 2px solid var(--brand); outline-offset: 2px; }
-.student-study-page .chat-controls {
-  flex: 0 1 auto;
-  min-height: 0;
-  overflow-y: auto;
-  gap: 6px;
-  padding-top: 6px;
-  border: 0;
+/* icon 钮不吃 44px min-height 与文字钮 padding */
+.student-study-page .composer-attachment-preview .ghost-button {
+  min-height: 32px;
+  padding: 4px 10px;
 }
-.student-study-page .chat-controls .el-textarea__inner { height: 56px; min-height: 56px !important; }
-.student-study-page .chat-composer-footer {
-  position: sticky;
-  bottom: 0;
-  z-index: 1;
-  background: var(--study-surface);
-  flex-direction: row;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 6px;
-}
-.student-study-page .chat-composer-footer button { min-height: 44px; padding: 8px 12px; }
-.student-study-page .composer-helper { display: none; }
-.student-study-page .chat-primary-actions { margin-left: auto; flex: 0 0 auto; flex-wrap: nowrap; }
 .student-study-page .message-row.assistant { max-width: min(92%, 760px); }
 .student-study-page .bubble.assistant { background: transparent; border: 0; padding: 10px 0; box-shadow: none; }
 .app-sidebar .sidebar-body { flex: 1 1 auto; min-height: 0; overflow-y: auto; gap: 12px; }
@@ -3153,14 +3218,6 @@ html[data-compact-viewport="true"] .student-feedback-page .panel-header .panel-s
   .app-root--student-chat { --sidebar-expanded-width: min(188px, 36vw); }
   .student-study-page .chat-panel { padding-inline: 10px; }
   .student-study-page .study-session-title-row h1 { font-size: 15px; }
-  .student-study-page .chat-composer-footer {
-    display: grid;
-    grid-template-columns: minmax(0, 1fr) auto;
-  }
-  .student-study-page .chat-secondary-actions { grid-column: 1; grid-row: 2; }
-  .student-study-page .deep-reasoning-control { grid-column: 1 / -1; grid-row: 1; }
-  .student-study-page .chat-primary-actions { grid-column: 2; grid-row: 2; }
-  .student-study-page .send-question-button { min-width: 0; }
 }
 .app-sidebar--collapsed .nav-list { gap: 4px; font-size: 14px; }
 html[data-compact-viewport="true"] .app-sidebar .sidebar-brand,
@@ -3460,8 +3517,7 @@ summary,
 .primary-button:active:not(:disabled),
 .ghost-button:active:not(:disabled),
 .secondary-button:active:not(:disabled),
-.study-tool-button:active:not(:disabled),
-.starter-prompt:active:not(:disabled) {
+.study-tool-button:active:not(:disabled) {
   transform: none;
 }
 
@@ -3587,13 +3643,6 @@ summary,
   font-weight: 600;
 }
 
-.study-tool-button,
-.study-new-question,
-.send-question-button {
-  border-radius: 10px;
-  font-weight: 600;
-  transition: background 150ms var(--ease-out-quart), border-color 150ms var(--ease-out-quart), transform 120ms var(--ease-out-quart);
-}
 
 .study-tool-button {
   background: #ffffff;
@@ -3629,10 +3678,6 @@ summary,
   height: 18px;
 }
 
-.study-new-question:hover:not(:disabled),
-.send-question-button:hover:not(:disabled) {
-  background: #0b645c;
-}
 
 .study-session-settings,
 .student-notice {
@@ -3643,20 +3688,6 @@ summary,
 .chat-empty-copy h2 {
   font-size: clamp(24px, 3vw, 32px);
   line-height: 1.3;
-}
-
-.starter-prompt {
-  border-color: var(--line);
-  border-radius: 10px;
-  background: #f8faf8;
-  font-weight: 500;
-  transition: background 150ms var(--ease-out-quart), border-color 150ms var(--ease-out-quart), transform 120ms var(--ease-out-quart);
-}
-
-.starter-prompt:hover,
-.starter-prompt:focus-visible {
-  border-color: #b9c4cd;
-  background: #eef1f4;
 }
 
 .bubble {
@@ -3695,16 +3726,16 @@ summary,
   background: #e8f1ed;
 }
 
-.chat-controls .chat-message-input .el-textarea__inner {
+.chat-composer .chat-message-input--vant {
   border-color: var(--line);
   background: #fbfcfb;
 }
 
-.chat-controls .chat-message-input .el-textarea__inner:hover {
+.chat-composer .chat-message-input--vant:hover {
   border-color: #bfc8cf;
 }
 
-.chat-controls .chat-message-input .el-textarea__inner:focus {
+.chat-composer .chat-message-input--vant:focus {
   background: #ffffff;
 }
 
@@ -4273,73 +4304,45 @@ html[data-compact-viewport="true"] .student-study-page .study-tool-button {
 html[data-compact-viewport="true"] .chat-reading-area .chat-stream {
   padding-bottom: 12px;
 }
-html[data-compact-viewport="true"] .student-study-page .chat-controls {
+html[data-compact-viewport="true"] .student-study-page .chat-composer {
   gap: 4px;
-  padding-top: 4px;
 }
-html[data-compact-viewport="true"] .student-study-page .chat-controls .el-textarea__inner {
-  height: 52px;
-  min-height: 52px !important;
-  padding: 4px 12px;
+html[data-compact-viewport="true"] .student-study-page .chat-message-input--vant {
+  max-height: 64px;
   line-height: 1.35;
   overflow-y: auto;
 }
 @media (min-width: 641px) {
-  html[data-compact-viewport="true"] .student-study-page .chat-controls {
+  html[data-compact-viewport="true"] .student-study-page .chat-composer {
     grid-template-columns: auto minmax(0, 1fr);
     align-items: center;
     row-gap: 4px;
     column-gap: 8px;
     overflow-y: visible;
   }
-  html[data-compact-viewport="true"] .student-study-page .chat-controls .chat-message-input,
-  html[data-compact-viewport="true"] .student-study-page .chat-controls .stream-hint {
+  html[data-compact-viewport="true"] .student-study-page .chat-message-input,
+  html[data-compact-viewport="true"] .student-study-page .stream-hint {
     grid-column: 1 / -1;
   }
-  html[data-compact-viewport="true"] .student-study-page .chat-controls .formula-editor-actions {
+  html[data-compact-viewport="true"] .student-study-page .formula-editor-actions {
     grid-column: 1;
     flex-wrap: nowrap;
   }
-  html[data-compact-viewport="true"] .student-study-page .chat-controls .formula-editor-actions button {
+  html[data-compact-viewport="true"] .student-study-page .chat-composer .formula-editor-actions button {
     min-height: 38px;
     padding: 6px 10px;
     font-size: 13px;
     white-space: nowrap;
   }
-  html[data-compact-viewport="true"] .student-study-page .chat-controls .formula-editor-actions button + button {
+  html[data-compact-viewport="true"] .student-study-page .chat-composer .formula-editor-actions button + button {
     margin-left: 4px;
   }
-  html[data-compact-viewport="true"] .student-study-page .chat-controls .chat-composer-footer {
-    grid-column: 2;
-    position: static;
-    flex-wrap: nowrap;
-    min-width: 0;
-  }
-  html[data-compact-viewport="true"] .student-study-page .chat-controls .chat-composer-footer .chat-secondary-actions {
-    flex-wrap: nowrap;
-    gap: 4px;
-  }
-  html[data-compact-viewport="true"] .student-study-page .chat-controls .chat-composer-footer button {
-    min-height: 38px;
-    padding: 6px 12px;
-    font-size: 13px;
-    white-space: nowrap;
-  }
+
+
+
 }
 
-.chat-model-trigger,
-.chat-model-options button {
-  display: grid;
-  gap: 2px;
-  min-width: 0;
-  text-align: left;
-}
 
-.chat-model-trigger small,
-.chat-model-options small {
-  color: var(--muted);
-  font-size: 12px;
-}
 
 .chat-model-options {
   display: grid;
@@ -4374,34 +4377,12 @@ html[data-compact-viewport="true"] .student-study-page .chat-controls .el-textar
   background: var(--panel-strong);
 }
 
-.chat-model-trigger:focus-visible,
-.chat-model-options button:focus-visible {
-  outline: 2px solid var(--brand);
-  outline-offset: 1px;
-}
 
 @media (max-width: 640px) {
-  .student-study-page .chat-composer-footer .chat-model-trigger {
-    grid-column: 1;
-    grid-row: 1;
-    justify-self: start;
-  }
 
-  .student-study-page .chat-composer-footer .deep-reasoning-control {
-    grid-column: 2;
-  }
+
 }
 
-.student-study-page .chat-composer-footer button.chat-model-trigger {
-  min-height: 44px;
-}
-
-.chat-model-trigger strong {
-  display: flex;
-  align-items: center;
-  min-width: 0;
-  max-width: 100%;
-}
 
 .chat-model-name {
   min-width: 0;
@@ -4415,122 +4396,46 @@ html[data-compact-viewport="true"] .student-study-page .chat-controls .el-textar
   margin-left: 4px;
 }
 
-.chat-model-trigger small {
-  white-space: normal;
-  overflow-wrap: anywhere;
-}
 
-.student-study-page .chat-composer-footer .deep-reasoning-control {
-  flex-shrink: 0;
-  white-space: nowrap;
-}
 
-/* Fix thumbnail overflow when compact footer button padding overrides base thumbnail padding. */
-html[data-compact-viewport="true"] .student-study-page .chat-controls .chat-composer-footer .composer-attachment-preview .composer-image-thumbnail {
-  width: 40px;
-  min-width: 40px;
-  height: 38px;
-  min-height: 38px;
-  padding: 2px;
-  overflow: hidden;
-}
-html[data-compact-viewport="true"] .student-study-page .chat-controls .chat-composer-footer .composer-attachment-preview .composer-image-thumbnail img {
-  width: 100%;
-  height: 100%;
-  max-width: 100%;
-  max-height: 100%;
-  object-fit: contain;
-}
+
 
 /* Prevent sticky footer overlapping formula actions on narrow (<= 640px) compact viewports. */
 @media (max-width: 640px) {
-  html[data-compact-viewport="true"] .student-study-page .chat-controls {
+  html[data-compact-viewport="true"] .student-study-page .chat-composer {
     grid-template-columns: auto minmax(0, 1fr);
     align-items: stretch;
     row-gap: 4px;
     column-gap: 6px;
     overflow-y: visible;
   }
-  html[data-compact-viewport="true"] .student-study-page .chat-controls .chat-message-input,
-  html[data-compact-viewport="true"] .student-study-page .chat-controls .stream-hint {
+  html[data-compact-viewport="true"] .student-study-page .chat-message-input,
+  html[data-compact-viewport="true"] .student-study-page .stream-hint {
     grid-column: 1 / -1;
   }
-  html[data-compact-viewport="true"] .student-study-page .chat-controls .formula-editor-actions {
+  html[data-compact-viewport="true"] .student-study-page .formula-editor-actions {
     grid-column: 1;
     display: grid;
     grid-template-columns: minmax(0, 1fr);
     row-gap: 4px;
     align-content: stretch;
   }
-  html[data-compact-viewport="true"] .student-study-page .chat-controls .formula-editor-actions button {
+  html[data-compact-viewport="true"] .student-study-page .chat-composer .formula-editor-actions button {
     min-height: 34px;
     padding: 4px 8px;
     font-size: 12px;
     white-space: nowrap;
   }
-  html[data-compact-viewport="true"] .student-study-page .chat-controls .chat-composer-footer {
-    grid-column: 2;
-    position: static;
-    display: grid;
-    grid-template-columns: minmax(0, 1fr) auto;
-    row-gap: 4px;
-    column-gap: 6px;
-    align-items: center;
-    min-width: 0;
-  }
-  html[data-compact-viewport="true"] .student-study-page .chat-controls .chat-composer-footer .chat-model-trigger {
-    grid-column: 1;
-    grid-row: 1;
-    justify-self: stretch;
-    max-width: 100%;
-  }
-  html[data-compact-viewport="true"] .student-study-page .chat-controls .chat-composer-footer .deep-reasoning-control {
-    grid-column: 2;
-    grid-row: 1;
-    justify-self: end;
-    min-height: 34px;
-    font-size: 12px;
-    gap: 0;
-  }
-  html[data-compact-viewport="true"] .student-study-page .chat-controls .chat-composer-footer .deep-reasoning-control input {
-    width: 15px;
-    height: 15px;
-    margin: 0 4px 0 0;
-  }
-  html[data-compact-viewport="true"] .student-study-page .chat-controls .chat-composer-footer .chat-secondary-actions {
-    grid-column: 1;
-    grid-row: 2;
-    display: flex;
-    flex-wrap: nowrap;
-    align-items: center;
-    min-width: 0;
-    gap: 0;
-  }
-  html[data-compact-viewport="true"] .student-study-page .chat-controls .chat-composer-footer .chat-secondary-actions > * + *,
-  html[data-compact-viewport="true"] .student-study-page .chat-controls .chat-composer-footer .composer-attachment-preview > * + * {
-    margin-left: 4px;
-  }
-  html[data-compact-viewport="true"] .student-study-page .chat-controls .chat-composer-footer .composer-attachment-preview {
-    gap: 0;
-  }
-  html[data-compact-viewport="true"] .student-study-page .chat-controls .chat-composer-footer .chat-primary-actions {
-    grid-column: 2;
-    grid-row: 2;
-    margin-left: 0;
-  }
-  html[data-compact-viewport="true"] .student-study-page .chat-controls .chat-composer-footer button {
-    min-height: 34px;
-    padding: 4px 8px;
-    font-size: 12px;
-    white-space: nowrap;
-  }
-  html[data-compact-viewport="true"] .student-study-page .chat-controls .chat-composer-footer .composer-attachment-preview .composer-image-thumbnail {
-    width: 34px;
-    min-width: 34px;
-    height: 34px;
-    min-height: 34px;
-    padding: 2px;
-  }
+
+
+
+
+
+
+
+
+
+
 }
 
 /* Short viewport (<= 390px, e.g. 240-320dpi landscape with soft keyboard open): JS-driven, WebView 83 safe. */
@@ -4559,224 +4464,94 @@ html[data-short-viewport="true"] .student-study-page .study-session-tools > * + 
 html[data-short-viewport="true"] .chat-reading-area .chat-stream {
   padding-bottom: 8px;
 }
-html[data-short-viewport="true"] .student-study-page .chat-controls {
+html[data-short-viewport="true"] .student-study-page .chat-composer {
   margin-top: 4px;
   padding-top: 2px;
   row-gap: 4px;
   column-gap: 6px;
 }
-html[data-short-viewport="true"] .student-study-page .chat-controls .el-textarea__inner {
-  height: 44px;
-  min-height: 44px !important;
-  padding: 4px 10px;
+html[data-short-viewport="true"] .student-study-page .chat-composer .chat-message-input--vant {
+  max-height: 56px;
   font-size: 14px;
   line-height: 1.32;
 }
-html[data-short-viewport="true"] .student-study-page .chat-controls .chat-model-default-tag,
-html[data-short-viewport="true"] .student-study-page .chat-controls .chat-model-trigger small,
-html[data-short-viewport="true"] .student-study-page .chat-controls .deep-reasoning-control .reasoning-default {
-  display: none;
-}
-html[data-short-viewport="true"] .student-study-page .chat-controls .chat-composer-footer button.chat-model-trigger {
-  min-height: 34px;
-  height: 34px;
-  display: inline-flex;
-  align-items: center;
-  padding: 4px 8px;
-}
-html[data-short-viewport="true"] .student-study-page .chat-controls .chat-composer-footer button.chat-model-trigger--problem {
-  border-color: #e4bcb4;
-  background: #fff6f4;
-  color: #a83227;
-}
-html[data-short-viewport="true"] .student-study-page .chat-controls .chat-composer-footer .chat-model-trigger strong {
-  display: flex;
-  align-items: center;
-  min-width: 0;
-  max-width: 100%;
-  font-size: 12.5px;
-  line-height: 1.2;
-}
-html[data-short-viewport="true"] .student-study-page .chat-controls .chat-composer-footer .deep-reasoning-control {
-  min-height: 34px;
-  height: 34px;
+
+
+
+
+
+
+html[data-short-viewport="true"] .student-study-page .chat-composer .formula-editor-actions {
   gap: 0;
-  font-size: 12.5px;
-}
-html[data-short-viewport="true"] .student-study-page .chat-controls .chat-composer-footer .deep-reasoning-control input {
-  width: 15px;
-  height: 15px;
-  margin: 0 4px 0 0;
-}
-html[data-short-viewport="true"] .student-study-page .chat-controls .formula-editor-actions {
-  gap: 0;
-}
-html[data-short-viewport="true"] .student-study-page .chat-controls .formula-editor-actions button,
-html[data-short-viewport="true"] .student-study-page .chat-controls .chat-composer-footer button {
-  min-height: 34px;
-  height: 34px;
-  padding: 4px 8px;
-  font-size: 12.5px;
-  line-height: 1.2;
-  white-space: nowrap;
-}
-html[data-short-viewport="true"] .student-study-page .chat-controls .chat-composer-footer .send-question-button {
-  min-width: 0;
-  padding: 4px 10px;
-}
-html[data-short-viewport="true"] .student-study-page .chat-controls .chat-composer-footer .composer-attachment-preview .composer-image-thumbnail {
-  width: 34px;
-  min-width: 34px;
-  height: 34px;
-  min-height: 34px;
-  padding: 2px;
 }
 
+
+
+
 @media (min-width: 761px) {
-  html[data-short-viewport="true"] .student-study-page .chat-controls .chat-composer-footer {
-    display: flex;
-    flex-direction: row;
-    align-items: center;
-    flex-wrap: nowrap;
-    gap: 0;
-  }
-  html[data-short-viewport="true"] .student-study-page .chat-controls .chat-composer-footer > * + * {
-    margin-left: 6px;
-  }
-  html[data-short-viewport="true"] .student-study-page .chat-controls .chat-composer-footer .chat-secondary-actions,
-  html[data-short-viewport="true"] .student-study-page .chat-controls .chat-composer-footer .composer-attachment-preview {
-    gap: 0;
-  }
-  html[data-short-viewport="true"] .student-study-page .chat-controls .chat-composer-footer .chat-secondary-actions > * + *,
-  html[data-short-viewport="true"] .student-study-page .chat-controls .chat-composer-footer .composer-attachment-preview > * + * {
-    margin-left: 4px;
-  }
-  html[data-short-viewport="true"] .student-study-page .chat-controls .chat-composer-footer .chat-model-trigger {
-    flex: 0 1 170px;
-    min-width: 76px;
-  }
-  html[data-short-viewport="true"] .student-study-page .chat-controls .chat-composer-footer .chat-primary-actions {
-    margin-left: auto;
-  }
+
+
+
+
+
+
 }
 
 /* Narrow short viewports (<= 760px, e.g. 640x250 / 720x250) or expanded sidebar <= 960px use a 2-row non-overlapping grid. */
 @media (max-width: 760px) {
-  html[data-short-viewport="true"] .student-study-page .chat-controls {
+  html[data-short-viewport="true"] .student-study-page .chat-composer {
     grid-template-columns: auto minmax(0, 1fr);
     align-items: stretch;
     row-gap: 3px;
     column-gap: 6px;
     overflow-y: visible;
   }
-  html[data-short-viewport="true"] .student-study-page .chat-controls .chat-message-input,
-  html[data-short-viewport="true"] .student-study-page .chat-controls .stream-hint {
+  html[data-short-viewport="true"] .student-study-page .chat-composer .chat-message-input,
+  html[data-short-viewport="true"] .student-study-page .chat-composer .stream-hint {
     grid-column: 1 / -1;
   }
-  html[data-short-viewport="true"] .student-study-page .chat-controls .formula-editor-actions {
+  html[data-short-viewport="true"] .student-study-page .chat-composer .formula-editor-actions {
     grid-column: 1;
     display: grid;
     grid-template-columns: minmax(0, 1fr);
     row-gap: 3px;
     align-content: stretch;
   }
-  html[data-short-viewport="true"] .student-study-page .chat-controls .formula-editor-actions button + button {
+  html[data-short-viewport="true"] .student-study-page .chat-composer .formula-editor-actions button + button {
     margin-left: 0;
   }
-  html[data-short-viewport="true"] .student-study-page .chat-controls .chat-composer-footer {
-    grid-column: 2;
-    position: static;
-    display: grid;
-    grid-template-columns: minmax(0, 1fr) auto;
-    row-gap: 3px;
-    column-gap: 6px;
-    align-items: center;
-    min-width: 0;
-  }
-  html[data-short-viewport="true"] .student-study-page .chat-controls .chat-composer-footer .chat-model-trigger {
-    grid-column: 1;
-    grid-row: 1;
-    justify-self: start;
-    max-width: 100%;
-  }
-  html[data-short-viewport="true"] .student-study-page .chat-controls .chat-composer-footer .deep-reasoning-control {
-    grid-column: 2;
-    grid-row: 1;
-    justify-self: end;
-  }
-  html[data-short-viewport="true"] .student-study-page .chat-controls .chat-composer-footer .chat-secondary-actions {
-    grid-column: 1;
-    grid-row: 2;
-    display: flex;
-    flex-wrap: nowrap;
-    align-items: center;
-    min-width: 0;
-    gap: 0;
-  }
-  html[data-short-viewport="true"] .student-study-page .chat-controls .chat-composer-footer .chat-secondary-actions > * + *,
-  html[data-short-viewport="true"] .student-study-page .chat-controls .chat-composer-footer .composer-attachment-preview > * + * {
-    margin-left: 4px;
-  }
-  html[data-short-viewport="true"] .student-study-page .chat-controls .chat-composer-footer .composer-attachment-preview {
-    gap: 0;
-  }
-  html[data-short-viewport="true"] .student-study-page .chat-controls .chat-composer-footer .chat-primary-actions {
-    grid-column: 2;
-    grid-row: 2;
-    margin-left: 0;
-  }
+
+
+
+
+
+
+
 }
 
 @media (max-width: 960px) {
-  html[data-short-viewport="true"] .app-root:not(.app-root--sidebar-collapsed) .student-study-page .chat-controls {
+  html[data-short-viewport="true"] .app-root:not(.app-root--sidebar-collapsed) .student-study-page .chat-composer {
     grid-template-columns: auto minmax(0, 1fr);
     align-items: stretch;
     row-gap: 3px;
     column-gap: 6px;
     overflow-y: visible;
   }
-  html[data-short-viewport="true"] .app-root:not(.app-root--sidebar-collapsed) .student-study-page .chat-controls .formula-editor-actions {
+  html[data-short-viewport="true"] .app-root:not(.app-root--sidebar-collapsed) .student-study-page .chat-composer .formula-editor-actions {
     grid-column: 1;
     display: grid;
     grid-template-columns: minmax(0, 1fr);
     row-gap: 3px;
   }
-  html[data-short-viewport="true"] .app-root:not(.app-root--sidebar-collapsed) .student-study-page .chat-controls .formula-editor-actions button + button {
+  html[data-short-viewport="true"] .app-root:not(.app-root--sidebar-collapsed) .student-study-page .chat-composer .formula-editor-actions button + button {
     margin-left: 0;
   }
-  html[data-short-viewport="true"] .app-root:not(.app-root--sidebar-collapsed) .student-study-page .chat-controls .chat-composer-footer {
-    grid-column: 2;
-    position: static;
-    display: grid;
-    grid-template-columns: minmax(0, 1fr) auto;
-    row-gap: 3px;
-    column-gap: 6px;
-    align-items: center;
-    min-width: 0;
-  }
-  html[data-short-viewport="true"] .app-root:not(.app-root--sidebar-collapsed) .student-study-page .chat-controls .chat-composer-footer > * + * {
-    margin-left: 0;
-  }
-  html[data-short-viewport="true"] .app-root:not(.app-root--sidebar-collapsed) .student-study-page .chat-controls .chat-composer-footer .chat-model-trigger {
-    grid-column: 1;
-    grid-row: 1;
-    justify-self: start;
-    max-width: 100%;
-  }
-  html[data-short-viewport="true"] .app-root:not(.app-root--sidebar-collapsed) .student-study-page .chat-controls .chat-composer-footer .deep-reasoning-control {
-    grid-column: 2;
-    grid-row: 1;
-    justify-self: end;
-  }
-  html[data-short-viewport="true"] .app-root:not(.app-root--sidebar-collapsed) .student-study-page .chat-controls .chat-composer-footer .chat-secondary-actions {
-    grid-column: 1;
-    grid-row: 2;
-  }
-  html[data-short-viewport="true"] .app-root:not(.app-root--sidebar-collapsed) .student-study-page .chat-controls .chat-composer-footer .chat-primary-actions {
-    grid-column: 2;
-    grid-row: 2;
-    margin-left: 0;
-  }
+
+
+
+
+
+
 }
 
 /* Extreme short viewport (<= 300px, e.g. 320dpi 853x250 / 853x230 / 640x250 keyboard open). */
@@ -4796,35 +4571,20 @@ html[data-tight-viewport="true"] .student-study-page .study-tool-button {
 html[data-tight-viewport="true"] .chat-reading-area .chat-stream {
   padding-bottom: 6px;
 }
-html[data-tight-viewport="true"] .student-study-page .chat-controls {
+html[data-tight-viewport="true"] .student-study-page .chat-composer {
   margin-top: 2px;
   padding-top: 2px;
   row-gap: 3px;
 }
-html[data-tight-viewport="true"] .student-study-page .chat-controls .el-textarea__inner {
+html[data-tight-viewport="true"] .student-study-page .chat-composer .el-textarea__inner {
   height: 38px;
   min-height: 38px !important;
   padding: 2px 10px;
   font-size: 13.5px;
   line-height: 1.3;
 }
-html[data-tight-viewport="true"] .student-study-page .chat-controls .formula-editor-actions button,
-html[data-tight-viewport="true"] .student-study-page .chat-controls .chat-composer-footer button,
-html[data-tight-viewport="true"] .student-study-page .chat-controls .chat-composer-footer button.chat-model-trigger,
-html[data-tight-viewport="true"] .student-study-page .chat-controls .chat-composer-footer .deep-reasoning-control {
-  min-height: 30px;
-  height: 30px;
-  padding-top: 2px;
-  padding-bottom: 2px;
-  font-size: 12px;
-}
-html[data-tight-viewport="true"] .student-study-page .chat-controls .chat-composer-footer .composer-attachment-preview .composer-image-thumbnail {
-  width: 32px;
-  min-width: 32px;
-  height: 30px;
-  min-height: 30px;
-  padding: 2px;
-}
+
+
 
 /* JS-measured viewport rules for FormulaEditor & Feedback so visualViewport-only shrink in WebView 83 also compacts cleanly. */
 html[data-compact-viewport="true"] .formula-editor-dialog.el-dialog,
@@ -5069,46 +4829,8 @@ html[data-short-viewport="true"] .student-feedback-page textarea {
   min-height: 84px;
 }
 
-/* ------------------------------------------------------------------
-   全站按钮统一：胶囊形状 + 合理边距 + 按压点圆形像素涟漪
-   （按下时位置/大小不变，只有涟漪从点按处扩散）
-   ------------------------------------------------------------------ */
 
-/* 1) 胶囊化：把残留的方角按钮统一到胶囊；已是 999px 的不受影响 */
-.history-drawer-actions .primary-button,
-.history-drawer-actions .ghost-button,
-.resolve-dialog__actions .ghost-button,
-.resolve-dialog__actions .primary-button,
-.send-question-button,
-.study-tool-button,
-.banner-button,
-.restore-button,
-.fill-default-button {
-  border-radius: 999px;
-}
 
-/* 2) 合理边距：统一纵向内边距节奏，保证胶囊的视觉高度一致 */
-.primary-button,
-.ghost-button,
-.send-question-button,
-.study-tool-button,
-.banner-button,
-.restore-button,
-.fill-default-button,
-.toolbox-link {
-  padding-block: 10px;
-}
-
-/* 已有 min-height 的场景以 min-height 为准，内边距不把它们顶破 */
-.history-drawer-actions .primary-button,
-.history-drawer-actions .ghost-button,
-.attachment-trigger,
-.send-question-button,
-.chat-primary-actions .ghost-button,
-.resolve-dialog__actions .ghost-button,
-.resolve-dialog__actions .primary-button {
-  padding-block: 8px;
-}
 
 /* 圆形 icon button 定宽定高，不吃胶囊内边距 */
 .sidebar-toggle,
@@ -5123,83 +4845,9 @@ html[data-short-viewport="true"] .student-feedback-page textarea {
   padding-inline: 20px;
 }
 
-/* 3) 涟漪基底：所有可点按钮建立定位上下文并裁剪涟漪在胶囊内 */
-.primary-button,
-.ghost-button,
-.send-question-button,
-.study-tool-button,
-.banner-button,
-.restore-button,
-.fill-default-button,
-.sidebar-toggle,
-.toolbox-link {
-  position: relative;
-  overflow: hidden;
-  /* 点按坐标由 ripple.ts 写入（默认圆心在按钮中心） */
-  --ripple-x: 50%;
-  --ripple-y: 50%;
-  /* 按压不位移、不缩放 */
-  transition: filter 0.15s ease;
-}
 
-.primary-button:active,
-.ghost-button:active,
-.send-question-button:active,
-.study-tool-button:active,
-.banner-button:active,
-.restore-button:active,
-.fill-default-button:active,
-.sidebar-toggle:active,
-.toolbox-link:active {
-  transform: none;
-  filter: brightness(0.97);
-}
 
-/* 4) 涟漪本体：「像素涟漪」——Bayer 抖动像素场（中心密、边缘疏的小像素），
-      按下时 clip-path: circle() 从点按点逐级外扩：小像素一圈圈冒出，越靠外越稀疏。
-      像素场由 buttonRipple.ts 启动时 canvas 生成，注入 --ripple-field-light / --ripple-field-ink */
-.primary-button::after,
-.ghost-button::after,
-.send-question-button::after,
-.study-tool-button::after,
-.banner-button::after,
-.restore-button::after,
-.fill-default-button::after,
-.sidebar-toggle::after,
-.toolbox-link::after {
-  content: '';
-  position: absolute;
-  left: var(--ripple-x);
-  top: var(--ripple-y);
-  /* 像素场直径由 buttonRipple.ts 按「点按点到最远角距离×2」注入，正好铺满整颗按钮 */
-  width: var(--ripple-field-size, 640px);
-  height: var(--ripple-field-size, 640px);
-  pointer-events: none;
-  /* 像素场铺满本体，image-rendering: pixelated 保持像素硬边 */
-  background-image: var(--ripple-field-light, none);
-  background-size: 100% 100%;
-  background-repeat: no-repeat;
-  image-rendering: pixelated;
-  /* 以点按点为本体中心；生长感来自轻微 scale，不产生任何位移 */
-  transform: translate(-50%, -50%) scale(0.85);
-  /* 从点按点向外逐级揭示；steps 让外圈像素一圈圈跳出来 */
-  clip-path: circle(0px at 50% 50%);
-  opacity: 0;
-}
 
-.ripple-playing.primary-button::after,
-.ripple-playing.ghost-button::after,
-.ripple-playing.send-question-button::after,
-.ripple-playing.study-tool-button::after,
-.ripple-playing.banner-button::after,
-.ripple-playing.restore-button::after,
-.ripple-playing.fill-default-button::after,
-.ripple-playing.sidebar-toggle::after,
-.ripple-playing.toolbox-link::after {
-  /* 类触发（buttonRipple.ts 加/摘 .ripple-playing）：一旦启动就播完整段，
-     手指抬起不影响；0.55s 内扩散 + 淡出，steps(16) 逐环外扩 */
-  animation: button-ripple 0.55s steps(16, end) forwards;
-}
 
 /* 深色底（实心按钮/侧栏切换）用浅色像素；浅色 ghost 底用墨色像素，保证「浅浅」且可见 */
 .ghost-button::after,
@@ -5230,38 +4878,6 @@ html[data-short-viewport="true"] .student-feedback-page textarea {
 
 /* 系统关闭动效时不播涟漪 */
 @media (prefers-reduced-motion: reduce) {
-  .primary-button::after,
-  .ghost-button::after,
-  .send-question-button::after,
-  .study-tool-button::after,
-  .banner-button::after,
-  .restore-button::after,
-  .fill-default-button::after,
-  .sidebar-toggle::after,
-  .toolbox-link::after {
-    display: none;
-  }
+
 }
 
-/* ------------------------------------------------------------------
-   胶囊化补充：其余 10px 方角按钮统一到胶囊（含侧栏/聊天/对话框按钮）
-   输入框（.input/.textarea/el-input）保持方角，不是按钮
-   ------------------------------------------------------------------ */
-.study-tool-button,
-.study-new-question,
-.student-notice .banner-button,
-.chat-primary-actions .ghost-button,
-.send-question-button,
-.sidebar-toggle,
-.app-sidebar .nav-list > button,
-.nav-list a,
-.starter-prompt,
-.suggested-reply-chip,
-.secondary-button,
-.user-delete-confirm__cancel,
-.user-delete-confirm__confirm,
-.user-notice-dialog__footer .ghost-button,
-.user-notice-dialog__footer .primary-button,
-.quick-guide-dialog__footer .primary-button {
-  border-radius: 999px;
-}

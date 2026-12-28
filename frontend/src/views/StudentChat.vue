@@ -91,11 +91,6 @@ const GUIDANCE_STAGE_LABELS: Record<string, string> = {
   scaffold_hint: '正在搭起解题思路',
   fallback_walkthrough: '等你完成最后一步',
 }
-const STARTER_PROMPTS = [
-  '我已经读完题目，但还不知道第一步该做什么。',
-  '我试过一种方法，卡在这里了：',
-  '请先帮我检查已知条件，不要直接给答案。',
-]
 const DEFAULT_CHAT_MODELS: ChatModelOption[] = [
   { key: 'glm-5.3-flash-chat', name: 'GLM-5.3-Flash', description: '高中答疑' },
 ]
@@ -224,6 +219,35 @@ const historyOpen = ref(false)
 const noticesOpen = ref(false)
 const subjectPickerOpen = ref(false)
 const sessionMenuOpen = ref(false)
+const composerFocused = ref(false)
+const composerRef = ref<HTMLElement | null>(null)
+const formulaEditorRef = ref<InstanceType<typeof FormulaEditor> | null>(null)
+const COMPOSER_TA_MAX = 180
+
+const composerCentered = computed(() => !messages.value.length && !material.value && !contextUnavailable.value)
+
+function autoGrowComposerInput(): void {
+  const ta = messageInputRef.value
+  if (!ta) return
+  const baseMin = composerFocused.value ? 66 : 44
+  ta.style.height = 'auto'
+  ta.style.height = `${Math.min(Math.max(ta.scrollHeight, baseMin), COMPOSER_TA_MAX)}px`
+}
+
+function handleComposerFocus(): void {
+  composerFocused.value = true
+  handleMessageInputFocus()
+  void nextTick(autoGrowComposerInput)
+}
+
+function handleComposerBlur(): void {
+  composerFocused.value = false
+  void nextTick(autoGrowComposerInput)
+}
+
+function openFormulaEditor(): void {
+  formulaEditorRef.value?.openEditor()
+}
 const attachmentSheetOpen = ref(false)
 const chatBanDialogVisible = ref(false)
 const chatBanDialogMessage = ref('')
@@ -822,6 +846,7 @@ function safeImageFailureMessage(error: unknown, fallback: string): string {
 
 watch(() => form.message, (value) => {
   persistDraft(value)
+  void nextTick(autoGrowComposerInput)
 }, { flush: 'sync' })
 
 let lastStreamClientHeight = 0
@@ -1224,12 +1249,6 @@ function startNewConversation(options: { subject?: string } = {}): boolean {
   return true
 }
 
-function applyStarterPrompt(prompt: string) {
-  form.message = prompt
-  void nextTick(() => {
-    (messageInputRef.value || document.querySelector<HTMLElement>('.chat-message-input'))?.focus()
-  })
-}
 
 function pickSessionMenuCommand(command: string) {
   sessionMenuOpen.value = false
@@ -2970,6 +2989,7 @@ onMounted(async () => {
             placement="bottom-end"
             :teleport="undefined"
             :duration="0.15"
+            :close-on-click-outside="true"
           >
             <div class="session-menu" role="menu" aria-label="更多会话操作">
               <button
@@ -3115,24 +3135,11 @@ onMounted(async () => {
             <p>{{ material.principle }}</p>
             <span v-for="(value,key) in material.parameters" :key="key">{{ key }} = {{ value }}　</span>
             <p v-if="material.quiz">{{ material.quiz.question_title }}　我的作答　{{ material.quiz.student_answer }}</p>
-            <button v-for="p in material.prompts" :key="p" class="ghost-button campus-return" @click="applyStarterPrompt(p)">{{ p }}</button>
           </template>
         </section>
         <section v-if="!messages.length && !material && !contextUnavailable" class="chat-empty-state" aria-labelledby="chat-empty-title">
           <div class="chat-empty-copy">
-            <h2 id="chat-empty-title">从你已经想到的地方开始</h2>
-            <p>可以发题目，也可以先说说你试过什么、具体卡在哪里。我不会直接给最终答案。</p>
-          </div>
-          <div class="starter-prompts" aria-label="起步示例">
-            <button
-              v-for="prompt in STARTER_PROMPTS"
-              :key="prompt"
-              type="button"
-              class="starter-prompt"
-              @click="applyStarterPrompt(prompt)"
-            >
-              {{ prompt }}
-            </button>
+            <h2 id="chat-empty-title">把问题一步步想清楚</h2>
           </div>
         </section>
         <div v-for="(item, index) in messages" :key="index" :class="['message-row', item.role]">
@@ -3210,7 +3217,10 @@ onMounted(async () => {
 
       <button v-if="!followLatest" type="button" class="chat-return-latest" aria-label="回到最新回复" title="回到最新回复" @click="returnToLatest"><svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M12 4v16m-6-6 6 6 6-6" /></svg></button>
       </div>
-      <div class="chat-controls">
+      <div :class="['chat-composer', {
+        'chat-composer--centered': composerCentered,
+        'chat-composer--focused': composerFocused,
+      }]" ref="composerRef">
         <input ref="fileInputRef" type="file" style="display: none" @change="handleImageSelection" />
         <input
           ref="cameraInputRef"
@@ -3227,71 +3237,112 @@ onMounted(async () => {
           style="display: none"
           @change="handleImageSelection"
         />
-        <textarea
-          ref="messageInputRef"
-          v-model="form.message"
-          class="chat-message-input chat-message-input--vant"
-          :disabled="sending || composerLocked"
-          rows="3"
-          maxlength="6000"
-          :placeholder="composerLockMessage || '把题目发给我，也可以先说说你试过什么、卡在哪里'"
-          aria-label="输入你的问题或当前思路"
-          @focus="handleMessageInputFocus"
-          @compositionstart="composerComposing = true"
-          @compositionend="composerComposing = false"
-          @change="composerComposing = false"
-        ></textarea>
-        <FormulaEditor
-          :key="buildDraftStorageKey()"
-          v-model="form.message"
-          :disabled="sending || composerLocked"
-          :composer-composing="composerComposing"
-          :get-composer-selection="getComposerSelection"
-          @finished="restoreComposerSelection"
-        />
-        <p v-if="sending" class="stream-hint">{{ stopping ? '正在停止生成…' : '正在陪你梳理思路，可随时停止。' }}</p>
-        <p v-else-if="draftImageStatus === 'loading'" class="stream-hint" role="status">正在恢复草稿题图…</p>
-        <div v-else-if="draftImageStatus === 'missing'" class="stream-hint" role="status">
-          原题图未能恢复，请重新选图。
-          <button type="button" class="ghost-button" :disabled="composerLocked" @click="fileInputRef?.click()">重新选图</button>
-          <button type="button" class="ghost-button" :disabled="composerLocked" @click="removePendingImage">移除原题图</button>
-        </div>
-        <p v-else-if="composerLockMessage" class="stream-hint" role="status">{{ composerLockMessage }}</p>
-        <div class="chat-composer-footer">
-          <div class="chat-secondary-actions">
-            <div v-if="pendingImagePreviewUrl" class="composer-attachment-preview">
-              <button
-                type="button"
-                class="ghost-button composer-image-thumbnail"
-                aria-label="预览待发送题图"
-                :title="pendingImageFile?.name"
-                @click="openMessageAttachment({
-                  attachment_id: 'composer-image',
-                  filename: pendingImageFile?.name || '待发送图片',
-                  content_type: pendingImageFile?.type || 'image/*',
-                  url: pendingImagePreviewUrl,
-                })"
-              >
-                <img :src="pendingImagePreviewUrl" alt="" />
-              </button>
-              <button
-                type="button"
-                class="ghost-button"
-                aria-label="裁剪待发送题图"
-                :disabled="sending || composerLocked || !pendingImageFile"
-                @click="pendingImageFile && openCropDialog(pendingImageFile)"
-              >裁剪</button>
-              <button type="button" class="ghost-button" aria-label="移除待发送题图" :disabled="sending || composerLocked" @click="removePendingImage">移除</button>
-            </div>
+        <div class="composer-pill">
+          <div v-if="pendingImagePreviewUrl" class="composer-attachment-preview">
             <button
               type="button"
-              class="ghost-button attachment-trigger"
+              class="ghost-button composer-image-thumbnail"
+              aria-label="预览待发送题图"
+              :title="pendingImageFile?.name"
+              @click="openMessageAttachment({
+                attachment_id: 'composer-image',
+                filename: pendingImageFile?.name || '待发送图片',
+                content_type: pendingImageFile?.type || 'image/*',
+                url: pendingImagePreviewUrl,
+              })"
+            >
+              <img :src="pendingImagePreviewUrl" alt="" />
+            </button>
+            <button
+              type="button"
+              class="ghost-button"
+              aria-label="裁剪待发送题图"
+              :disabled="sending || composerLocked || !pendingImageFile"
+              @click="pendingImageFile && openCropDialog(pendingImageFile)"
+            >裁剪</button>
+            <button type="button" class="ghost-button" aria-label="移除待发送题图" :disabled="sending || composerLocked" @click="removePendingImage">移除</button>
+          </div>
+          <div v-else-if="draftImageStatus === 'loading'" class="stream-hint" role="status">正在恢复草稿题图…</div>
+          <div v-else-if="draftImageStatus === 'missing'" class="stream-hint" role="status">
+            原题图未能恢复，请重新选图。
+            <button type="button" class="ghost-button" :disabled="composerLocked" @click="fileInputRef?.click()">重新选图</button>
+            <button type="button" class="ghost-button" :disabled="composerLocked" @click="removePendingImage">移除原题图</button>
+          </div>
+          <div class="input-shell">
+            <button
+              type="button"
+              class="input-plus"
               :disabled="sending || composerLocked"
+              aria-label="添加题图"
+              title="添加题图"
               aria-haspopup="menu"
               :aria-expanded="attachmentSheetOpen"
               @click="attachmentSheetOpen = true"
             >
-              {{ pendingImageFile ? '更换题图' : '添加题图' }}
+              <svg viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 5v14M5 12h14" /></svg>
+            </button>
+            <div class="input-body">
+              <textarea
+                ref="messageInputRef"
+                v-model="form.message"
+                class="chat-message-input chat-message-input--vant"
+                :disabled="sending || composerLocked"
+                rows="1"
+                maxlength="6000"
+                :placeholder="composerLockMessage || '把题目一步步想清楚'"
+                aria-label="输入你的问题或当前思路"
+                @focus="handleComposerFocus"
+                @blur="handleComposerBlur"
+                @input="autoGrowComposerInput"
+                @compositionstart="composerComposing = true"
+                @compositionend="composerComposing = false"
+                @change="composerComposing = false"
+                @keydown.enter.exact.prevent="canRetryQuestion ? retryFailedQuestion() : sendMessage()"
+              ></textarea>
+            </div>
+            <FormulaEditor
+              ref="formulaEditorRef"
+              :key="buildDraftStorageKey()"
+              v-model="form.message"
+              :disabled="sending || composerLocked"
+              :composer-composing="composerComposing"
+              :get-composer-selection="getComposerSelection"
+              @finished="restoreComposerSelection"
+            >
+              <template #trigger>
+                <button type="button" class="reason-toggle" :class="{ 'reason-toggle--active': form.deepReasoning }" :disabled="sending || composerLocked || composerComposing"
+                  aria-label="公式编辑" title="公式编辑" @mousedown.prevent @click="openFormulaEditor()">
+                  <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 5.5h16M7 5.5 12 12l-5 6.5M13.5 12l4 6.5M11 5.5 8.5 8.5" /></svg>
+                </button>
+              </template>
+            </FormulaEditor>
+            <button
+              ref="modelPickerTrigger"
+              type="button"
+              class="reason-toggle"
+              :class="{ 'reason-toggle--active': modelPickerOpen, 'reason-toggle--problem': Boolean(selectedModelProblem) }"
+              aria-haspopup="dialog"
+              :aria-expanded="modelPickerOpen"
+              :disabled="sending"
+              :aria-label="`答疑模型：${selectedModel?.name || '默认答疑'}（${selectedModelQuota}）`"
+              :title="selectedModel ? `${selectedModel.name} · ${selectedModelQuota}${selectedModelProblem ? ` · ${selectedModelProblem}` : ''}` : '选择答疑模型'"
+              @click="openModelPicker"
+            >
+              <span class="reason-toggle__text">{{ selectedModel?.name || '默认答疑' }}</span>
+            </button>
+            <button
+              type="button"
+              class="reason-toggle"
+              :class="{ 'reason-toggle--active': form.deepReasoning }"
+              :disabled="sending || composerLocked || !canUseDeepReasoning"
+              role="switch"
+              :aria-checked="form.deepReasoning"
+              :aria-label="`深度推理${form.deepReasoning ? '：开' : '：关'}${canUseDeepReasoning ? '' : '（当前模型不支持）'}`"
+              :title="canUseDeepReasoning ? (form.deepReasoning ? '深度推理：开，复杂题更深入，等待更久' : '深度推理：关') : (selectedModel?.reasoning_defaults_to_low ? '未勾选用低档' : '当前模型不支持')"
+              @click="form.deepReasoning = !form.deepReasoning"
+            >
+              <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9.5 2.8a3 3 0 0 0-3 3 3 3 0 0 0-1.6 5.3A3 3 0 0 0 6.6 16a3 3 0 0 0 2.9 2.7V2.8z" /><path d="M14.5 2.8a3 3 0 0 1 3 3 3 3 0 0 1 1.6 5.3A3 3 0 0 1 17.4 16a3 3 0 0 1-2.9 2.7V2.8z" /><path d="M9.5 8.6c-1.1 0-1.9.9-1.9 2M14.5 8.6c1.1 0 1.9.9 1.9 2" /><path d="M12 5.4v11.8" /></svg>
+              <span class="reason-toggle__text">深度推理</span>
             </button>
             <van-action-sheet
               :show="attachmentSheetOpen"
@@ -3303,56 +3354,25 @@ onMounted(async () => {
               @select="pickAttachmentAction"
               @cancel="attachmentSheetOpen = false"
             />
-            <span class="composer-helper">先检查题图完整，再发送（一次 1 张）</span>
-          </div>
-          <button
-            ref="modelPickerTrigger"
-            type="button"
-            class="ghost-button chat-model-trigger"
-            :class="{ 'chat-model-trigger--problem': Boolean(selectedModelProblem) }"
-            aria-haspopup="dialog"
-            :aria-expanded="modelPickerOpen"
-            :disabled="sending"
-            :title="selectedModel ? `${selectedModel.name} · ${selectedModelQuota}${selectedModelProblem ? ` · ${selectedModelProblem}` : ''}` : undefined"
-            @click="openModelPicker"
-          >
-            <strong>
-              <span class="sr-only">答疑模型 · </span>
-              <span class="chat-model-name">{{ selectedModel?.name || '默认答疑' }}<span v-if="!chosenModel && selectedModel" class="chat-model-default-tag">（默认）</span></span>
-              <span class="chat-model-caret" aria-hidden="true">⌄</span>
-            </strong>
-            <small>{{ selectedModelQuota }}<template v-if="selectedModelProblem"> · {{ selectedModelProblem }}</template></small>
-          </button>
-          <label class="deep-reasoning-control">
-            <input v-model="form.deepReasoning" type="checkbox" :disabled="sending || composerLocked || !canUseDeepReasoning" />
-            <span>
-              深度推理
-              <small v-if="selectedModel?.reasoning_defaults_to_low" class="reasoning-default">未勾选用低档</small>
-            </span>
-            <span v-if="!selectedModel?.reasoning_defaults_to_low" class="composer-helper">{{ canUseDeepReasoning ? '复杂题可开启，等待更久' : '当前模型不支持' }}</span>
-          </label>
-          <div class="chat-primary-actions">
-            <button v-if="sending" type="button" class="ghost-button" :disabled="stopping" @click="stopStreaming">停止生成</button>
-            <button v-else-if="canRetryQuestion" type="button" class="primary-button send-question-button" @click="retryFailedQuestion">
-              重试本次答疑
+            <button v-if="sending" type="button" class="hero-send hero-send--stop" :disabled="stopping" aria-label="停止生成" title="停止生成" @click="stopStreaming">
+              <svg viewBox="0 0 24 24" width="20" height="20" fill="none" aria-hidden="true"><rect x="6" y="6" width="12" height="12" rx="1" fill="currentColor" /></svg>
             </button>
-            <button
-              v-else
-              type="button"
-              class="primary-button send-question-button"
-              :disabled="!canSend || matchesSubmittedDraft"
-              :title="matchesSubmittedDraft ? '请先查看学习记录，或修改草稿后发送新问题。' : undefined"
-              @click="sendMessage"
+            <button v-else type="button" class="hero-send"
+              :disabled="(!canSend || matchesSubmittedDraft) && !canRetryQuestion"
+              :aria-label="canRetryQuestion ? '重试本次答疑' : (matchesSubmittedDraft ? '原稿已提交' : '发送')"
+              :title="canRetryQuestion ? '重试本次答疑' : (matchesSubmittedDraft ? '请先查看学习记录，或修改草稿后发送新问题。' : '发送')"
+              @click="canRetryQuestion ? retryFailedQuestion() : sendMessage"
             >
-              {{ matchesSubmittedDraft ? '原稿已提交' : '发送问题' }}
+              <svg v-if="canRetryQuestion" viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12a9 9 0 1 1-3-6.7M18 2.5l.9 3.4-3.4.9" /></svg>
+              <svg v-else viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 19V5M5 12l7-7 7 7" /></svg>
             </button>
           </div>
         </div>
+      </div>
         <p class="sr-only" role="status" aria-atomic="true">
           {{ selectedModel?.name }}，{{ selectedModelQuota }}{{ selectedModelProblem ? `，${selectedModelProblem}` : '' }}
         </p>
         <p class="sr-only" aria-live="polite" aria-atomic="true">{{ screenReaderAnnouncement }}</p>
-      </div>
       <footer class="study-bottom-meta" aria-label="系统信息与仓库共创入口">
         <span class="study-bottom-meta__info">
           {{ selectedSubject ? `${selectedSubject.name} · ${subjectCapabilityLabel(selectedSubject)}` : 'StudyAgent' }} · 仅作思路引导
@@ -3640,7 +3660,7 @@ onMounted(async () => {
       title="完成本次思考"
       :show-confirm-button="false"
       :show-cancel-button="false"
-      :close-on-click-overlay="false"
+      :close-on-click-overlay="true"
       :teleport="undefined"
       @update:show="resolveDialogVisible = $event"
       @closed="resetResolveDialog"
@@ -3698,7 +3718,7 @@ onMounted(async () => {
       title="框选有效题目范围"
       :show-confirm-button="false"
       :show-cancel-button="false"
-      :close-on-click-overlay="false"
+      :close-on-click-overlay="true"
       :teleport="undefined"
       @update:show="cropDialogVisible = $event"
       @closed="handleCropDialogClosed"
@@ -3792,7 +3812,7 @@ onMounted(async () => {
       class="active-reply-dialog"
       :show-confirm-button="false"
       :show-cancel-button="false"
-      :close-on-click-overlay="false"
+      :close-on-click-overlay="true"
       :teleport="undefined"
       @update:show="activeReplyDialog = $event"
       @close="closeActiveReplyPreview"
@@ -3822,7 +3842,7 @@ onMounted(async () => {
       class="chat-ban-dialog"
       :show-confirm-button="false"
       :show-cancel-button="false"
-      :close-on-click-overlay="false"
+      :close-on-click-overlay="true"
       :teleport="undefined"
       @update:show="chatBanDialogVisible = $event"
     >

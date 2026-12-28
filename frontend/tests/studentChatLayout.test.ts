@@ -88,7 +88,7 @@ assert.match(
 )
 assert.match(studentChatSource, /return replies\.slice\(0, 3\)/, 'suggested replies should stay within the working-memory limit')
 assert.match(studentChatSource, /class="chat-empty-state"/, 'first use should provide a meaningful empty state')
-assert.match(studentChatSource, /STARTER_PROMPTS/, 'first use should provide concrete starting prompts')
+assert.doesNotMatch(studentChatSource, /STARTER_PROMPTS/, 'empty state should not push canned starter prompts')
 assert.match(studentChatSource, /role="log"[\s\S]*?aria-live="off"/, 'chat chunks should not trigger repeated live announcements')
 assert.match(
   studentChatSource,
@@ -112,7 +112,7 @@ assert.match(
 )
 assert.match(
   styles,
-  /@media \(min-width:\s*641px\) and \(max-width:\s*1080px\) and \(max-height:\s*620px\)[\s\S]*?\.chat-controls \.chat-message-input \.el-textarea__inner\s*\{[\s\S]*?height:\s*56px/,
+  /@media \(min-width:\s*641px\) and \(max-width:\s*1080px\) and \(max-height:\s*620px\)[\s\S]*?\.chat-composer \.chat-message-input--vant\s*\{[\s\S]*?max-height:\s*72px/,
   'low-height landscape tablets should compact the composer without hiding it',
 )
 assert.match(

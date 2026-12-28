@@ -66,6 +66,8 @@ function openEditor() {
   selection.value = props.getComposerSelection() ?? { selectionStart: end, selectionEnd: end, selectionDirection: 'none' }
   editorOpen.value = true
 }
+
+defineExpose({ openEditor })
 async function focusEditor() {
   await nextTick()
   if (!editorOpen.value || helpOpen.value || mobileTab.value !== 'edit') return
@@ -97,7 +99,9 @@ function endComposition() {
 
 <template>
   <div class="formula-editor-actions">
-    <button type="button" class="ghost-button" :disabled="disabled || composerComposing" @mousedown.prevent @click="openEditor">公式编辑</button>
+    <slot name="trigger">
+      <button type="button" class="ghost-button" :disabled="disabled || composerComposing" @mousedown.prevent @click="openEditor">公式编辑</button>
+    </slot>
     <button type="button" class="ghost-button" :disabled="composerComposing" @mousedown.prevent @click="helpOpen = true">语法说明</button>
   </div>
   <van-dialog
@@ -106,7 +110,7 @@ function endComposition() {
     class="formula-editor-dialog"
     :show-confirm-button="false"
     :show-cancel-button="false"
-    :close-on-click-overlay="false"
+    :close-on-click-overlay="true"
     :teleport="undefined"
     @update:show="editorOpen = $event"
     @opened="!structure && focusEditor()"
