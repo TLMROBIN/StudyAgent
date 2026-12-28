@@ -3171,11 +3171,11 @@ onMounted(async () => {
           </div>
         </section>
         <div v-for="(item, index) in messages" :key="index" :class="['message-row', item.role]">
-          <article
-            :class="['bubble', item.role]"
-            :aria-label="item.role === 'user' ? '你的消息' : '学习助手回复'"
-          >
-            <span class="bubble-role">{{ item.role === 'user' ? '学生' : '导师' }}</span>
+          <Transition name="msg-appear" appear>
+            <article
+              :class="['bubble', item.role]"
+              :aria-label="item.role === 'user' ? '你的消息' : '学习助手回复'"
+            >
             <details v-if="item.role === 'assistant' && item.deep_reasoning" class="reasoning-progress">
               <summary>{{ item.reasoning_finished ? '深度推理已完成' : '深度推理进行中' }} · {{ item.reasoning_elapsed || 0 }} 秒</summary>
               <div class="reasoning-progress__body">
@@ -3215,7 +3215,8 @@ onMounted(async () => {
               :class="item.delivery_status === 'failed' ? 'chat-error' : 'composer-helper'"
               :role="item.delivery_status === 'failed' ? 'alert' : 'status'"
             >{{ messageDeliveryLabel(item) }}</p>
-          </article>
+            </article>
+          </Transition>
           <button
             v-if="item === stoppedQuestion?.bubble && index === messages.length - 1 && !composerLocked"
             type="button"
@@ -3237,7 +3238,8 @@ onMounted(async () => {
               :disabled="sending"
               @click="sendSuggestedReply(reply)"
             >
-              {{ reply }}
+              <svg class="suggested-reply-chip__icon" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 4v11M7 10l5 5 5-5" /><path d="M5 19.5h14" /></svg>
+              <span class="suggested-reply-chip__text">{{ reply }}</span>
             </button>
           </div>
         </div>

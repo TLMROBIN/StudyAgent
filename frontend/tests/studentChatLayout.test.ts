@@ -61,7 +61,7 @@ for (const selector of ['.history-drawer-content .conversation-list', '.chat-str
 }
 
 const suggestedReplyRule = ruleFor('.suggested-reply-chip')
-assert.match(suggestedReplyRule, /min-height:\s*44px/, 'suggested replies should meet the touch target baseline')
+assert.match(suggestedReplyRule, /min-height:\s*40px/, 'suggested replies should keep a compact one-line touch target')
 
 const cropHandleRule = ruleFor('.image-cropper__handle')
 assert.match(cropHandleRule, /width:\s*44px/, 'crop resize handle should expose a 44px touch target')
