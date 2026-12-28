@@ -167,38 +167,22 @@ textarea {
 }
 
 .app-root--shell .app-main {
-  min-height: var(--app-viewport-height, 100vh);
-  padding: 16px 20px 16px calc(var(--shell-sidebar-width) + 20px);
-  /* 非聊天页同理：白底只填到细框内侧，框外保持 #f2f2f2 框架层 */
-  background: #ffffff;
-  background-clip: content-box;
-  border-radius: 18px;
-}
-
-/* 「框」包围：侧栏贴边直角通高；其右侧留白层（同色）上画一圈细框，
-   内容区像被一个圆角框包住 */
-.app-root--shell .app-main::before {
-  content: '';
-  position: fixed;
-  top: 8px;
-  right: 8px;
-  bottom: 8px;
-  left: calc(var(--shell-sidebar-width) + 4px);
+  margin: 8px 8px 8px calc(var(--shell-sidebar-width) + 4px);
+  min-height: calc(var(--app-viewport-height, 100vh) - 16px);
+  padding: 10px 14px 14px;
   border: 1px solid #d9d9d9;
   border-radius: 18px;
-  background: transparent;
-  pointer-events: none;
-  z-index: calc(var(--z-sidebar) - 1);
+  background: #ffffff;
+  overflow: hidden;
+  transition: margin 0.55s cubic-bezier(0.68, 0, 0.32, 1);
 }
 
 .app-root--shell .app-main--student-chat {
-  height: var(--app-viewport-height, 100vh);
-  max-height: var(--app-viewport-height, 100vh);
+  height: calc(var(--app-viewport-height, 100vh) - 16px);
+  max-height: calc(var(--app-viewport-height, 100vh) - 16px);
   min-height: 0;
   overflow: hidden;
-  background: var(--study-bg);
-  background-clip: content-box;
-  border-radius: 18px;
+  background: #ffffff;
 }
 
 .app-main--plain {
@@ -226,12 +210,9 @@ textarea {
   display: none;
 }
 
-/* 展开收起按钮：左上角圆形无背景 icon button，chevron 指向随状态旋转；
-   绝对定位钉死（18px/16px），宽度动画时坐标不变——消除切换时的横向跳动 */
+/* 展开收起按钮：左上角圆形无背景 icon button，chevron 指向随状态旋转。
+   文档流内（sidebar-head 唯一子元素），随侧栏 padding 滑动，无跳变 */
 .sidebar-toggle {
-  position: absolute;
-  top: 16px;
-  left: 18px;
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -243,11 +224,6 @@ textarea {
   background: transparent;
   color: #565656;
   cursor: pointer;
-}
-
-/* 收起态（64px 宽）：钮居中——(64 − 36)/2 = 14px */
-.app-sidebar--collapsed .sidebar-toggle {
-  left: 14px;
 }
 
 .sidebar-toggle:hover {
@@ -279,10 +255,10 @@ textarea {
 }
 
 .app-sidebar--collapsed .sidebar-head {
-  justify-items: start;
+  justify-items: center;
 }
 
-/* 折叠态首项下移让出图标钮的空间（sidebar-head 空了，nav 直接让位） */
+/* 折叠态首项下移让出图标钮的空间（sidebar-head 仍占 36px 高度） */
 .app-sidebar--collapsed .sidebar-head {
   height: 36px;
 }
@@ -2886,7 +2862,8 @@ textarea {
   }
 
   .app-root--shell .app-main {
-    padding: 12px 12px 12px calc(var(--shell-sidebar-width) + var(--shell-page-gap));
+    padding: 10px 12px 12px;
+    margin-left: calc(var(--shell-sidebar-width) + 4px);
   }
 
   .login-page {
@@ -3081,14 +3058,10 @@ html[data-android-viewport="true"][data-compact-viewport="true"] {
   min-height: 0;
 }
 .app-root--student-chat .app-main--student-chat {
-  /* 面板高 = 视口 − 18px（细框 inset 8px ×2 + 1px 边框 ×2） */
+  /* 面板高 = 视口 − 18px（margin 8×2 + 边框 1×2），白色填满框内 */
   --student-panel-height: calc(var(--app-viewport-height) - 18px);
-  /* 白色直接填到外层细框内侧：上右下 9px（8px 留白 + 1px 框线），左贴侧栏；
-     background-clip 让白不溢出框线外——框外保持 #f2f2f2 框架层 */
-  padding: 9px 9px 9px calc(var(--shell-sidebar-width) + 5px);
+  padding: 10px 14px 14px;
   background: #ffffff;
-  background-clip: content-box;
-  border-radius: 18px;
 }
 .student-study-page .chat-panel {
   height: 100%;
@@ -3098,7 +3071,7 @@ html[data-android-viewport="true"][data-compact-viewport="true"] {
   /* Keep a plain calc fallback for WebViews without CSS max()/env(). */
   padding: 8px 20px calc(10px + var(--student-system-bar-clearance, 0px));
   padding-bottom: max(calc(10px + var(--student-system-bar-clearance, 0px)), env(safe-area-inset-bottom, 0px));
-  /* 单层框：面板即外层细框的内容区，自身不再有边框/圆角/投影 */
+  /* 单层框：白底在 app-main 上，面板即内容容器 */
   border: none;
   border-radius: 0;
   box-shadow: none;
