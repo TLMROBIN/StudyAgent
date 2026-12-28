@@ -10,7 +10,7 @@
   --brand: #3d3d3d;
   --brand-2: #b75d2d;
   --shadow: 0 20px 48px rgba(24, 38, 32, 0.14);
-  --study-bg: #edf2ef;
+  --study-bg: #f2f2f2;
   --study-surface: #ffffff;
   --study-line: #e1e7e3;
   --sidebar-muted: #565656;
@@ -3058,7 +3058,7 @@ html[data-android-viewport="true"][data-compact-viewport="true"] {
 .app-root--student-chat .app-main--student-chat {
   --student-panel-height: var(--app-viewport-height);
   padding: 0 0 0 var(--shell-sidebar-width);
-  background: var(--study-surface);
+  background: #f2f2f2;
 }
 .student-study-page .chat-panel {
   height: var(--student-panel-height);
@@ -3264,7 +3264,7 @@ summary,
 
 /* Solid, quiet navigation. */
 .app-sidebar {
-  border-right: 1px solid #e3e3e3;
+  border-right: none;
   backdrop-filter: none;
   background: #f2f2f2;
   color: #3d3d3d;
