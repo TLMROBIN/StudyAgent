@@ -934,18 +934,7 @@ textarea {
   min-width: 0;
 }
 
-/* 页内快捷操作：对话历史 / 新问题 / 学校通知（自侧栏迁入） */
-.chat-page-actions {
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 8px;
-}
-
-.chat-page-action {
-  min-height: 38px;
-  padding: 8px 14px;
-}
+/* 快捷操作已收纳进右上角「更多」弹出菜单（session-menu） */
 
 .session-subject-control {
   display: grid;
@@ -3614,6 +3603,30 @@ summary,
 .study-tool-button:focus-visible {
   border-color: #b9c4cd;
   background: #f0f3f6;
+}
+
+/* 更多入口：右上角圆形无背景 icon button（竖三点），弹出会话操作菜单 */
+.session-more-trigger {
+  width: 38px;
+  height: 38px;
+  min-height: 38px;
+  padding: 0;
+  border: none;
+  border-radius: 999px;
+  background: transparent;
+  color: #565656;
+}
+
+.session-more-trigger:hover:not(:disabled),
+.session-more-trigger:focus-visible {
+  border: none;
+  background: rgba(0, 0, 0, 0.06);
+  color: #1a1a1a;
+}
+
+.session-more-trigger svg {
+  width: 18px;
+  height: 18px;
 }
 
 .study-new-question:hover:not(:disabled),

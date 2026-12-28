@@ -1245,6 +1245,18 @@ function handleSessionMenuCommand(command: string) {
     openQuickGuide?.()
     return
   }
+  if (command === 'history') {
+    openHistory()
+    return
+  }
+  if (command === 'new') {
+    startNewConversation()
+    return
+  }
+  if (command === 'notices') {
+    noticesOpen.value = true
+    return
+  }
   if (command === 'resolve' && showCompletionAction.value) {
     if (currentConversationResolved.value) {
       void restoreConversation()
@@ -2898,19 +2910,6 @@ onMounted(async () => {
           <p>从你卡住的地方开始，我会用问题陪你找到下一步。</p>
         </div>
         <div class="study-session-tools">
-          <div class="chat-page-actions">
-            <button type="button" class="ghost-button chat-page-action" @click="openHistory">对话历史</button>
-            <button type="button" class="ghost-button chat-page-action" @click="startNewConversation()">新问题</button>
-            <button type="button" class="ghost-button chat-page-action" @click="noticesOpen = true">学校通知</button>
-            <button
-              type="button"
-              class="ghost-button chat-page-action"
-              aria-haspopup="dialog"
-              @click="openQuickGuide?.()"
-            >
-              使用指南
-            </button>
-          </div>
           <div class="session-subject-control">
             <button
               type="button"
@@ -2974,6 +2973,30 @@ onMounted(async () => {
           >
             <div class="session-menu" role="menu" aria-label="更多会话操作">
               <button
+                type="button"
+                role="menuitem"
+                class="session-menu__item"
+                @click="pickSessionMenuCommand('history')"
+              >
+                对话历史
+              </button>
+              <button
+                type="button"
+                role="menuitem"
+                class="session-menu__item"
+                @click="pickSessionMenuCommand('new')"
+              >
+                新问题
+              </button>
+              <button
+                type="button"
+                role="menuitem"
+                class="session-menu__item"
+                @click="pickSessionMenuCommand('notices')"
+              >
+                学校通知
+              </button>
+              <button
                 v-if="agentRoles.length"
                 type="button"
                 role="menuitem"
@@ -3008,13 +3031,17 @@ onMounted(async () => {
             <template #reference>
               <button
                 type="button"
-                class="study-tool-button"
+                class="study-tool-button session-more-trigger"
                 :disabled="sending || resolveSubmitting"
                 aria-label="更多会话操作"
                 aria-haspopup="menu"
                 :aria-expanded="sessionMenuOpen"
               >
-                更多
+                <svg viewBox="0 0 16 16" aria-hidden="true">
+                  <circle cx="8" cy="3" r="1.4" fill="currentColor" />
+                  <circle cx="8" cy="8" r="1.4" fill="currentColor" />
+                  <circle cx="8" cy="13" r="1.4" fill="currentColor" />
+                </svg>
               </button>
             </template>
           </van-popover>

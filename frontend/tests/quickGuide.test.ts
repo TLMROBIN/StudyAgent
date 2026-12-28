@@ -70,8 +70,8 @@ assert.match(
 )
 assert.match(
   studentChatSource,
-  /class="ghost-button chat-page-action"[\s\S]*?aria-haspopup="dialog"[\s\S]*?@click="openQuickGuide\?\.\(\)"/,
-  'student chat page should host the guide trigger alongside other quick actions',
+  /@click="pickSessionMenuCommand\('guide'\)"[\s\S]{0,40}使用指南/,
+  'student chat page should host the guide trigger inside the more menu',
 )
 
 assert.match(studentChatSource, /inject\(OPEN_QUICK_GUIDE_KEY,\s*null\)/, 'StudentChat.vue should inject OPEN_QUICK_GUIDE_KEY')
