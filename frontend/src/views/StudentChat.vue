@@ -2898,6 +2898,11 @@ onMounted(async () => {
           <p>从你卡住的地方开始，我会用问题陪你找到下一步。</p>
         </div>
         <div class="study-session-tools">
+          <div class="chat-page-actions">
+            <button type="button" class="ghost-button chat-page-action" @click="openHistory">对话历史</button>
+            <button type="button" class="ghost-button chat-page-action" @click="startNewConversation()">新问题</button>
+            <button type="button" class="ghost-button chat-page-action" @click="noticesOpen = true">学校通知</button>
+          </div>
           <div class="session-subject-control">
             <button
               type="button"

@@ -44,13 +44,13 @@ assert.doesNotMatch(
 )
 
 assert.doesNotMatch(appSource, /<h1 class="brand-title">/, 'the sidebar brand should not create a second page H1')
-assert.match(appSource, /class="ghost-button sidebar-logout" aria-label="退出登录"/, 'compact logout should keep a stable accessible name')
+assert.match(appSource, /class="sidebar-logout" aria-label="退出登录" title="退出登录"/, 'compact logout should keep a stable accessible name')
 // Preserve readability when the visual palette changes; do not pin an old hex value.
 const mutedToken = styles.match(/--sidebar-muted:\s*(#[0-9a-f]{6})\s*;/i)
 assert.ok(mutedToken, 'the sidebar should define a dedicated muted color')
 assert.match(
   styles,
-  /\.app-sidebar \.brand-copy,\s*\.app-sidebar \.profile-chip span\s*\{\s*color:\s*var\(--sidebar-muted\)/,
+  /\.app-sidebar \.profile-chip span\s*\{\s*color:\s*var\(--sidebar-muted\)/,
   'sidebar supporting text should use its dedicated muted color',
 )
 const sidebarRules = [...styles.matchAll(/(?:^|\n)\.app-sidebar\s*\{([^}]+)\}/g)]
@@ -77,4 +77,4 @@ for (const [label, channels] of [
   const contrast = (Math.max(textLuminance, backgroundLuminance) + 0.05) / (Math.min(textLuminance, backgroundLuminance) + 0.05)
   assert.ok(contrast >= 4.5, `${label} supporting text should reach 4.5:1 contrast; got ${contrast.toFixed(2)}:1`)
 }
-assert.match(styles, /\.app-sidebar--collapsed \.sidebar-logout[\s\S]*?white-space:\s*nowrap/, 'compact logout should not wrap vertically')
+assert.match(styles, /\.sidebar-logout\s*\{[^}]*?width:\s*34px/, 'logout should be a compact fixed-size icon button')

@@ -42,11 +42,10 @@ const showShell = computed(() => route.path !== '/login')
 const shellActive = computed(() => showShell.value && !!auth.user)
 const chatActive = computed(() => route.meta.chat === true)
 const sidebarIsCollapsed = computed(() => sidebarCollapsed.value)
-const chatView = ref<{ openHistory: () => void; newQuestion: () => void; openNotices: () => void } | null>(null)
+const quickGuideOpen = ref(false)
 const routeReady = computed(() => !requiresAuth.value || auth.initialized)
 const userNoticeVisible = computed(() => shellActive.value && Boolean(auth.user?.must_accept_user_notice))
 const userNoticeVersion = computed(() => auth.user?.current_user_notice_version || '2026-11-v1')
-const quickGuideOpen = ref(false)
 const quickGuideTab = ref<QuickGuideTab>('all')
 const quickGuideVisible = computed(() => shellActive.value && quickGuideOpen.value && !userNoticeVisible.value)
 
@@ -210,11 +209,6 @@ async function handleDeclineUserNotice() {
           </button>
         </div>
         <nav class="nav-list">
-          <template v-if="chatActive">
-            <button type="button" title="对话历史" aria-label="对话历史" @click="chatView?.openHistory()">{{ sidebarIsCollapsed ? '历史' : '对话历史' }}</button>
-            <button type="button" title="新问题" @click="chatView?.newQuestion()">新问题</button>
-            <button type="button" title="学校通知" @click="chatView?.openNotices()">{{ sidebarIsCollapsed ? '通知' : '学校通知' }}</button>
-          </template>
           <RouterLink
             v-for="item in navigationItems"
             :key="item.to"
@@ -241,12 +235,16 @@ async function handleDeclineUserNotice() {
       </div>
       <div class="sidebar-footer">
         <div class="profile-chip">
-          <strong>{{ sidebarIsCollapsed ? sidebarUserBadge : auth.user.full_name }}</strong>
-          <span v-if="!sidebarIsCollapsed">{{ auth.user.role }}</span>
+          <div class="profile-chip__info">
+            <strong>{{ sidebarIsCollapsed ? sidebarUserBadge : auth.user.full_name }}</strong>
+            <span v-if="!sidebarIsCollapsed">{{ auth.user.role }}</span>
+          </div>
+          <button type="button" class="sidebar-logout" aria-label="退出登录" title="退出登录" @click="handleLogout">
+            <svg viewBox="0 0 16 16" aria-hidden="true">
+              <path d="M6.5 2.5h-2a1 1 0 0 0-1 1v9a1 1 0 0 0 1 1h2M10 5l3 3-3 3M13 8H6.5" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" />
+            </svg>
+          </button>
         </div>
-        <button type="button" class="ghost-button sidebar-logout" aria-label="退出登录" @click="handleLogout">
-          {{ sidebarIsCollapsed ? '退出' : '退出登录' }}
-        </button>
       </div>
     </aside>
     <main
@@ -261,7 +259,7 @@ async function handleDeclineUserNotice() {
       <div v-if="!routeReady" class="auth-guard">
         <p class="panel-subcopy">正在检查登录状态...</p>
       </div>
-      <RouterView v-else v-slot="{ Component }"><component :is="Component" ref="chatView" /></RouterView>
+      <RouterView v-else />
     </main>
     <QuickGuideModal
       :visible="quickGuideVisible"

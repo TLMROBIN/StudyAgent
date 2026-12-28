@@ -100,7 +100,8 @@ assert.doesNotMatch(studentChatSource, /class="student-notice-bar"/, 'school not
 assert.doesNotMatch(styles, /notice-marquee/, 'school notices should not animate continuously')
 
 assert.match(appSource, /saved === null \? window\.location\.pathname\.includes\('\/student'\)/, 'sidebar should collapse by default while allowing manual expansion')
-assert.match(appSource, /chatView\?\.openHistory/, 'history should live in the sidebar')
+assert.match(studentChatSource, /class="chat-page-actions"/, 'chat quick actions (history/new/notice) should live in the student chat page')
+assert.doesNotMatch(appSource, /chatView\?\.openHistory/, 'sidebar should no longer bridge chat quick actions')
 assert.match(studentChatSource, /class="chat-return-latest"/, 'return-to-latest should float over the reading area')
 
 assert.match(

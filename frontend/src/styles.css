@@ -129,7 +129,6 @@ textarea {
   margin: 0;
 }
 
-.app-sidebar .brand-copy,
 .app-sidebar .profile-chip span {
   color: var(--sidebar-muted);
 }
@@ -348,9 +347,9 @@ textarea {
   box-shadow: 0 0 0 3px rgba(220, 38, 38, 0.14);
 }
 
+/* 侧栏底部：用户信息贴底，退出登录 icon button 与信息同行靠右 */
 .sidebar-footer {
-  display: grid;
-  gap: 12px;
+  margin-top: auto;
 }
 
 .profile-chip {
@@ -358,28 +357,50 @@ textarea {
   align-items: center;
   justify-content: space-between;
   gap: 12px;
-  padding: 14px 16px;
-  border-radius: 18px;
+  padding: 8px 10px 8px 14px;
+  border-radius: 999px;
   background: rgba(255, 255, 255, 0.08);
+}
+
+.profile-chip__info {
+  display: grid;
+  gap: 2px;
+  min-width: 0;
+}
+
+/* 退出登录：圆形 icon button（与侧栏收起钮同规格），靠右 */
+.sidebar-logout {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: 0 0 auto;
+  width: 34px;
+  height: 34px;
+  padding: 0;
+  border: none;
+  border-radius: 999px;
+  background: transparent;
+  color: #cbd5e1;
+  cursor: pointer;
+}
+
+.sidebar-logout:hover {
+  background: rgba(255, 255, 255, 0.12);
+  color: #f8fafc;
+}
+
+.sidebar-logout svg {
+  width: 17px;
+  height: 17px;
 }
 
 .app-sidebar--collapsed .profile-chip {
   justify-content: center;
-  padding-inline: 10px;
+  padding-inline: 8px;
 }
 
-.app-sidebar .ghost-button {
-  background: rgba(255, 255, 255, 0.12);
-  color: #f1f5f9;
-}
-
-.sidebar-logout {
-  width: 100%;
-  white-space: nowrap;
-}
-
-.app-sidebar--collapsed .sidebar-logout {
-  padding-inline: 6px;
+.app-sidebar--collapsed .profile-chip__info span {
+  display: none;
 }
 
 .eyebrow {
@@ -877,6 +898,19 @@ textarea {
   flex-wrap: wrap;
   gap: 8px;
   min-width: 0;
+}
+
+/* 页内快捷操作：对话历史 / 新问题 / 学校通知（自侧栏迁入） */
+.chat-page-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.chat-page-action {
+  min-height: 38px;
+  padding: 8px 14px;
 }
 
 .session-subject-control {
@@ -3827,9 +3861,14 @@ summary,
   .primary-button,
   .ghost-button,
   .secondary-button,
-  .sidebar-toggle,
   .nav-list a {
     min-height: 44px;
+  }
+
+  /* 圆形 icon button 不吃 min-height：44px 会把 36px 圆钮撑成椭圆 */
+  .sidebar-toggle,
+  .sidebar-logout {
+    min-height: 0;
   }
 }
 
