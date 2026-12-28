@@ -41,8 +41,8 @@ assert.match(studentChatSource, /重新开启这段对话，可以继续追问.*
 assert.match(studentChatSource, /仍可在学习记录中查看。想继续追问时，从「更多」选择「恢复继续思考」/)
 assert.match(
   studentChatSource,
-  /:close-on-click-overlay="false"[\s\S]*?@closed="resetResolveDialog"/,
-  'the completion dialog should treat ordinary closure as cancellation and reset state on close',
+  /:close-on-click-overlay="true"[\s\S]*?@closed="resetResolveDialog"/,
+  'the completion dialog should close on outside click and reset state on close',
 )
 
 assert.match(
