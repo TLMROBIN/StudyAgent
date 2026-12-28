@@ -59,6 +59,8 @@ textarea {
   min-width: 0;
   max-width: 100vw;
   overflow-x: hidden;
+  /* 外层「薄边」底色：侧栏与页面边缘同属这一层 */
+  background: #f2f2f2;
 }
 
 .app-root--shell {
@@ -102,18 +104,18 @@ textarea {
 
 .app-sidebar {
   position: fixed;
-  top: 8px;
-  left: 8px;
+  top: 0;
+  left: 0;
   z-index: var(--z-sidebar);
   display: flex;
   flex-direction: column;
   justify-content: space-between;
   width: var(--shell-sidebar-width);
-  height: calc(var(--app-viewport-height, 100vh) - 16px);
+  height: var(--app-viewport-height, 100vh);
   padding: 22px 14px 20px;
-  border: 1px solid #d9d9d9;
-  border-radius: 12px;
+  border: none;
   backdrop-filter: blur(16px);
+  /* 侧栏与外层「薄边」同色：整页底色即框架层，内容区以带边框的浮起面板呈现 */
   background: #f2f2f2;
   color: #3d3d3d;
   /* 展开/收起：宽度与内边距平滑过渡（内容 overflow: hidden 裁剪，不重排工作区） */
@@ -166,14 +168,18 @@ textarea {
 
 .app-root--shell .app-main {
   min-height: var(--app-viewport-height, 100vh);
-  padding: 16px 16px 16px calc(var(--shell-sidebar-width) + 12px);
+  padding: 16px 20px 16px calc(var(--shell-sidebar-width) + 20px);
 }
 
-/* 「框」包围：主工作区成为四周留白的浮起面板，页面像被一层细框包住 */
+/* 「框」包围：侧栏贴边直角通高；其右侧留白层（同色）上画一圈细框，
+   内容区像被一个圆角框包住 */
 .app-root--shell .app-main::before {
   content: '';
   position: fixed;
-  inset: 8px;
+  top: 8px;
+  right: 8px;
+  bottom: 8px;
+  left: calc(var(--shell-sidebar-width) + 4px);
   border: 1px solid #d9d9d9;
   border-radius: 18px;
   background: transparent;
