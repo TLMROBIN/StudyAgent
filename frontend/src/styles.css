@@ -3061,22 +3061,23 @@ html[data-android-viewport="true"][data-compact-viewport="true"] {
   min-height: 0;
 }
 .app-root--student-chat .app-main--student-chat {
-  --student-panel-height: var(--app-viewport-height);
-  /* 内容不出框：上下 12px / 右 16px / 左贴侧栏后 16px，落在细框内侧 */
-  padding: 12px 16px 12px calc(var(--shell-sidebar-width) + 16px);
-  background: #f2f2f2;
+  /* 面板高 = 视口 − 18px（细框 inset 8px ×2 + 1px 边框 ×2） */
+  --student-panel-height: calc(var(--app-viewport-height) - 18px);
+  /* 白色直接填到外层细框内侧：上右下 9px（8px 留白 + 1px 框线），左贴侧栏 */
+  padding: 9px 9px 9px calc(var(--shell-sidebar-width) + 5px);
+  background: #ffffff;
 }
 .student-study-page .chat-panel {
-  height: calc(var(--student-panel-height) - 24px);
-  max-height: calc(var(--student-panel-height) - 24px);
+  height: 100%;
+  max-height: 100%;
   min-height: 0;
   gap: 6px;
   /* Keep a plain calc fallback for WebViews without CSS max()/env(). */
   padding: 8px 20px calc(10px + var(--student-system-bar-clearance, 0px));
   padding-bottom: max(calc(10px + var(--student-system-bar-clearance, 0px)), env(safe-area-inset-bottom, 0px));
-  /* 框内工作面板：与框架层（#f2f2f2）区分的白色圆角面板 */
-  border: 1px solid #d9d9d9;
-  border-radius: 14px;
+  /* 单层框：面板即外层细框的内容区，自身不再有边框/圆角/投影 */
+  border: none;
+  border-radius: 0;
   box-shadow: none;
 }
 .student-study-page .study-session-header {
