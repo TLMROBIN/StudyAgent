@@ -65,13 +65,9 @@ function luminance(channels: number[]): number {
 }
 const textLuminance = luminance(rgb(mutedToken[1]))
 const sidebarBackground = rgb(background[1])
-const profileRules = [...styles.matchAll(/(?:^|\n)\.profile-chip\s*\{([^}]+)\}/g)]
-const profileOverlay = profileRules.flatMap((rule) => [...rule[1].matchAll(/background:\s*rgba\(255,\s*255,\s*255,\s*([\d.]+)\)/g)]).at(-1)
-assert.ok(profileOverlay, 'the profile chip should use the expected translucent white background')
-const opacity = Number(profileOverlay[1])
+// profile chip 已去背景（贴底信息行不再有胶囊底色），对比度只校验侧栏底色
 for (const [label, channels] of [
   ['sidebar', sidebarBackground],
-  ['profile chip', sidebarBackground.map((channel) => channel * (1 - opacity) + opacity)],
 ] as const) {
   const backgroundLuminance = luminance(channels)
   const contrast = (Math.max(textLuminance, backgroundLuminance) + 0.05) / (Math.min(textLuminance, backgroundLuminance) + 0.05)

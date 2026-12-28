@@ -11,10 +11,27 @@ import { OPEN_QUICK_GUIDE_KEY, type QuickGuideTab } from './utils/quickGuide'
 
 const SIDEBAR_COLLAPSED_STORAGE_KEY = 'studyagent-sidebar-collapsed'
 
+/** 折叠态导航图标：16×16 线性图标，与 nav-link__icon 配合使用 */
+const NAV_ICONS: Record<string, string> = {
+  chat: 'M2.5 3.5h11v7h-6l-3 3v-3h-2z',
+  growth: 'M2.5 13.5v-4M6.5 13.5V7M10.5 13.5V9M14.5 13.5V4.5M2 7.5l4-3 3 2 4.5-3.5',
+  feedback: 'M2.5 3h11v7.5h-5L5 13.5v-3H2.5zM5.5 6.5h5M5.5 8.5h3',
+  board: 'M2.5 2.5h11v11h-11zM2.5 6h11M6 6v7.5',
+  book: 'M3 2.5h4.5a2 2 0 0 1 2 2v9a2 2 0 0 0-2-1.5H3zM14.5 2.5H10a2 2 0 0 0-2 2v9a2 2 0 0 1 2-1.5h4.5z',
+  archive: 'M2 4h12v3H2zM3.5 7v6h9V7M6.5 9.5h3',
+  shield: 'M8 2 3 4v4c0 3 2 5 5 6 3-1 5-3 5-6V4zM5.8 7.8l1.6 1.6 3-3.2',
+  agent: 'M8 2.5v2M5 6.5h6a1.5 1.5 0 0 1 1.5 1.5v4A1.5 1.5 0 0 1 11 13.5H5a1.5 1.5 0 0 1-1.5-1.5V8A1.5 1.5 0 0 1 5 6.5zM6 9.5h.01M10 9.5h.01M8 2.5a1 1 0 1 1 .01 2',
+  roles: 'M8 2a2.2 2.2 0 1 1 0 4.4A2.2 2.2 0 0 1 8 2zM3.5 13.5c0-2.5 2-4.5 4.5-4.5s4.5 2 4.5 4.5M12.5 6.5a1.8 1.8 0 1 0 .01-3.6M13.5 10c1 .5 1.5 1.6 1.5 3.5',
+  model: 'M3 4.5h10v7H3zM5.5 7h1M9.5 7h1M6 9.5c1.2 1 2.8 1 4 0',
+  config: 'M8 5.5a2.5 2.5 0 1 1 0 5 2.5 2.5 0 0 1 0-5zM8 1.5v2M8 12.5v2M1.5 8h2M12.5 8h2M3.4 3.4l1.4 1.4M11.2 11.2l1.4 1.4M12.6 3.4l-1.4 1.4M4.8 11.2l-1.4 1.4',
+  users: 'M6 3.5a2.2 2.2 0 1 1 0 4.4A2.2 2.2 0 0 1 6 3.5zM1.8 13c0-2.3 1.9-4.2 4.2-4.2s4.2 1.9 4.2 4.2M10.8 4a1.8 1.8 0 1 1 .01 3.6M11.5 8.8c1.6.4 2.7 1.9 2.7 4.2',
+  guide: 'M3 2.5h10v11H3zM5.5 5.5h5M5.5 8h5M5.5 10.5h3',
+}
+
 interface NavigationItem {
   to: string
   label: string
-  shortLabel: string
+  icon: string
   showUnreadDot?: boolean
 }
 
@@ -67,39 +84,39 @@ const navigationItems = computed<NavigationItem[]>(() => {
   const role = auth.user?.role
   if (role === 'student' || role === 'teacher') {
     items.push(role === 'student'
-      ? { to: '/student', label: '学生答疑', shortLabel: '答疑' }
-      : { to: '/teacher/chat', label: '答疑会话', shortLabel: '答疑' })
+      ? { to: '/student', label: '学生答疑', icon: 'chat' }
+      : { to: '/teacher/chat', label: '答疑会话', icon: 'chat' })
     items.push({
       to: `/${role}/growth`,
       label: '我的成长',
-      shortLabel: '成长',
+      icon: 'growth',
       showUnreadDot: hasUnreadPraise.value,
     })
     items.push({
       to: `/${role}/feedback`,
       label: '意见反馈',
-      shortLabel: '反馈',
+      icon: 'feedback',
       showUnreadDot: unreadSummary.value.has_unread,
     })
   }
 
   if (auth.user?.role !== 'student') {
     items.push(
-      { to: '/admin', label: '统计看板', shortLabel: '看板' },
-      { to: '/admin/knowledge', label: '知识库', shortLabel: '知识' },
+      { to: '/admin', label: '统计看板', icon: 'board' },
+      { to: '/admin/knowledge', label: '知识库', icon: 'book' },
     )
   }
 
   if (auth.user?.role === 'admin') {
     items.push(
-      { to: '/admin/feedback', label: '意见反馈', shortLabel: '反馈' },
-      { to: '/admin/conversations', label: '会话归档', shortLabel: '归档' },
-      { to: '/admin/audit', label: '审计日志', shortLabel: '审计' },
-      { to: '/admin/agent', label: '智能体配置', shortLabel: '智能体' },
-      { to: '/admin/roles', label: '教学角色', shortLabel: '角色' },
-      { to: '/admin/models', label: '模型管理', shortLabel: '模型' },
-      { to: '/admin/system-config', label: '系统参数', shortLabel: '参数' },
-      { to: '/admin/users', label: '用户管理', shortLabel: '用户' },
+      { to: '/admin/feedback', label: '意见反馈', icon: 'feedback' },
+      { to: '/admin/conversations', label: '会话归档', icon: 'archive' },
+      { to: '/admin/audit', label: '审计日志', icon: 'shield' },
+      { to: '/admin/agent', label: '智能体配置', icon: 'agent' },
+      { to: '/admin/roles', label: '教学角色', icon: 'roles' },
+      { to: '/admin/models', label: '模型管理', icon: 'model' },
+      { to: '/admin/system-config', label: '系统参数', icon: 'config' },
+      { to: '/admin/users', label: '用户管理', icon: 'users' },
     )
   }
 
@@ -216,8 +233,10 @@ async function handleDeclineUserNotice() {
             :title="item.label"
             :aria-label="item.label"
           >
-            <span v-if="sidebarIsCollapsed" class="nav-link__short">{{ item.shortLabel }}</span>
-            <span v-else class="nav-link__label">{{ item.label }}</span>
+            <svg class="nav-link__icon" viewBox="0 0 16 16" aria-hidden="true">
+              <path :d="NAV_ICONS[item.icon] || NAV_ICONS.chat" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" />
+            </svg>
+            <span class="nav-link__label">{{ item.label }}</span>
             <span v-if="item.showUnreadDot" class="nav-unread-dot" aria-label="有未读内容"></span>
           </RouterLink>
           <button
@@ -228,7 +247,10 @@ async function handleDeclineUserNotice() {
             :aria-expanded="quickGuideVisible"
             @click="openQuickGuide()"
           >
-            {{ sidebarIsCollapsed ? '指南' : '使用指南' }}
+            <svg class="nav-link__icon" viewBox="0 0 16 16" aria-hidden="true">
+              <path :d="NAV_ICONS.guide" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" />
+            </svg>
+            <span class="nav-link__label">使用指南</span>
           </button>
 
         </nav>

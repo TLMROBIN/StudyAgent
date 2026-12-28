@@ -70,8 +70,8 @@ assert.match(
 )
 assert.match(
   appSource,
-  /<button[\s\S]*?aria-label="使用指南"[\s\S]*?aria-haspopup="dialog"[\s\S]*?sidebarIsCollapsed\s*\?\s*'指南'\s*:\s*'使用指南'/,
-  'App.vue sidebar should expose an always-available guide trigger for expanded and collapsed states',
+  /<button[\s\S]*?aria-label="使用指南"[\s\S]*?aria-haspopup="dialog"[\s\S]*?class="nav-link__label">使用指南</,
+  'App.vue sidebar should expose an always-available guide trigger (icon + label, consistent with nav items)',
 )
 
 assert.match(studentChatSource, /inject\(OPEN_QUICK_GUIDE_KEY,\s*null\)/, 'StudentChat.vue should inject OPEN_QUICK_GUIDE_KEY')
