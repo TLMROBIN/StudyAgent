@@ -2924,12 +2924,24 @@ onMounted(async () => {
     <section class="chat-panel study-surface">
       <header class="study-session-header">
         <button v-if="returnLink" class="ghost-button campus-return" @click="returnToSource">返回{{ returnLink.startsWith('/physics/') ? '练习' : '动画' }}</button>
+        <button
+          type="button"
+          class="model-switcher"
+          :class="{ 'model-switcher--problem': Boolean(selectedModelProblem) }"
+          aria-haspopup="dialog"
+          :aria-expanded="modelPickerOpen"
+          :disabled="sending"
+          :aria-label="`答疑模型：${selectedModel?.name || '默认答疑'}（${selectedModelQuota}）`"
+          :title="selectedModel ? `${selectedModel.name} · ${selectedModelQuota}${selectedModelProblem ? ` · ${selectedModelProblem}` : ''}` : '选择答疑模型'"
+          @click="openModelPicker"
+        >
+          <svg class="model-switcher__caret" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 9l6 6 6-6" /></svg>
+          <span class="model-switcher__name">{{ selectedModel?.name || '默认答疑' }}</span>
+        </button>
         <div class="study-session-heading">
           <div class="study-session-title-row">
-            <h1>{{ sessionTitle }}</h1>
             <span class="study-stage-chip" :data-complete="currentConversationResolved">{{ sessionStageLabel }}</span>
           </div>
-          <p>从你卡住的地方开始，我会用问题陪你找到下一步。</p>
         </div>
         <div class="study-session-tools">
           <div class="session-subject-control">
