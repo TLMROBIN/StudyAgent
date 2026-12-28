@@ -1264,7 +1264,7 @@ function handleSessionMenuCommand(command: string) {
     return
   }
   if (command === 'history') {
-    openHistory()
+    historyOpen.value = true
     return
   }
   if (command === 'new') {
