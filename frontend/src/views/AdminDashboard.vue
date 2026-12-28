@@ -114,8 +114,8 @@ const trend = ref<UsageTrend>({
   available_subjects: [],
   series: [],
 })
-const trendColors = ['#334155', '#db6b2c', '#2563eb', '#7c3aed', '#be123c', '#334155', '#b45309', '#0891b2', '#4b5563']
-const subjectPieColors = ['#334155', '#db6b2c', '#2563eb', '#be123c', '#7c3aed', '#334155', '#b45309', '#0891b2']
+const trendColors = ['#3d3d3d', '#db6b2c', '#2563eb', '#7c3aed', '#be123c', '#3d3d3d', '#b45309', '#0891b2', '#4b5563']
+const subjectPieColors = ['#3d3d3d', '#db6b2c', '#2563eb', '#be123c', '#7c3aed', '#3d3d3d', '#b45309', '#0891b2']
 const granularityOptions = [
   { label: '每日', value: 'day' },
   { label: '每周', value: 'week' },

@@ -2522,12 +2522,12 @@ onBeforeUnmount(() => {
 
 .upload-progress::-webkit-progress-value {
   border-radius: 999px;
-  background: linear-gradient(90deg, #94a3b8, #1e293b);
+  background: linear-gradient(90deg, #969696, #262626);
 }
 
 .upload-progress::-moz-progress-bar {
   border-radius: 999px;
-  background: linear-gradient(90deg, #94a3b8, #1e293b);
+  background: linear-gradient(90deg, #969696, #262626);
 }
 
 .dialog-actions {

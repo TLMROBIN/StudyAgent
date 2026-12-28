@@ -352,12 +352,12 @@ onMounted(loadRoles)
 .role-editor__actions { justify-content: flex-end; margin-top: 22px; }
 .role-row { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 16px; padding: 18px 0; border-top: 1px solid rgba(15, 23, 42, 0.09); }
 .role-row__identity { display: flex; min-width: 280px; flex: 1 1 440px; gap: 14px; align-items: flex-start; }
-.role-row__emoji { display: grid; width: 40px; height: 40px; flex: 0 0 40px; place-items: center; border-radius: 12px; background: rgba(51, 65, 85, 0.1); font-size: 21px; }
+.role-row__emoji { display: grid; width: 40px; height: 40px; flex: 0 0 40px; place-items: center; border-radius: 12px; background: rgba(61, 61, 61, 0.1); font-size: 21px; }
 .role-row__title { display: flex; align-items: center; gap: 9px; }
 .role-row p { margin: 5px 0; color: var(--ink); line-height: 1.5; }
 .role-row small { color: var(--muted); }
-.role-state { padding: 2px 8px; border-radius: 999px; background: rgba(100, 116, 139, 0.12); color: #475569; font-size: 11px; font-weight: 600; }
-.role-state--enabled { background: rgba(51, 65, 85, 0.12); color: #1e293b; }
+.role-state { padding: 2px 8px; border-radius: 999px; background: rgba(102, 102, 102, 0.12); color: #565656; font-size: 11px; font-weight: 600; }
+.role-state--enabled { background: rgba(61, 61, 61, 0.12); color: #262626; }
 .role-revisions { display: flex; width: 100%; flex-direction: column; gap: 7px; padding: 12px 14px; border-radius: 12px; background: rgba(15, 23, 42, 0.035); }
 .role-revision { display: grid; grid-template-columns: 44px minmax(180px, 1fr) auto; gap: 12px; align-items: center; font-size: 12px; }
 .role-revision code { color: var(--muted); }

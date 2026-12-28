@@ -517,7 +517,7 @@ onMounted(() => {
   border: 1px solid var(--line);
   border-radius: 50%;
   background: #fff;
-  color: #334155;
+  color: #3d3d3d;
   font-size: 24px;
   cursor: pointer;
 }
@@ -550,7 +550,7 @@ onMounted(() => {
   padding: 12px;
   border: 1px solid var(--line);
   border-radius: 8px;
-  background: rgba(51, 65, 85, 0.08);
+  background: rgba(61, 61, 61, 0.08);
 }
 
 .feedback-reply p {

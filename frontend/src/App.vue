@@ -239,19 +239,6 @@ async function handleDeclineUserNotice() {
             <span class="nav-link__label">{{ item.label }}</span>
             <span v-if="item.showUnreadDot" class="nav-unread-dot" aria-label="有未读内容"></span>
           </RouterLink>
-          <button
-            type="button"
-            title="使用指南"
-            aria-label="使用指南"
-            aria-haspopup="dialog"
-            :aria-expanded="quickGuideVisible"
-            @click="openQuickGuide()"
-          >
-            <svg class="nav-link__icon" viewBox="0 0 16 16" aria-hidden="true">
-              <path :d="NAV_ICONS.guide" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" />
-            </svg>
-            <span class="nav-link__label">使用指南</span>
-          </button>
 
         </nav>
       </div>

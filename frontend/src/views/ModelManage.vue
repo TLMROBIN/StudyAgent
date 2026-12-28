@@ -1437,13 +1437,13 @@ onMounted(() => {
 }
 .inline-guide-btn:hover {
   background: #eff7f4;
-  border-color: #334155;
+  border-color: #3d3d3d;
 }
 .inline-guide-btn:focus-visible,
 .model-workspace button:focus-visible,
 .model-workspace summary:focus-visible,
 .route-settings:focus-visible {
-  outline: 2px solid #334155;
+  outline: 2px solid #3d3d3d;
   outline-offset: 2px;
 }
 .restore-button {
@@ -1514,8 +1514,8 @@ onMounted(() => {
 }
 .legacy-pill {
   background: #edf2f7;
-  color: #334155;
-  border: 1px solid #cbd5e1;
+  color: #3d3d3d;
+  border: 1px solid #cccccc;
 }
 .stage-list {
   display: grid;
@@ -1533,7 +1533,7 @@ onMounted(() => {
   background: #fefcf3;
 }
 .stage-card--muted {
-  border-color: #e2e8f0;
+  border-color: #e3e3e3;
   background: #f8fafc;
 }
 .stage-head {
@@ -1589,14 +1589,14 @@ onMounted(() => {
   border: 1px solid #d5dde8;
   background: #f4f7fb;
   font-size: 12px;
-  color: #334155;
+  color: #3d3d3d;
 }
 .history-badge {
   flex: 0 0 auto;
   padding: 1px 6px;
   border-radius: 4px;
-  background: #e2e8f0;
-  color: #1e293b;
+  background: #e3e3e3;
+  color: #262626;
   font-weight: 700;
   font-size: 11px;
 }
@@ -1651,8 +1651,8 @@ onMounted(() => {
   color: #854d0e;
 }
 .blocker-chip--history {
-  background: #e2e8f0;
-  color: #334155;
+  background: #e3e3e3;
+  color: #3d3d3d;
 }
 .blocker-summary {
   margin: 0;
@@ -1719,9 +1719,9 @@ onMounted(() => {
   border: 1px solid #f4c2c2;
 }
 .probe-pill--untested {
-  background: #f1f5f9;
-  color: #475569;
-  border: 1px solid #cbd5e1;
+  background: #f2f2f2;
+  color: #565656;
+  border: 1px solid #cccccc;
 }
 .probe-error-detail {
   margin: 0;
@@ -1814,7 +1814,7 @@ onMounted(() => {
   width: 18px;
   height: 18px;
   margin-top: 6px;
-  accent-color: #334155;
+  accent-color: #3d3d3d;
 }
 .form-error {
   margin: 0;

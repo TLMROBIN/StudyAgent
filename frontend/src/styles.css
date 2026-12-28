@@ -7,13 +7,13 @@
   --panel: #ffffff;
   --panel-strong: #f7f9f6;
   --line: #dee4df;
-  --brand: #334155;
+  --brand: #3d3d3d;
   --brand-2: #b75d2d;
   --shadow: 0 20px 48px rgba(24, 38, 32, 0.14);
   --study-bg: #edf2ef;
   --study-surface: #ffffff;
   --study-line: #e1e7e3;
-  --sidebar-muted: #475569;
+  --sidebar-muted: #565656;
   --focus-ring: 0 0 0 3px rgba(51, 65, 85, 0.18);
   --ease-out-quart: cubic-bezier(0.25, 1, 0.5, 1);
   --z-sidebar: 20;
@@ -91,7 +91,7 @@ textarea {
 .ambient-one {
   top: 4vh;
   right: 16vw;
-  background: #334155;
+  background: #3d3d3d;
 }
 
 .ambient-two {
@@ -111,10 +111,10 @@ textarea {
   width: var(--shell-sidebar-width);
   height: var(--app-viewport-height, 100vh);
   padding: 22px 16px 20px;
-  border-right: 1px solid #e2e8f0;
+  border-right: 1px solid #e3e3e3;
   backdrop-filter: blur(16px);
-  background: #f1f5f9;
-  color: #334155;
+  background: #f2f2f2;
+  color: #3d3d3d;
   /* 展开/收起：宽度与内边距平滑过渡（内容 overflow: hidden 裁剪，不重排工作区） */
   transition: width 0.3s var(--ease-out-quart), padding 0.3s var(--ease-out-quart);
   /* Fold once: animating these dimensions reflows the learning workspace each frame. */
@@ -207,13 +207,13 @@ textarea {
   border: none;
   border-radius: 999px;
   background: transparent;
-  color: #475569;
+  color: #565656;
   cursor: pointer;
 }
 
 .sidebar-toggle:hover {
-  background: rgba(15, 23, 42, 0.09);
-  color: #0f172a;
+  background: rgba(0, 0, 0, 0.09);
+  color: #1a1a1a;
 }
 
 .sidebar-toggle__icon {
@@ -255,10 +255,10 @@ textarea {
   height: 44px;
   margin: 0;
   overflow: hidden;
-  border: 1px solid #cbd5e1;
+  border: 1px solid #cccccc;
   border-radius: 14px;
-  background: #e2e8f0;
-  color: #334155;
+  background: #e3e3e3;
+  color: #3d3d3d;
   letter-spacing: 0;
 }
 
@@ -297,13 +297,19 @@ textarea {
   transition: transform 0.2s ease, background 0.2s ease;
 }
 
+/* 折叠态：仅图标，label 移除出布局；激活项高亮块改为正圆 */
 .app-sidebar--collapsed .nav-list a {
+  width: 40px;
+  height: 40px;
+  min-height: 40px;
+  padding: 0;
+  border-radius: 999px;
   justify-content: center;
-  padding-inline: 0;
+  align-items: center;
   gap: 0;
+  margin-inline: auto;
 }
 
-/* 折叠态：仅图标，label 移除出布局 */
 .app-sidebar--collapsed .nav-link__label {
   display: none;
 }
@@ -315,12 +321,12 @@ textarea {
 }
 
 .nav-list a.router-link-active {
-  background: #0f172a;
+  background: #1a1a1a;
   color: #f8fafc;
 }
 
 .app-root--student-chat .nav-list a.router-link-active {
-  background: #0f172a;
+  background: #1a1a1a;
   color: #f8fafc;
 }
 
@@ -384,13 +390,13 @@ textarea {
   border: none;
   border-radius: 999px;
   background: transparent;
-  color: #475569;
+  color: #565656;
   cursor: pointer;
 }
 
 .sidebar-logout:hover {
-  background: rgba(15, 23, 42, 0.09);
-  color: #0f172a;
+  background: rgba(0, 0, 0, 0.09);
+  color: #1a1a1a;
 }
 
 .sidebar-logout svg {
@@ -1256,7 +1262,7 @@ textarea {
   border: 1px solid rgba(51, 65, 85, 0.34);
   border-radius: 12px;
   background: rgba(51, 65, 85, 0.055);
-  color: #334155;
+  color: #3d3d3d;
   font: inherit;
   font-size: 13px;
   font-weight: 700;
@@ -2395,7 +2401,7 @@ textarea {
   box-sizing: border-box;
   border-radius: 12px;
   border: 1px solid var(--line);
-  background: #0f172a;
+  background: #1a1a1a;
   overflow: hidden;
   min-height: 180px;
 }
@@ -2437,7 +2443,7 @@ textarea {
 
 .image-cropper__mask-window {
   position: absolute;
-  box-shadow: 0 0 0 9999px rgba(15, 23, 42, 0.56);
+  box-shadow: 0 0 0 9999px rgba(0, 0, 0, 0.56);
   border-radius: 2px;
 }
 
@@ -2446,7 +2452,7 @@ textarea {
   box-sizing: border-box;
   border: 2px solid #ffffff;
   border-radius: 2px;
-  box-shadow: 0 0 0 1px rgba(51, 65, 85, 0.95), inset 0 0 0 1px rgba(15, 23, 42, 0.25);
+  box-shadow: 0 0 0 1px rgba(51, 65, 85, 0.95), inset 0 0 0 1px rgba(0, 0, 0, 0.25);
   cursor: move;
   touch-action: none;
 }
@@ -2508,7 +2514,7 @@ textarea {
   border: 2px solid #ffffff;
   border-radius: 999px;
   background: var(--brand);
-  box-shadow: 0 1px 4px rgba(15, 23, 42, 0.45);
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.45);
   content: "";
   transition: transform 120ms ease, background-color 120ms ease;
 }
@@ -2946,11 +2952,11 @@ textarea {
 /* Explicit navigation for tablet users without a browser back gesture. */
 .toolbox-heading { display: flex; align-items: center; flex-wrap: wrap; gap: 12px; min-width: 0; }
 .toolbox-link { box-sizing: border-box; display: inline-flex; align-items: center; justify-content: center; min-height: 44px; padding: 8px 14px; border: none; border-radius: 999px; background: #fff; color: #172033; font-size: 14px; font-weight: 600; line-height: 1.5; text-decoration: none; white-space: nowrap; flex-shrink: 0; }
-.toolbox-link:hover { background: #f1f5f9; }
-.toolbox-link:focus-visible { outline: 2px solid #334155; outline-offset: 3px; }
+.toolbox-link:hover { background: #f2f2f2; }
+.toolbox-link:focus-visible { outline: 2px solid #3d3d3d; outline-offset: 3px; }
 
-.app-sidebar .toolbox-link { width: 100%; background: #1e293b; color: #e2e8f0; }
-.app-sidebar .toolbox-link:hover { background: #334155; }
+.app-sidebar .toolbox-link { width: 100%; background: #262626; color: #e3e3e3; }
+.app-sidebar .toolbox-link:hover { background: #3d3d3d; }
 .app-sidebar--collapsed .toolbox-link { display: flex; flex-direction: column; padding: 8px 2px; }
 .login-hero > .toolbox-link { margin-bottom: 16px; }
 .deep-reasoning-control {
@@ -2964,7 +2970,7 @@ textarea {
 .deep-reasoning-control input {
   width: 18px;
   height: 18px;
-  accent-color: var(--primary, #334155);
+  accent-color: var(--primary, #3d3d3d);
 }
 .deep-reasoning-control .composer-helper { display: inline; }
 .deep-reasoning-control .reasoning-default {
@@ -3111,7 +3117,7 @@ html[data-android-viewport="true"][data-compact-viewport="true"] {
   text-align: left;
   cursor: pointer;
 }
-.app-sidebar .nav-list > button:hover { background: rgba(15, 23, 42, 0.07); }
+.app-sidebar .nav-list > button:hover { background: rgba(0, 0, 0, 0.07); }
 .app-sidebar--collapsed .nav-list > button { justify-content: center; padding-inline: 0; }
 .app-sidebar--collapsed .sidebar-brand .eyebrow,
 .app-sidebar--collapsed .sidebar-brand .brand-title { display: none; }
@@ -3139,7 +3145,6 @@ html[data-compact-viewport="true"] .student-feedback-page .panel-header .panel-s
   .student-study-page .chat-primary-actions { grid-column: 2; grid-row: 2; }
   .student-study-page .send-question-button { min-width: 0; }
 }
-.app-sidebar--collapsed .nav-list a { min-height: 44px; padding: 8px 0; border-radius: 8px; }
 .app-sidebar--collapsed .nav-list { gap: 4px; font-size: 14px; }
 html[data-compact-viewport="true"] .app-sidebar .sidebar-brand,
 html[data-compact-viewport="true"] .app-sidebar .profile-chip { display: none; }
@@ -3168,8 +3173,8 @@ body {
 }
 
 ::selection {
-  background: #cbd5e1;
-  color: #0f172a;
+  background: #cccccc;
+  color: #1a1a1a;
 }
 
 input,
@@ -3236,10 +3241,10 @@ summary,
 
 /* Solid, quiet navigation. */
 .app-sidebar {
-  border-right: 1px solid #e2e8f0;
+  border-right: 1px solid #e3e3e3;
   backdrop-filter: none;
-  background: #f1f5f9;
-  color: #334155;
+  background: #f2f2f2;
+  color: #3d3d3d;
 }
 
 .app-sidebar .brand-title {
@@ -3253,7 +3258,7 @@ summary,
 }
 
 .app-sidebar .eyebrow {
-  color: #475569;
+  color: #565656;
 }
 
 .sidebar-head,
@@ -3271,7 +3276,7 @@ summary,
   border: 1px solid transparent;
   border-radius: 10px;
   background: transparent;
-  color: #334155;
+  color: #3d3d3d;
   font-weight: 500;
   transition: background 150ms var(--ease-out-quart), border-color 150ms var(--ease-out-quart), color 150ms var(--ease-out-quart);
 }
@@ -3279,17 +3284,17 @@ summary,
 .nav-list a.router-link-active,
 .app-root--student-chat .nav-list a.router-link-active {
   border-color: transparent;
-  background: #0f172a;
+  background: #1a1a1a;
   color: #f8fafc;
 }
 
 .nav-list a:hover {
   transform: none;
-  background: rgba(15, 23, 42, 0.07);
+  background: rgba(0, 0, 0, 0.07);
 }
 
 .nav-list a.router-link-active:hover {
-  background: #1e293b;
+  background: #262626;
 }
 
 /* 浅色侧栏覆盖层：底栏去背景胶囊，交互件改深色悬浮底 */
@@ -3301,11 +3306,11 @@ summary,
 
 .app-sidebar .ghost-button {
   border: none;
-  background: rgba(15, 23, 42, 0.07);
+  background: rgba(0, 0, 0, 0.07);
 }
 
 .app-sidebar .ghost-button:hover {
-  background: rgba(15, 23, 42, 0.12);
+  background: rgba(0, 0, 0, 0.12);
 }
 
 .app-sidebar .nav-list > button {
@@ -3314,7 +3319,7 @@ summary,
 
 .app-sidebar .nav-list > button:hover {
   border-color: transparent;
-  background: rgba(15, 23, 42, 0.07);
+  background: rgba(0, 0, 0, 0.07);
 }
 
 .app-sidebar .toolbox-link {
@@ -3338,7 +3343,7 @@ summary,
 
 .app-sidebar .nav-list > button:hover {
   border-color: transparent;
-  background: rgba(15, 23, 42, 0.07);
+  background: rgba(0, 0, 0, 0.07);
 }
 
 /* Flat work surfaces and a single control vocabulary. */
@@ -3416,7 +3421,7 @@ summary,
 }
 
 .primary-button:hover:not(:disabled) {
-  background: #1e293b;
+  background: #262626;
 }
 
 .ghost-button {
@@ -3803,7 +3808,7 @@ summary,
 
 .login-hero {
   border: 0;
-  background: #0f172a;
+  background: #1a1a1a;
 }
 
 .login-card {
@@ -5049,7 +5054,7 @@ html[data-short-viewport="true"] .student-feedback-page textarea {
 .banner-button,
 .restore-button,
 .fill-default-button,
-.sidebar-toggle {
+.toolbox-link {
   padding-block: 10px;
 }
 
@@ -5062,6 +5067,13 @@ html[data-short-viewport="true"] .student-feedback-page textarea {
 .resolve-dialog__actions .ghost-button,
 .resolve-dialog__actions .primary-button {
   padding-block: 8px;
+}
+
+/* 圆形 icon button 定宽定高，不吃胶囊内边距 */
+.sidebar-toggle,
+.sidebar-logout {
+  padding-block: 0;
+  padding-inline: 0;
 }
 
 /* 小尺寸按钮（对话框操作行等）略收紧 */

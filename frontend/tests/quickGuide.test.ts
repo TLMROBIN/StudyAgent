@@ -69,9 +69,9 @@ assert.match(
   'quick guide should reset when leaving authenticated shell',
 )
 assert.match(
-  appSource,
-  /<button[\s\S]*?aria-label="使用指南"[\s\S]*?aria-haspopup="dialog"[\s\S]*?class="nav-link__label">使用指南</,
-  'App.vue sidebar should expose an always-available guide trigger (icon + label, consistent with nav items)',
+  studentChatSource,
+  /class="ghost-button chat-page-action"[\s\S]*?aria-haspopup="dialog"[\s\S]*?@click="openQuickGuide\?\.\(\)"/,
+  'student chat page should host the guide trigger alongside other quick actions',
 )
 
 assert.match(studentChatSource, /inject\(OPEN_QUICK_GUIDE_KEY,\s*null\)/, 'StudentChat.vue should inject OPEN_QUICK_GUIDE_KEY')

@@ -150,8 +150,8 @@ onMounted(load)
 .growth-page { max-width: 1120px; margin: 0 auto; }
 .growth-progress { width: 100%; height: 12px; appearance: none; border: 0; border-radius: 999px; overflow: hidden; background: rgba(50, 109, 96, .14); }
 .growth-progress::-webkit-progress-bar { border-radius: 999px; background: rgba(50, 109, 96, .14); }
-.growth-progress::-webkit-progress-value { border-radius: 999px; background: linear-gradient(90deg, #94a3b8, #1e293b); }
-.growth-progress::-moz-progress-bar { border-radius: 999px; background: linear-gradient(90deg, #94a3b8, #1e293b); }
+.growth-progress::-webkit-progress-value { border-radius: 999px; background: linear-gradient(90deg, #969696, #262626); }
+.growth-progress::-moz-progress-bar { border-radius: 999px; background: linear-gradient(90deg, #969696, #262626); }
 .growth-period-switch { display: inline-flex; gap: 8px; }
 .growth-hero { display: grid; gap: 18px; }
 .growth-score { display: flex; align-items: baseline; gap: 10px; }
@@ -164,7 +164,7 @@ onMounted(load)
 .growth-chart { min-height: 170px; display: flex; align-items: flex-end; gap: 12px; overflow-x: auto; padding: 18px 6px 0; }
 .growth-report-actions { display: flex; align-items: center; gap: 10px; }
 .growth-bar-item { min-width: 42px; display: grid; justify-items: center; gap: 5px; }
-.growth-bar { width: 24px; border-radius: 8px 8px 3px 3px; background: linear-gradient(180deg, #94a3b8, #1e293b); }
+.growth-bar { width: 24px; border-radius: 8px 8px 3px 3px; background: linear-gradient(180deg, #969696, #262626); }
 @media (max-width: 700px) { .growth-chart { gap: 8px; } }
 @media print {
   .growth-report-actions, :global(.app-sidebar), :global(.app-header) { display: none !important; }

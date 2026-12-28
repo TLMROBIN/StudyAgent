@@ -2902,6 +2902,14 @@ onMounted(async () => {
             <button type="button" class="ghost-button chat-page-action" @click="openHistory">对话历史</button>
             <button type="button" class="ghost-button chat-page-action" @click="startNewConversation()">新问题</button>
             <button type="button" class="ghost-button chat-page-action" @click="noticesOpen = true">学校通知</button>
+            <button
+              type="button"
+              class="ghost-button chat-page-action"
+              aria-haspopup="dialog"
+              @click="openQuickGuide?.()"
+            >
+              使用指南
+            </button>
           </div>
           <div class="session-subject-control">
             <button
