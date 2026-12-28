@@ -51,3 +51,4 @@ docs/superpowers/plans/2026-05-23-llm-model-quota-management.md
 
 # ChromaDB 备份产物
 backups/
+.pip-cache/
