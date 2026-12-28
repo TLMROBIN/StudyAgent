@@ -89,9 +89,9 @@ function handleDecline() {
     class="user-notice-dialog"
     :show-confirm-button="false"
     :show-cancel-button="false"
-    :close-on-click-overlay="false"
+    :close-on-click-overlay="true"
     :close-on-popstate="false"
-    :teleport="undefined"
+    teleport="body"
   >
     <div class="user-notice-dialog__inner">
       <p class="user-notice-dialog__subtitle">请认真阅读以下说明，阅读满 10 秒后即可确认进入</p>

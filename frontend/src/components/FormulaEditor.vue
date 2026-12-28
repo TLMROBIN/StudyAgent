@@ -111,7 +111,7 @@ function endComposition() {
     :show-confirm-button="false"
     :show-cancel-button="false"
     :close-on-click-overlay="true"
-    :teleport="undefined"
+    teleport="body"
     @update:show="editorOpen = $event"
     @opened="!structure && focusEditor()"
     @close="closeEditor"
@@ -165,7 +165,7 @@ function endComposition() {
     class="formula-help-dialog"
     :show-confirm-button="false"
     :show-cancel-button="false"
-    :teleport="undefined"
+    teleport="body"
     @closed="editorOpen && focusEditor()"
   >
     <p>文字使用 Markdown，公式内部使用 LaTeX 语法。用 <code>$…$</code> 写行内公式，用 <code>$$…$$</code> 写独立公式；也支持 <code>\(…\)</code> 和 <code>\[…\]</code>。</p>

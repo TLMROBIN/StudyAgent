@@ -81,7 +81,7 @@ assert.match(
   'StudentChat.vue should open quick guide from the More menu command',
 )
 
-assert.match(quickGuideModalSource, /<van-dialog[\s\S]*?:teleport="undefined"/, 'QuickGuideModal should use van-dialog mounted in place')
+assert.match(quickGuideModalSource, /<van-dialog[\s\S]*?teleport="body"/, 'QuickGuideModal should teleport van-dialog to body to escape clipping ancestors')
 assert.match(quickGuideModalSource, /role="tablist"/, 'QuickGuideModal should expose accessible tablist')
 assert.match(quickGuideModalSource, /role="tab"/, 'QuickGuideModal should expose accessible tabs')
 assert.match(quickGuideModalSource, /role="tabpanel"/, 'QuickGuideModal should expose accessible tabpanel')

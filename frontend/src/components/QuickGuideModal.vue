@@ -62,7 +62,8 @@ function close() {
     class="quick-guide-dialog"
     :show-confirm-button="false"
     :show-cancel-button="false"
-    :teleport="undefined"
+    :close-on-click-overlay="true"
+    teleport="body"
     @update:show="emit('update:visible', $event)"
   >
     <p class="quick-guide-dialog__subtitle">

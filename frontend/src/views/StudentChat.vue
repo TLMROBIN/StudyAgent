@@ -332,7 +332,6 @@ const chatSubjectsLoading = ref(false)
 const chatSubjectsError = ref(false)
 const chatModels = ref<ChatModelOption[]>(DEFAULT_CHAT_MODELS)
 const modelPickerOpen = ref(false)
-const modelPickerTrigger = ref<HTMLButtonElement | null>(null)
 const attachmentActions = computed(() => {
   const actions: { name: string; key: string; color?: string }[] = [
     { name: '拍照上传', key: 'camera' },
@@ -1274,6 +1273,10 @@ function handleSessionMenuCommand(command: string) {
   }
   if (command === 'notices') {
     noticesOpen.value = true
+    return
+  }
+  if (command === 'model') {
+    openModelPicker()
     return
   }
   if (command === 'resolve' && showCompletionAction.value) {
@@ -2952,7 +2955,7 @@ onMounted(async () => {
             :show="subjectPickerOpen"
             position="bottom"
             round
-            :teleport="undefined"
+            teleport="body"
             :style="{ maxHeight: '60%' }"
             @update:show="subjectPickerOpen = $event"
             @open="loadChatSubjects()"
@@ -2987,7 +2990,7 @@ onMounted(async () => {
           <van-popover
             v-model:show="sessionMenuOpen"
             placement="bottom-end"
-            :teleport="undefined"
+            teleport="body"
             :duration="0.15"
             :close-on-click-outside="true"
           >
@@ -3015,6 +3018,19 @@ onMounted(async () => {
                 @click="pickSessionMenuCommand('notices')"
               >
                 学校通知
+              </button>
+              <button
+                type="button"
+                role="menuitem"
+                class="session-menu__item session-menu__item--model"
+                :class="{ 'session-menu__item--problem': Boolean(selectedModelProblem) }"
+                :disabled="sending"
+                @click="pickSessionMenuCommand('model')"
+              >
+                <span class="resolve-menu-item">
+                  <span>答疑模型：{{ selectedModel?.name || '默认答疑' }}</span>
+                  <small>{{ selectedModelQuota }}{{ selectedModelProblem ? ` · ${selectedModelProblem}` : ' · 点击切换' }}</small>
+                </span>
               </button>
               <button
                 v-if="agentRoles.length"
@@ -3094,7 +3110,7 @@ onMounted(async () => {
         position="right"
         class="notices-popup"
         :style="{ width: 'min(520px, 100%)', height: '100%' }"
-        :teleport="undefined"
+        teleport="body"
         @update:show="noticesOpen = $event"
       >
         <header class="notices-popup__header">
@@ -3317,20 +3333,6 @@ onMounted(async () => {
               </template>
             </FormulaEditor>
             <button
-              ref="modelPickerTrigger"
-              type="button"
-              class="reason-toggle"
-              :class="{ 'reason-toggle--active': modelPickerOpen, 'reason-toggle--problem': Boolean(selectedModelProblem) }"
-              aria-haspopup="dialog"
-              :aria-expanded="modelPickerOpen"
-              :disabled="sending"
-              :aria-label="`答疑模型：${selectedModel?.name || '默认答疑'}（${selectedModelQuota}）`"
-              :title="selectedModel ? `${selectedModel.name} · ${selectedModelQuota}${selectedModelProblem ? ` · ${selectedModelProblem}` : ''}` : '选择答疑模型'"
-              @click="openModelPicker"
-            >
-              <span class="reason-toggle__text">{{ selectedModel?.name || '默认答疑' }}</span>
-            </button>
-            <button
               type="button"
               class="reason-toggle"
               :class="{ 'reason-toggle--active': form.deepReasoning }"
@@ -3349,7 +3351,7 @@ onMounted(async () => {
               :actions="attachmentActions"
               cancel-text="取消"
               :close-on-click-overlay="true"
-              :teleport="undefined"
+              teleport="body"
               @update:show="attachmentSheetOpen = $event"
               @select="pickAttachmentAction"
               @cancel="attachmentSheetOpen = false"
@@ -3386,9 +3388,9 @@ onMounted(async () => {
         class="chat-model-dialog"
         :show-confirm-button="false"
         :show-cancel-button="false"
-        :teleport="undefined"
+        :close-on-click-overlay="true"
+        teleport="body"
         @update:show="modelPickerOpen = $event"
-        @closed="modelPickerTrigger?.focus()"
       >
         <div class="chat-model-options">
           <button
@@ -3556,7 +3558,7 @@ onMounted(async () => {
       position="left"
       class="study-history-drawer"
       :style="{ width: '360px', height: '100%' }"
-      :teleport="undefined"
+      teleport="body"
       @update:show="historyOpen = $event"
     >
       <div class="history-drawer-content">
@@ -3633,7 +3635,7 @@ onMounted(async () => {
       class="edit-question-dialog"
       :show-confirm-button="false"
       :show-cancel-button="false"
-      :teleport="undefined"
+      teleport="body"
       @update:show="editQuestionOpen = $event"
       @opened="editQuestionInput?.focus()"
     >
@@ -3661,7 +3663,7 @@ onMounted(async () => {
       :show-confirm-button="false"
       :show-cancel-button="false"
       :close-on-click-overlay="true"
-      :teleport="undefined"
+      teleport="body"
       @update:show="resolveDialogVisible = $event"
       @closed="resetResolveDialog"
     >
@@ -3719,7 +3721,7 @@ onMounted(async () => {
       :show-confirm-button="false"
       :show-cancel-button="false"
       :close-on-click-overlay="true"
-      :teleport="undefined"
+      teleport="body"
       @update:show="cropDialogVisible = $event"
       @closed="handleCropDialogClosed"
     >
@@ -3813,7 +3815,7 @@ onMounted(async () => {
       :show-confirm-button="false"
       :show-cancel-button="false"
       :close-on-click-overlay="true"
-      :teleport="undefined"
+      teleport="body"
       @update:show="activeReplyDialog = $event"
       @close="closeActiveReplyPreview"
     >
@@ -3843,7 +3845,7 @@ onMounted(async () => {
       :show-confirm-button="false"
       :show-cancel-button="false"
       :close-on-click-overlay="true"
-      :teleport="undefined"
+      teleport="body"
       @update:show="chatBanDialogVisible = $event"
     >
       <div class="chat-ban-dialog__body">
@@ -3861,7 +3863,7 @@ onMounted(async () => {
       title="查看完整题图"
       :show-confirm-button="false"
       :show-cancel-button="false"
-      :teleport="undefined"
+      teleport="body"
       @update:show="imagePreviewVisible = $event"
       @closed="previewAttachment = null"
     >
@@ -3910,11 +3912,16 @@ onMounted(async () => {
   background: rgba(0, 0, 0, 0.05);
 }
 
-.session-menu__item--resolve small {
+.session-menu__item--resolve small,
+.session-menu__item--model small {
   display: block;
   margin-top: 2px;
   color: var(--muted, #909399);
   font-size: 12px;
+}
+
+.session-menu__item--problem span:first-child {
+  color: #b42318;
 }
 
 .session-menu__divider {
