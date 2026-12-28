@@ -102,27 +102,33 @@ textarea {
 
 .app-sidebar {
   position: fixed;
-  top: 0;
-  left: 0;
+  top: 8px;
+  left: 8px;
   z-index: var(--z-sidebar);
   display: flex;
   flex-direction: column;
   justify-content: space-between;
   width: var(--shell-sidebar-width);
-  height: var(--app-viewport-height, 100vh);
-  padding: 22px 16px 20px;
-  border-right: 1px solid #e3e3e3;
+  height: calc(var(--app-viewport-height, 100vh) - 16px);
+  padding: 22px 14px 20px;
+  border: 1px solid #d9d9d9;
+  border-radius: 12px;
   backdrop-filter: blur(16px);
   background: #f2f2f2;
   color: #3d3d3d;
   /* 展开/收起：宽度与内边距平滑过渡（内容 overflow: hidden 裁剪，不重排工作区） */
-  transition: width 0.3s var(--ease-out-quart), padding 0.3s var(--ease-out-quart);
+  transition: width 0.55s cubic-bezier(0.68, 0, 0.32, 1), padding 0.55s cubic-bezier(0.68, 0, 0.32, 1);
   /* Fold once: animating these dimensions reflows the learning workspace each frame. */
   overflow: hidden;
 }
 
 .app-sidebar--collapsed {
-  padding-inline: 12px;
+  padding-inline: 11px;
+}
+
+/* 折叠态导航列整体居中，避免 40px 圆贴着 12px 内边距被截断 */
+.app-sidebar--collapsed .nav-list {
+  justify-items: center;
 }
 
 .app-sidebar .brand-title {
@@ -160,7 +166,19 @@ textarea {
 
 .app-root--shell .app-main {
   min-height: var(--app-viewport-height, 100vh);
-  padding: 28px 28px 28px calc(var(--shell-sidebar-width) + var(--shell-page-gap));
+  padding: 16px 16px 16px calc(var(--shell-sidebar-width) + 12px);
+}
+
+/* 「框」包围：主工作区成为四周留白的浮起面板，页面像被一层细框包住 */
+.app-root--shell .app-main::before {
+  content: '';
+  position: fixed;
+  inset: 8px;
+  border: 1px solid #d9d9d9;
+  border-radius: 18px;
+  background: transparent;
+  pointer-events: none;
+  z-index: calc(var(--z-sidebar) - 1);
 }
 
 .app-root--shell .app-main--student-chat {
@@ -169,6 +187,7 @@ textarea {
   min-height: 0;
   overflow: hidden;
   background: var(--study-bg);
+  border-radius: 12px;
 }
 
 .app-main--plain {
@@ -212,8 +231,7 @@ textarea {
 }
 
 .sidebar-toggle:hover {
-  background: rgba(0, 0, 0, 0.09);
-  color: #1a1a1a;
+  color: #000000;
 }
 
 .sidebar-toggle__icon {
@@ -315,9 +333,9 @@ textarea {
 }
 
 .app-sidebar--collapsed .nav-unread-dot {
-  top: 5px;
+  top: 2px;
   right: 50%;
-  transform: translateX(16px);
+  transform: translateX(12px);
 }
 
 .nav-list a.router-link-active {
@@ -395,8 +413,7 @@ textarea {
 }
 
 .sidebar-logout:hover {
-  background: rgba(0, 0, 0, 0.09);
-  color: #1a1a1a;
+  color: #000000;
 }
 
 .sidebar-logout svg {
