@@ -13,7 +13,7 @@
   --study-bg: #edf2ef;
   --study-surface: #ffffff;
   --study-line: #e1e7e3;
-  --sidebar-muted: #b8c5c0;
+  --sidebar-muted: #94a3b8;
   --focus-ring: 0 0 0 3px rgba(51, 65, 85, 0.18);
   --ease-out-quart: cubic-bezier(0.25, 1, 0.5, 1);
   --z-sidebar: 20;
@@ -113,8 +113,10 @@ textarea {
   padding: 22px 16px 20px;
   border-right: 1px solid rgba(255, 255, 255, 0.08);
   backdrop-filter: blur(16px);
-  background: rgba(17, 24, 39, 0.9);
-  color: #f8f6ef;
+  background: rgba(15, 18, 24, 0.92);
+  color: #f1f5f9;
+  /* 展开/收起：宽度与内边距平滑过渡（内容 overflow: hidden 裁剪，不重排工作区） */
+  transition: width 0.3s var(--ease-out-quart), padding 0.3s var(--ease-out-quart);
   /* Fold once: animating these dimensions reflows the learning workspace each frame. */
   overflow: hidden;
 }
@@ -129,6 +131,10 @@ textarea {
 
 .app-sidebar .brand-copy,
 .app-sidebar .profile-chip span {
+  color: var(--sidebar-muted);
+}
+
+.app-sidebar .eyebrow {
   color: var(--sidebar-muted);
 }
 
@@ -191,13 +197,47 @@ textarea {
   display: none;
 }
 
+/* 展开收起按钮：左上角圆形无背景 icon button，chevron 指向随状态旋转 */
 .sidebar-toggle {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 36px;
+  height: 36px;
+  padding: 0;
   border: none;
   border-radius: 999px;
-  padding: 10px 14px;
-  background: rgba(255, 255, 255, 0.12);
-  color: #fff8ed;
+  background: transparent;
+  color: #cbd5e1;
   cursor: pointer;
+}
+
+.sidebar-toggle:hover {
+  background: rgba(255, 255, 255, 0.1);
+  color: #f8fafc;
+}
+
+.sidebar-toggle__icon {
+  width: 16px;
+  height: 16px;
+  transition: transform 0.3s var(--ease-out-quart);
+}
+
+.app-sidebar--collapsed .sidebar-toggle__icon {
+  transform: rotate(180deg);
+}
+
+/* 侧栏黑白灰：白字、灰底块、深灰实底高亮，激活项不再用彩色渐变 */
+.sidebar-body {
+  display: grid;
+  align-content: start;
+  gap: 22px;
+}
+
+.sidebar-head {
+  display: grid;
+  gap: 18px;
+  justify-items: start;
 }
 
 .app-sidebar--collapsed .sidebar-head {
@@ -219,7 +259,7 @@ textarea {
   border: 1px solid rgba(255, 255, 255, 0.14);
   border-radius: 14px;
   background: rgba(255, 255, 255, 0.08);
-  color: #f2b37f;
+  color: #e2e8f0;
   letter-spacing: 0;
 }
 
@@ -265,11 +305,13 @@ textarea {
 }
 
 .nav-list a.router-link-active {
-  background: linear-gradient(135deg, rgba(51, 65, 85, 0.88), rgba(219, 107, 44, 0.78));
+  background: #f1f5f9;
+  color: #0f172a;
 }
 
 .app-root--student-chat .nav-list a.router-link-active {
-  background: var(--brand);
+  background: #f1f5f9;
+  color: #0f172a;
 }
 
 .nav-list a:hover {
@@ -285,7 +327,7 @@ textarea {
   padding: 0 10px;
   border-radius: 999px;
   background: rgba(255, 255, 255, 0.12);
-  color: #fff8ed;
+  color: #e2e8f0;
   font-size: 12px;
   font-weight: 700;
   letter-spacing: 0.05em;
@@ -328,7 +370,7 @@ textarea {
 
 .app-sidebar .ghost-button {
   background: rgba(255, 255, 255, 0.12);
-  color: #fff8ed;
+  color: #f1f5f9;
 }
 
 .sidebar-logout {
@@ -2869,8 +2911,8 @@ textarea {
 .toolbox-link:hover { background: #f1f5f9; }
 .toolbox-link:focus-visible { outline: 2px solid #334155; outline-offset: 3px; }
 
-.app-sidebar .toolbox-link { width: 100%; border-color: #617287; background: #243447; color: #fff8ed; }
-.app-sidebar .toolbox-link:hover { background: #34475c; }
+.app-sidebar .toolbox-link { width: 100%; background: #1e293b; color: #e2e8f0; }
+.app-sidebar .toolbox-link:hover { background: #334155; }
 .app-sidebar--collapsed .toolbox-link { display: flex; flex-direction: column; padding: 8px 2px; }
 .login-hero > .toolbox-link { margin-bottom: 16px; }
 .deep-reasoning-control {
@@ -3088,8 +3130,8 @@ body {
 }
 
 ::selection {
-  background: #cfe2db;
-  color: #17241f;
+  background: #cbd5e1;
+  color: #0f172a;
 }
 
 input,
@@ -3158,7 +3200,7 @@ summary,
 .app-sidebar {
   border-right: 1px solid rgba(255, 255, 255, 0.07);
   backdrop-filter: none;
-  background: #17221f;
+  background: #0f172a;
 }
 
 .app-sidebar .brand-title {
@@ -3172,27 +3214,12 @@ summary,
 }
 
 .app-sidebar .eyebrow {
-  color: #91b9ac;
+  color: #94a3b8;
 }
 
 .sidebar-head,
 .sidebar-brand {
   gap: 14px;
-}
-
-.sidebar-toggle {
-  min-height: 40px;
-  border: 1px solid rgba(255, 255, 255, 0.1);
-  border-radius: 10px;
-  background: rgba(255, 255, 255, 0.055);
-  font-size: 13px;
-  font-weight: 600;
-  transition: background 150ms var(--ease-out-quart), border-color 150ms var(--ease-out-quart);
-}
-
-.sidebar-toggle:hover {
-  border-color: rgba(255, 255, 255, 0.18);
-  background: rgba(255, 255, 255, 0.1);
 }
 
 .nav-list {
@@ -3211,9 +3238,9 @@ summary,
 
 .nav-list a.router-link-active,
 .app-root--student-chat .nav-list a.router-link-active {
-  border-color: rgba(144, 196, 179, 0.18);
-  background: #245247;
-  color: #ffffff;
+  border-color: transparent;
+  background: #f1f5f9;
+  color: #0f172a;
 }
 
 .nav-list a:hover {
@@ -3222,7 +3249,7 @@ summary,
 }
 
 .nav-list a.router-link-active:hover {
-  background: #2a5c50;
+  background: #e2e8f0;
 }
 
 .nav-link__short {
@@ -3736,7 +3763,7 @@ summary,
 
 .login-hero {
   border: 0;
-  background: #17221f;
+  background: #0f172a;
 }
 
 .login-card {

@@ -6,8 +6,6 @@ import QuickGuideModal from './components/QuickGuideModal.vue'
 import UserNoticeModal from './components/UserNoticeModal.vue'
 import { useAuthStore } from './stores/auth'
 import { fetchFeedbackUnreadSummary, fetchIncentiveSummary, type FeedbackUnreadSummary } from './utils/api'
-import { isCampusSsoSession } from './utils/authSession'
-import { toast } from './utils/notify'
 import { forceLoginRedirect } from './utils/navigation'
 import { OPEN_QUICK_GUIDE_KEY, type QuickGuideTab } from './utils/quickGuide'
 
@@ -42,7 +40,6 @@ const hasUnreadPraise = ref(false)
 const requiresAuth = computed(() => route.matched.some((record) => record.meta.requiresAuth))
 const showShell = computed(() => route.path !== '/login')
 const shellActive = computed(() => showShell.value && !!auth.user)
-const campusSsoSession = computed(() => !!auth.user && isCampusSsoSession())
 const chatActive = computed(() => route.meta.chat === true)
 const sidebarIsCollapsed = computed(() => sidebarCollapsed.value)
 const chatView = ref<{ openHistory: () => void; newQuestion: () => void; openNotices: () => void } | null>(null)
@@ -181,10 +178,6 @@ function toggleSidebar() {
   window.localStorage.setItem(SIDEBAR_COLLAPSED_STORAGE_KEY, sidebarCollapsed.value ? '1' : '0')
 }
 
-function showToolboxUnavailable() {
-  toast('当前入口不支持此跳转方式', 'warning')
-}
-
 async function handleDeclineUserNotice() {
   const redirectedToSso = await auth.logout()
   if (!redirectedToSso) {
@@ -210,18 +203,10 @@ async function handleDeclineUserNotice() {
     <aside v-if="shellActive" :class="['app-sidebar', { 'app-sidebar--collapsed': sidebarIsCollapsed }]">
       <div class="sidebar-body">
         <div class="sidebar-head">
-          <div class="sidebar-brand">
-            <button v-if="campusSsoSession" class="toolbox-link" type="button" aria-label="于博的工具箱" @click="showToolboxUnavailable"><span>于博的</span><span>工具箱</span></button>
-            <a v-else class="toolbox-link" href="http://10.50.159.62/platform/" aria-label="于博的工具箱，返回功能选择目录页"><span>于博的</span><span>工具箱</span></a>
-            <p class="eyebrow" role="img" aria-label="StudyAgent">
-              <span class="sidebar-brand-name" aria-hidden="true">StudyAgent</span>
-              <span class="sidebar-brand-mark" aria-hidden="true">SA</span>
-            </p>
-            <p class="brand-title">{{ sidebarIsCollapsed ? '答疑' : '高中学科答疑' }}</p>
-            <p v-if="!sidebarIsCollapsed" class="brand-copy">专属知识库 + 苏格拉底引导，先帮你想清楚，再帮你做出来。</p>
-          </div>
-          <button class="sidebar-toggle" :aria-expanded="!sidebarIsCollapsed" aria-label="展开或收起侧边栏" @click="toggleSidebar">
-            {{ sidebarIsCollapsed ? '展开' : '收起' }}
+          <button class="sidebar-toggle" type="button" :aria-expanded="!sidebarIsCollapsed" aria-label="展开或收起侧边栏" @click="toggleSidebar">
+            <svg class="sidebar-toggle__icon" viewBox="0 0 16 16" aria-hidden="true">
+              <path d="M10.5 3 5.5 8l5 5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" />
+            </svg>
           </button>
         </div>
         <nav class="nav-list">
