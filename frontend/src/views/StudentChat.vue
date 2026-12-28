@@ -1,7 +1,8 @@
 <script setup lang="ts">
 import { computed, inject, nextTick, onBeforeUnmount, onMounted, reactive, ref, shallowRef, watch } from 'vue'
-import { ElMessage, ElMessageBox } from 'element-plus'
 import { useRouter } from 'vue-router'
+
+import { confirmDialog, toastError, toastSuccess } from '../utils/notify'
 
 import { rememberConversation, recalledConversation } from '../utils/chatSession'
 
@@ -38,6 +39,7 @@ import {
   type NotificationItem,
   type QuestionRecommendation,
 } from '../utils/api'
+import { StreamSmoother } from '../utils/streamSmoothing'
 import { forceLoginRedirect } from '../utils/navigation'
 import {
   createCroppedImageFile,
@@ -220,6 +222,9 @@ const activeReply = reactive({
 let activeReplyController: AbortController | null = null
 const historyOpen = ref(false)
 const noticesOpen = ref(false)
+const subjectPickerOpen = ref(false)
+const sessionMenuOpen = ref(false)
+const attachmentSheetOpen = ref(false)
 const chatBanDialogVisible = ref(false)
 const chatBanDialogMessage = ref('')
 const router = useRouter()
@@ -252,7 +257,7 @@ const imagePreviewVisible = ref(false)
 const imagePreviewUrl = ref('')
 const imagePreviewError = ref('')
 const imagePreviewZoom = ref(1)
-const messageInputRef = ref<{ $el?: HTMLElement } | null>(null)
+const messageInputRef = ref<HTMLTextAreaElement | null>(null)
 const composerComposing = ref(false)
 const cameraInputRef = ref<HTMLInputElement | null>(null)
 const galleryInputRef = ref<HTMLInputElement | null>(null)
@@ -304,6 +309,22 @@ const chatSubjectsError = ref(false)
 const chatModels = ref<ChatModelOption[]>(DEFAULT_CHAT_MODELS)
 const modelPickerOpen = ref(false)
 const modelPickerTrigger = ref<HTMLButtonElement | null>(null)
+const attachmentActions = computed(() => {
+  const actions: { name: string; key: string; color?: string }[] = [
+    { name: '拍照上传', key: 'camera' },
+    { name: '从文件选择', key: 'file' },
+    { name: '从相册选择', key: 'gallery' },
+  ]
+  if (pendingImageFile.value) actions.push({ name: '裁剪当前题图', key: 'crop' })
+  return actions
+})
+function pickAttachmentAction(action: { key: string }) {
+  attachmentSheetOpen.value = false
+  if (action.key === 'camera') triggerCameraCapture()
+  else if (action.key === 'file') fileInputRef.value?.click()
+  else if (action.key === 'gallery') triggerGalleryPicker()
+  else if (action.key === 'crop' && pendingImageFile.value) openCropDialog(pendingImageFile.value)
+}
 const chosenModel = shallowRef<ChatModelOption | null>(null)
 const modelCatalogLoaded = ref(false)
 let modelCatalogRequest = 0
@@ -372,7 +393,7 @@ async function restoreLastConversation(): Promise<boolean> {
     return false
   }
   const restored = await openConversation(id)
-  if (restored) ElMessage.info('已回到上次的问题，可以继续追问。')
+  if (restored) toast('已回到上次的问题，可以继续追问。', 'info')
   return restored
 }
 
@@ -390,7 +411,7 @@ async function syncSentAttachment(conversationId: number, index: number, message
 }
 
 async function retryMessageAttachment(attachment: ChatMessageAttachment) {
-  try { await ensureAssetUrl(attachment) } catch { ElMessage.error('图片暂时无法加载，请检查网络后重试。') }
+  try { await ensureAssetUrl(attachment) } catch { toastError('图片暂时无法加载，请检查网络后重试。') }
 }
 
 const visibleRecommendations = computed(() => (
@@ -886,14 +907,14 @@ function handleMessageInputFocus() {
 }
 
 function getComposerSelection() {
-  const input = messageInputRef.value?.$el?.querySelector('textarea')
+  const input = messageInputRef.value
   if (input?.value === form.message) return readFormulaSelection(input)
 }
 
 async function restoreComposerSelection(selection: FormulaSelection) {
   const draftKey = buildDraftStorageKey()
   await nextTick()
-  const input = messageInputRef.value?.$el?.querySelector('textarea')
+  const input = messageInputRef.value
   if (!input || input.disabled || input.value !== form.message || draftKey !== buildDraftStorageKey()) return
   input.setSelectionRange(selection.selectionStart, selection.selectionEnd, selection.selectionDirection)
   input.focus({ preventScroll: true })
@@ -1084,7 +1105,7 @@ async function openConversation(id: number): Promise<boolean> {
     return true
   } catch (error) {
     console.error(error)
-    ElMessage.error('这条学习记录暂时无法打开，请刷新记录后重试。')
+    toastError('这条学习记录暂时无法打开，请刷新记录后重试。')
     return false
   }
 }
@@ -1123,20 +1144,20 @@ async function completeConversation(skipReflection: boolean) {
     resolveReflection.value = ''
     resolveDialogVisible.value = false
     if (data.incentive?.points_awarded) {
-      ElMessage.success(`完成思考，成长积分 +${data.incentive.points_awarded}`)
+      toastSuccess(`完成思考，成长积分 +${data.incentive.points_awarded}`)
     } else {
-      ElMessage.success('已完成本次思考')
+      toastSuccess('已完成本次思考')
     }
     await loadIncentiveSummary()
     try {
       await loadConversations()
     } catch (refreshError) {
       console.error(refreshError)
-      ElMessage.warning('完成状态已保存，但学习记录暂未刷新。稍后打开历史记录时可再试。')
+      toast('完成状态已保存，但学习记录暂未刷新。稍后打开历史记录时可再试。', 'warning')
     }
   } catch (error) {
     console.error(error)
-    ElMessage.error('暂时无法完成本次思考，请稍后重试。你的反思内容仍保留在这里。')
+    toastError('暂时无法完成本次思考，请稍后重试。你的反思内容仍保留在这里。')
   } finally {
     resolveSubmitting.value = false
   }
@@ -1153,16 +1174,16 @@ async function restoreConversation() {
       reflection: null,
     })
     currentConversationResolved.value = data.resolved
-    ElMessage.success('已恢复为继续思考')
+    toastSuccess('已恢复为继续思考')
     try {
       await loadConversations()
     } catch (refreshError) {
       console.error(refreshError)
-      ElMessage.warning('恢复状态已保存，但学习记录暂未刷新。稍后打开历史记录时可再试。')
+      toast('恢复状态已保存，但学习记录暂未刷新。稍后打开历史记录时可再试。', 'warning')
     }
   } catch (error) {
     console.error(error)
-    ElMessage.error('暂时无法恢复这次思考，请稍后重试。')
+    toastError('暂时无法恢复这次思考，请稍后重试。')
   } finally {
     resolveSubmitting.value = false
   }
@@ -1178,7 +1199,7 @@ async function loadIncentiveSummary() {
 
 function startNewConversation(options: { subject?: string } = {}): boolean {
   if (activeConversationLimitReached.value) {
-    ElMessage.warning(`${CONVERSATION_LIMIT_MESSAGE}，再新建。`)
+    toast(`${CONVERSATION_LIMIT_MESSAGE}，再新建。`, 'warning')
     historyOpen.value = true
     showArchived.value = false
     return false
@@ -1206,9 +1227,13 @@ function startNewConversation(options: { subject?: string } = {}): boolean {
 function applyStarterPrompt(prompt: string) {
   form.message = prompt
   void nextTick(() => {
-    const root = messageInputRef.value?.$el || document.querySelector<HTMLElement>('.chat-message-input')
-    root?.querySelector<HTMLTextAreaElement>('textarea')?.focus()
+    (messageInputRef.value || document.querySelector<HTMLElement>('.chat-message-input'))?.focus()
   })
+}
+
+function pickSessionMenuCommand(command: string) {
+  sessionMenuOpen.value = false
+  handleSessionMenuCommand(command)
 }
 
 function handleSessionMenuCommand(command: string) {
@@ -1236,7 +1261,7 @@ async function toggleConversationPin(item: ConversationSummary) {
     await api.patch(`/chat/${item.id}/pin`, { is_pinned: !item.is_pinned })
     await loadConversations()
   } catch {
-    ElMessage.error('置顶设置未保存，请稍后重试')
+    toastError('置顶设置未保存，请稍后重试')
   } finally {
     const pending = new Set(pinningConversationIds.value)
     pending.delete(item.id)
@@ -1247,7 +1272,7 @@ async function toggleConversationPin(item: ConversationSummary) {
 async function toggleConversationArchive(item: ConversationSummary) {
   if (sending.value || archivingConversationIds.value.has(item.id)) return
   if (item.is_archived && activeConversationLimitReached.value) {
-    ElMessage.warning(`${CONVERSATION_LIMIT_MESSAGE}，再恢复这个对话。`)
+    toast(`${CONVERSATION_LIMIT_MESSAGE}，再恢复这个对话。`, 'warning')
     return
   }
   archivingConversationIds.value = new Set(archivingConversationIds.value).add(item.id)
@@ -1255,7 +1280,7 @@ async function toggleConversationArchive(item: ConversationSummary) {
     const { data } = await api.patch<ChatConversationRead>(`/chat/${item.id}/archive`, { is_archived: !item.is_archived })
     item.is_archived = data.is_archived
     if (item.id === currentConversationId.value) rememberCurrentConversation(data.is_archived ? null : item.id)
-    ElMessage.success(data.is_archived ? '对话已归档，可在“已归档”中查看和恢复' : '对话已恢复到历史记录')
+    toastSuccess(data.is_archived ? '对话已归档，可在“已归档”中查看和恢复' : '对话已恢复到历史记录')
   } catch (error) {
     const detail = (error as { response?: { data?: { detail?: unknown } } })?.response?.data?.detail
     const detailMessage = typeof detail === 'string'
@@ -1263,7 +1288,7 @@ async function toggleConversationArchive(item: ConversationSummary) {
       : (detail && typeof detail === 'object' && typeof (detail as { message?: unknown }).message === 'string'
           ? (detail as { message: string }).message
           : '')
-    ElMessage.error(detailMessage || '归档设置未保存，请稍后重试')
+    toastError(detailMessage || '归档设置未保存，请稍后重试')
   } finally {
     const pending = new Set(archivingConversationIds.value)
     pending.delete(item.id)
@@ -1275,17 +1300,12 @@ async function deleteConversation(item: ConversationSummary) {
   if (sending.value || deletingConversationIds.value.has(item.id)) {
     return
   }
-  try {
-    await ElMessageBox.confirm(
-      `确认删除“${conversationTopic(item)}”吗？删除后该对话记录将不再显示。`,
-      '删除对话',
-      {
-        confirmButtonText: '删除',
-        cancelButtonText: '取消',
-        type: 'warning',
-      },
-    )
-  } catch {
+  const confirmedDelete = await confirmDialog({
+    title: '删除对话',
+    message: `确认删除“${conversationTopic(item)}”吗？删除后该对话记录将不再显示。`,
+    confirmText: '删除',
+  })
+  if (!confirmedDelete) {
     return
   }
 
@@ -1298,9 +1318,9 @@ async function deleteConversation(item: ConversationSummary) {
       startNewConversation({ subject: form.subject })
     }
     await loadConversations()
-    ElMessage.success('对话已删除')
+    toastSuccess('对话已删除')
   } catch {
-    ElMessage.error('对话删除失败，请稍后重试')
+    toastError('对话删除失败，请稍后重试')
   } finally {
     const next = new Set(deletingConversationIds.value)
     next.delete(item.id)
@@ -1320,16 +1340,13 @@ async function handleSubjectChange(nextSubject: string) {
     return
   }
 
-  try {
-    await ElMessageBox.confirm(
-      '切换学科建议新建对话，避免不同学科上下文混在一起。',
-      '新建对话',
-      {
-        confirmButtonText: '新建对话',
-        cancelButtonText: '留在当前对话',
-        type: 'warning',
-      },
-    )
+  const switchConfirmed = await confirmDialog({
+    title: '新建对话',
+    message: '切换学科建议新建对话，避免不同学科上下文混在一起。',
+    confirmText: '新建对话',
+    cancelText: '留在当前对话',
+  })
+  if (switchConfirmed) {
     if (!startNewConversation({ subject: nextSubject })) {
       form.subject = oldSubject
       await loadAgentRoles(oldSubject)
@@ -1338,11 +1355,20 @@ async function handleSubjectChange(nextSubject: string) {
     }
     form.roleId = null
     await loadAgentRoles(nextSubject)
-  } catch {
+  } else {
     form.subject = oldSubject
     await loadAgentRoles(oldSubject)
     loadDraftForCurrentContext()
   }
+}
+
+function openSubjectPicker() {
+  subjectPickerOpen.value = true
+}
+
+async function pickSubject(nextSubject: string) {
+  subjectPickerOpen.value = false
+  await handleSubjectChange(nextSubject)
 }
 
 interface PendingChat {
@@ -1413,7 +1439,7 @@ async function restorePendingChat(): Promise<boolean> {
   }
   form.subject = pending.subject
   previousSubject.value = pending.subject
-  ElMessage.info('正在恢复上次的回答，离开页面不会中断后台生成。')
+  toast('正在恢复上次的回答，离开页面不会中断后台生成。', 'info')
   void runMessage(pending, recoveredAttachment)
   return true
 }
@@ -1463,9 +1489,9 @@ async function stopStreaming() {
         }
       }
     }
-    ElMessage.info('已停止本次生成')
+    toast('已停止本次生成', 'info')
   } catch {
-    ElMessage.warning('停止请求或回复状态暂未确认，请在学习记录中查看。')
+    toast('停止请求或回复状态暂未确认，请在学习记录中查看。', 'warning')
   } finally {
     stopping.value = false
     sending.value = false
@@ -1613,12 +1639,12 @@ async function handleImageSelection(event: Event) {
     const prepared = await prepareChatImageUpload(file)
     if (storageKey !== buildDraftStorageKey()) return
     prepared.qualityWarnings.forEach((qualityWarning) => {
-      ElMessage.warning(qualityWarning)
+      toast(qualityWarning, 'warning')
     })
     openCropDialog(prepared.file)
   } catch (error) {
     console.error(error)
-    ElMessage.error(safeImageFailureMessage(error, '图片处理失败，请重试'))
+    toastError(safeImageFailureMessage(error, '图片处理失败，请重试'))
   }
 }
 
@@ -1732,7 +1758,7 @@ async function rotateCropImage() {
   } catch (error) {
     console.error(error)
     cropImageReady.value = Boolean(cropImageRef.value?.naturalWidth)
-    ElMessage.error(safeImageFailureMessage(error, '图片裁剪失败，请重试'))
+    toastError(safeImageFailureMessage(error, '图片裁剪失败，请重试'))
   } finally {
     if (token === cropRotateToken) {
       cropRotating.value = false
@@ -1947,10 +1973,10 @@ async function useOriginalCropSource() {
     )
     updatePendingImage(rotatedFile)
     cropDialogVisible.value = false
-    ElMessage.success('已按旋转后的原图准备上传')
+    toastSuccess('已按旋转后的原图准备上传')
   } catch (error) {
     console.error(error)
-    ElMessage.error(safeImageFailureMessage(error, '图片裁剪失败，请重试'))
+    toastError(safeImageFailureMessage(error, '图片裁剪失败，请重试'))
     cropApplying.value = false
   }
 }
@@ -1977,10 +2003,10 @@ async function applyImageCrop() {
     })
     updatePendingImage(croppedFile)
     cropDialogVisible.value = false
-    ElMessage.success('已裁剪图片，将上传选中区域')
+    toastSuccess('已裁剪图片，将上传选中区域')
   } catch (error) {
     console.error(error)
-    ElMessage.error(safeImageFailureMessage(error, '图片裁剪失败，请重试'))
+    toastError(safeImageFailureMessage(error, '图片裁剪失败，请重试'))
     cropApplying.value = false
   }
 }
@@ -2237,14 +2263,14 @@ async function requestRecommendations(options: { silent?: boolean } = {}) {
 
     if (recommendationMode.value === 'context' && !currentConversationId.value) {
       if (!options.silent) {
-        ElMessage.info('请先发送至少一条消息，再按当前问答上下文推荐题目')
+        toast('请先发送至少一条消息，再按当前问答上下文推荐题目', 'info')
       }
       recommendationLoading.value = false
       return
     }
     if (recommendationMode.value === 'keyword' && recommendationKeyword.value.trim().length < 2) {
       if (!options.silent) {
-        ElMessage.info('请输入至少 2 个字的关键词')
+        toast('请输入至少 2 个字的关键词', 'info')
       }
       recommendationLoading.value = false
       return
@@ -2261,7 +2287,7 @@ async function requestRecommendations(options: { silent?: boolean } = {}) {
     if (!data.length) {
       recommendationError.value = '暂时没有匹配到可推荐的练习题'
       if (!options.silent) {
-        ElMessage.info(recommendationError.value)
+        toast(recommendationError.value, 'info')
       }
     }
   } catch (error) {
@@ -2274,7 +2300,7 @@ async function requestRecommendations(options: { silent?: boolean } = {}) {
     }
     recommendationError.value = recommendationDetail(error)
     if (!options.silent) {
-      ElMessage.error(recommendationError.value)
+      toastError(recommendationError.value)
     }
   } finally {
     recommendationLoading.value = false
@@ -2322,7 +2348,7 @@ function applyRecommendationToInput(item: QuestionRecommendation) {
     ? '请围绕下面这道题继续引导我。注意：题图我会自己看，你先基于题干文字帮助我梳理思路：'
     : '请围绕下面这道题继续引导我，不要直接给答案：'
   form.message = `${prefix}\n${item.question_text}`
-  ElMessage.success('题目已带入输入框，可继续追问')
+  toastSuccess('题目已带入输入框，可继续追问')
 }
 
 function normalizeSuggestedReplies(value: unknown): string[] {
@@ -2501,6 +2527,17 @@ async function runMessage(
   messages.value.push({ role: 'assistant', content: '', assets: [], suggested_replies: [], deep_reasoning: pending.deepReasoning })
   queueScrollToBottom()
 
+  // 后端按句子边界与安全校验闸门成批发射 chunk；这里把已到达的文本平滑成
+  // 连续吐字，只改变显示节奏，done 时仍会用服务器最终文本覆盖，内容不受影响。
+  const streamMessage = messages.value[messages.value.length - 1]
+  const streamSmoother = new StreamSmoother({
+    append: (text) => {
+      if (streamAbortController !== controller) return
+      streamMessage.content += text
+      queueScrollToBottom()
+    },
+  })
+
   let bodyCompleted = false
   try {
     let roleFallbackNotified = false
@@ -2557,14 +2594,14 @@ async function runMessage(
             form.roleId = null
             if (!roleFallbackNotified) {
               roleFallbackNotified = true
-              ElMessage.warning('所选教学角色当前不可用，已改用默认教学风格')
+              toast('所选教学角色当前不可用，已改用默认教学风格', 'warning')
             }
             void loadAgentRoles()
           }
         }
         if (event === 'model_route' && data.fallback === true) {
           screenReaderAnnouncement.value = '默认答疑已改用备用模型。'
-          ElMessage.info('默认答疑已改用备用模型。')
+          toast('默认答疑已改用备用模型。', 'info')
         }
         if (event === 'restart') {
           const last = messages.value[messages.value.length - 1]
@@ -2575,6 +2612,7 @@ async function runMessage(
             last.reasoning_elapsed = 0
             last.reasoning_finished = false
             last.learning_summary = ''
+            streamSmoother.reset()
             queueScrollToBottom()
           }
         }
@@ -2582,8 +2620,8 @@ async function runMessage(
           const last = messages.value[messages.value.length - 1]
           if (last && last.role === 'assistant' && typeof data.content === 'string') {
             if (typeof data.hint_id === 'string') last.hint_id = data.hint_id
-            last.content += last.content ? data.content : data.content.replace(/^\s+/, '')
-            queueScrollToBottom()
+            // 服务器成批发射的文本先进平滑器，按节奏追加到气泡
+            streamSmoother.push(last.content ? data.content : data.content.replace(/^\s+/, ''))
           }
         }
         if (event === 'reasoning_progress') {
@@ -2598,6 +2636,8 @@ async function runMessage(
           if (last?.role === 'assistant' && typeof data.content === 'string') last.learning_summary = data.content
         }
         if (event === 'done') {
+          // 先把平滑器里未显示的余量全部放出，再由服务器最终文本精确覆盖
+          streamSmoother.flush()
           const last = messages.value[messages.value.length - 1]
           if (last && last.role === 'assistant' && typeof data.content === 'string') {
             if (Array.isArray(data.assets)) {
@@ -2645,10 +2685,10 @@ async function runMessage(
         if (event === 'incentive') {
           const grant = data as unknown as IncentiveGrant
           if (grant.points_awarded > 0) {
-            ElMessage.success(`认真思考已记录，成长积分 +${grant.points_awarded}`)
+            toastSuccess(`认真思考已记录，成长积分 +${grant.points_awarded}`)
           }
           if (grant.new_badges?.length) {
-            ElMessage.success(`获得新徽章：${grant.new_badges.join('、')}`)
+            toastSuccess(`获得新徽章：${grant.new_badges.join('、')}`)
           }
           void loadIncentiveSummary()
         }
@@ -2667,7 +2707,7 @@ async function runMessage(
       await loadConversations()
     } catch (refreshError) {
       console.error(refreshError)
-      ElMessage.warning('回复已经完成，但学习记录暂未刷新。稍后打开历史记录时可再试。')
+      toast('回复已经完成，但学习记录暂未刷新。稍后打开历史记录时可再试。', 'warning')
     }
     await loadIncentiveSummary()
     await loadChatModels()
@@ -2783,8 +2823,11 @@ async function runMessage(
       last.suggested_replies = []
     }
     screenReaderAnnouncement.value = failureMessage
-    ElMessage.error(failureMessage)
+    toastError(failureMessage)
   } finally {
+    // 出错/中止时已到达的文本要完整显示；定时器必须停止，避免悬空引用
+    streamSmoother.flush()
+    streamSmoother.dispose()
     if (streamAbortController === controller) {
       streamAbortController = null
       activeChatImage = null
@@ -2824,7 +2867,7 @@ onMounted(async () => {
     await loadConversations()
   } catch (error) {
     console.error(error)
-    ElMessage.warning('学习记录暂时无法加载，不影响开始新的提问。')
+    toast('学习记录暂时无法加载，不影响开始新的提问。', 'warning')
   }
   const restoredPending = initialChat ? await openConversation(initialChat) : await restorePendingChat()
   if (initialChat && !restoredPending) { contextUnavailable.value = true; return }
@@ -2856,29 +2899,17 @@ onMounted(async () => {
         </div>
         <div class="study-session-tools">
           <div class="session-subject-control">
-            <el-select
-              :model-value="selectedSubject?.name ?? ''"
-              class="session-subject-select"
+            <button
+              type="button"
+              class="ghost-button session-subject-select"
               :disabled="sending || resolveSubmitting || !chatSubjects.length"
-              :loading="chatSubjectsLoading"
-              placeholder="选择学科"
               aria-label="当前答疑学科"
               aria-describedby="session-subject-capability"
-              @visible-change="(visible: boolean) => { if (visible) loadChatSubjects() }"
-              @change="handleSubjectChange"
+              aria-haspopup="dialog"
+              @click="openSubjectPicker"
             >
-              <el-option
-                v-for="subject in chatSubjects"
-                :key="subject.name"
-                :label="subject.name"
-                :value="subject.name"
-              >
-                <div class="subject-option-copy">
-                  <strong>{{ subject.name }}</strong>
-                  <span>{{ subjectCapabilityLabel(subject) }}</span>
-                </div>
-              </el-option>
-            </el-select>
+              {{ selectedSubject?.name || '选择学科' }}
+            </button>
             <span id="session-subject-capability" class="session-subject-capability">
               {{ selectedSubject ? subjectCapabilityLabel(selectedSubject) : subjectUnavailableMessage }}
             </span>
@@ -2886,38 +2917,94 @@ onMounted(async () => {
               刷新学科
             </button>
           </div>
-          <el-dropdown
-            :disabled="sending || resolveSubmitting"
-            trigger="click"
-            placement="bottom-end"
-            @command="handleSessionMenuCommand"
+          <van-popup
+            :show="subjectPickerOpen"
+            position="bottom"
+            round
+            :teleport="undefined"
+            :style="{ maxHeight: '60%' }"
+            @update:show="subjectPickerOpen = $event"
+            @open="loadChatSubjects()"
           >
-            <button
-              type="button"
-              class="study-tool-button"
-              :disabled="sending || resolveSubmitting"
-              aria-label="更多会话操作"
-              aria-haspopup="menu"
-            >
-              更多
-            </button>
-            <template #dropdown>
-              <el-dropdown-menu>
-                <el-dropdown-item v-if="agentRoles.length" command="settings">
-                  {{ settingsOpen ? '收起引导设置' : '引导设置' }}
-                </el-dropdown-item>
-                <el-dropdown-item command="guide">
-                  使用指南
-                </el-dropdown-item>
-                <el-dropdown-item v-if="showCompletionAction" command="resolve" divided>
+            <div class="subject-picker">
+              <header class="subject-picker__header">
+                <strong>选择学科</strong>
+                <button type="button" class="ghost-button" aria-label="关闭学科选择" @click="subjectPickerOpen = false">关闭</button>
+              </header>
+              <div class="subject-picker__options" role="listbox" aria-label="可选学科">
+                <button
+                  v-for="subject in chatSubjects"
+                  :key="subject.name"
+                  type="button"
+                  role="option"
+                  class="subject-picker__option"
+                  :aria-selected="selectedSubject?.name === subject.name"
+                  :disabled="sending || resolveSubmitting"
+                  @click="pickSubject(subject.name)"
+                >
+                  <span class="subject-option-copy">
+                    <strong>{{ subject.name }}</strong>
+                    <span>{{ subjectCapabilityLabel(subject) }}</span>
+                  </span>
+                  <span v-if="selectedSubject?.name === subject.name" aria-hidden="true">✓</span>
+                </button>
+                <p v-if="chatSubjectsLoading" class="subject-picker__hint" role="status">学科加载中…</p>
+                <p v-else-if="!chatSubjects.length" class="subject-picker__hint" role="status">暂无可用学科</p>
+              </div>
+            </div>
+          </van-popup>
+          <van-popover
+            v-model:show="sessionMenuOpen"
+            placement="bottom-end"
+            :teleport="undefined"
+            :duration="0.15"
+          >
+            <div class="session-menu" role="menu" aria-label="更多会话操作">
+              <button
+                v-if="agentRoles.length"
+                type="button"
+                role="menuitem"
+                class="session-menu__item"
+                @click="pickSessionMenuCommand('settings')"
+              >
+                {{ settingsOpen ? '收起引导设置' : '引导设置' }}
+              </button>
+              <button
+                type="button"
+                role="menuitem"
+                class="session-menu__item"
+                @click="pickSessionMenuCommand('guide')"
+              >
+                使用指南
+              </button>
+              <template v-if="showCompletionAction">
+                <div class="session-menu__divider" role="separator"></div>
+                <button
+                  type="button"
+                  role="menuitem"
+                  class="session-menu__item session-menu__item--resolve"
+                  @click="pickSessionMenuCommand('resolve')"
+                >
                   <span class="resolve-menu-item">
                     <span>{{ currentConversationResolved ? '恢复继续思考' : '完成本次思考' }}</span>
                     <small>{{ currentConversationResolved ? '重新开启这段对话，可以继续追问' : '标记为已解决，可选写下关键思路' }}</small>
                   </span>
-                </el-dropdown-item>
-              </el-dropdown-menu>
+                </button>
+              </template>
+            </div>
+            <template #reference>
+              <button
+                type="button"
+                class="study-tool-button"
+                :disabled="sending || resolveSubmitting"
+                aria-label="更多会话操作"
+                aria-haspopup="menu"
+                :aria-expanded="sessionMenuOpen"
+              >
+                更多
+              </button>
             </template>
-          </el-dropdown>
+          </van-popover>
         </div>
       </header>
 
@@ -2930,36 +3017,38 @@ onMounted(async () => {
       >
         <label class="study-setting-field">
           <span>引导方式（可选）</span>
-          <el-select
-            v-model="form.roleId"
-            class="chat-role-select"
-            :disabled="sending"
-            clearable
-            placeholder="使用默认引导方式"
-            aria-label="选择引导方式"
-          >
-            <el-option
-              v-for="role in agentRoles"
-              :key="role.id"
-              :value="role.id"
-              :label="`${role.emoji || ''}${role.emoji ? ' ' : ''}${role.display_name}`"
-            >
-              <div class="chat-role-option">
+          <van-radio-group v-model="form.roleId" direction="horizontal" :disabled="sending" aria-label="选择引导方式" class="chat-role-select">
+            <van-radio :name="null">使用默认引导方式</van-radio>
+            <van-radio v-for="role in agentRoles" :key="role.id" :name="role.id">
+              <span class="chat-role-option">
                 <strong>{{ role.emoji }} {{ role.display_name }}</strong>
                 <span>{{ role.description }}</span>
-              </div>
-            </el-option>
-          </el-select>
+              </span>
+            </van-radio>
+          </van-radio-group>
         </label>
       </section>
 
-      <el-drawer v-model="noticesOpen" title="学校通知" size="min(520px, 100%)" append-to-body>
-        <article v-for="notice in notifications" :key="notice.id" class="notification-article">
-          <h3>{{ notice.title }}</h3>
-          <div class="message-body notification-body" v-html="renderRichText(notice.content)"></div>
-        </article>
-        <p v-if="!notifications.length">暂无新通知。</p>
-      </el-drawer>
+      <van-popup
+        :show="noticesOpen"
+        position="right"
+        class="notices-popup"
+        :style="{ width: 'min(520px, 100%)', height: '100%' }"
+        :teleport="undefined"
+        @update:show="noticesOpen = $event"
+      >
+        <header class="notices-popup__header">
+          <h2>学校通知</h2>
+          <button type="button" class="ghost-button" aria-label="关闭学校通知" @click="noticesOpen = false">关闭</button>
+        </header>
+        <div class="notices-popup__body">
+          <article v-for="notice in notifications" :key="notice.id" class="notification-article">
+            <h3>{{ notice.title }}</h3>
+            <div class="message-body notification-body" v-html="renderRichText(notice.content)"></div>
+          </article>
+          <p v-if="!notifications.length">暂无新通知。</p>
+        </div>
+      </van-popup>
 
       <div class="chat-reading-area">
       <div
@@ -3098,22 +3187,20 @@ onMounted(async () => {
           style="display: none"
           @change="handleImageSelection"
         />
-        <el-input
+        <textarea
           ref="messageInputRef"
           v-model="form.message"
-          class="chat-message-input"
+          class="chat-message-input chat-message-input--vant"
           :disabled="sending || composerLocked"
-          type="textarea"
-          :rows="3"
+          rows="3"
           maxlength="6000"
-          resize="none"
           :placeholder="composerLockMessage || '把题目发给我，也可以先说说你试过什么、卡在哪里'"
           aria-label="输入你的问题或当前思路"
           @focus="handleMessageInputFocus"
           @compositionstart="composerComposing = true"
           @compositionend="composerComposing = false"
           @change="composerComposing = false"
-        />
+        ></textarea>
         <FormulaEditor
           :key="buildDraftStorageKey()"
           v-model="form.message"
@@ -3156,19 +3243,26 @@ onMounted(async () => {
               >裁剪</button>
               <button type="button" class="ghost-button" aria-label="移除待发送题图" :disabled="sending || composerLocked" @click="removePendingImage">移除</button>
             </div>
-            <el-dropdown :disabled="sending || composerLocked" trigger="click" placement="top-start">
-              <button type="button" class="ghost-button attachment-trigger" :disabled="sending || composerLocked">
-                {{ pendingImageFile ? '更换题图' : '添加题图' }}
-              </button>
-              <template #dropdown>
-                <el-dropdown-menu>
-                  <el-dropdown-item @click="triggerCameraCapture">拍照上传</el-dropdown-item>
-                  <el-dropdown-item @click="fileInputRef?.click()">从文件选择</el-dropdown-item>
-                  <el-dropdown-item @click="triggerGalleryPicker">从相册选择</el-dropdown-item>
-                  <el-dropdown-item v-if="pendingImageFile" divided @click="pendingImageFile && openCropDialog(pendingImageFile)">裁剪当前题图</el-dropdown-item>
-                </el-dropdown-menu>
-              </template>
-            </el-dropdown>
+            <button
+              type="button"
+              class="ghost-button attachment-trigger"
+              :disabled="sending || composerLocked"
+              aria-haspopup="menu"
+              :aria-expanded="attachmentSheetOpen"
+              @click="attachmentSheetOpen = true"
+            >
+              {{ pendingImageFile ? '更换题图' : '添加题图' }}
+            </button>
+            <van-action-sheet
+              :show="attachmentSheetOpen"
+              :actions="attachmentActions"
+              cancel-text="取消"
+              :close-on-click-overlay="true"
+              :teleport="undefined"
+              @update:show="attachmentSheetOpen = $event"
+              @select="pickAttachmentAction"
+              @cancel="attachmentSheetOpen = false"
+            />
             <span class="composer-helper">先检查题图完整，再发送（一次 1 张）</span>
           </div>
           <button
@@ -3226,11 +3320,14 @@ onMounted(async () => {
         <GitHubRepoText tone="light" />
       </footer>
 
-      <el-dialog
-        v-model="modelPickerOpen"
+      <van-dialog
+        :show="modelPickerOpen"
         title="选择答疑模型"
-        width="min(460px, calc(100vw - 32px))"
-        append-to-body
+        class="chat-model-dialog"
+        :show-confirm-button="false"
+        :show-cancel-button="false"
+        :teleport="undefined"
+        @update:show="modelPickerOpen = $event"
         @closed="modelPickerTrigger?.focus()"
       >
         <div class="chat-model-options">
@@ -3249,11 +3346,11 @@ onMounted(async () => {
             </small>
           </button>
         </div>
-        <template #footer>
+        <div class="chat-model-dialog__footer">
           <button type="button" class="ghost-button" :aria-current="!chosenModel ? 'true' : undefined"
             @click="chooseChatModel(null)">默认模型自动选择<template v-if="!chosenModel">（当前）</template></button>
-        </template>
-      </el-dialog>
+        </div>
+      </van-dialog>
 
       <section v-if="SHOW_RECOMMENDATION_PANEL" class="recommendation-panel">
         <div class="panel-header panel-header--stack">
@@ -3281,12 +3378,14 @@ onMounted(async () => {
                 按关键词
               </button>
             </div>
-            <el-input
+            <van-field
               v-if="recommendationMode === 'keyword'"
               v-model="recommendationKeyword"
               :disabled="recommendationLoading"
               maxlength="500"
               placeholder="输入知识点、题型或章节关键词，例如：牛顿第二定律 受力分析"
+              aria-label="推荐关键词"
+              class="recommendation-keyword-field"
             />
             <p v-else class="panel-subcopy">
               将根据当前会话主题与最近提问，从题库里匹配相近题目。
@@ -3392,13 +3491,13 @@ onMounted(async () => {
       </section>
     </section>
 
-    <el-drawer
-      v-model="historyOpen"
-      direction="ltr"
-      size="360px"
-      :with-header="false"
+    <van-popup
+      :show="historyOpen"
+      position="left"
       class="study-history-drawer"
-      aria-label="对话历史"
+      :style="{ width: '360px', height: '100%' }"
+      :teleport="undefined"
+      @update:show="historyOpen = $event"
     >
       <div class="history-drawer-content">
         <header class="history-drawer-header">
@@ -3466,54 +3565,61 @@ onMounted(async () => {
           </article>
         </div>
       </div>
-    </el-drawer>
+    </van-popup>
 
-    <el-dialog
-      v-model="editQuestionOpen"
+    <van-dialog
+      :show="editQuestionOpen"
       title="编辑问题"
-      width="min(92vw, 560px)"
+      class="edit-question-dialog"
+      :show-confirm-button="false"
+      :show-cancel-button="false"
+      :teleport="undefined"
+      @update:show="editQuestionOpen = $event"
       @opened="editQuestionInput?.focus()"
     >
-      <el-input
-        ref="editQuestionInput"
-        v-model="editedQuestionText"
-        type="textarea"
-        :rows="4"
-        maxlength="6000"
-        aria-label="修改问题内容"
-      />
+      <div class="edit-question-dialog__body">
+        <textarea
+          ref="editQuestionInput"
+          v-model="editedQuestionText"
+          rows="4"
+          maxlength="6000"
+          aria-label="修改问题内容"
+          class="edit-question-dialog__textarea"
+        ></textarea>
+      </div>
       <p v-if="stoppedQuestion?.bubble.attachment" class="composer-helper">重新发送时会保留原题图。</p>
-      <template #footer>
+      <div class="edit-question-dialog__footer">
         <button type="button" class="ghost-button" @click="editQuestionOpen = false">取消</button>
         <button type="button" class="primary-button" :disabled="!canResendEditedQuestion" @click="resendEditedQuestion">重新发送</button>
-      </template>
-    </el-dialog>
+      </div>
+    </van-dialog>
 
-    <el-dialog
-      v-model="resolveDialogVisible"
+    <van-dialog
+      :show="resolveDialogVisible"
       class="resolve-dialog"
       title="完成本次思考"
-      width="min(92vw, 540px)"
-      destroy-on-close
-      :close-on-click-modal="false"
-      :close-on-press-escape="!resolveSubmitting"
-      :show-close="!resolveSubmitting"
+      :show-confirm-button="false"
+      :show-cancel-button="false"
+      :close-on-click-overlay="false"
+      :teleport="undefined"
+      @update:show="resolveDialogVisible = $event"
       @closed="resetResolveDialog"
     >
       <div class="resolve-dialog__content">
         <p>完成后，这段对话会标记为已解决，仍可在学习记录中查看。想继续追问时，从「更多」选择「恢复继续思考」。</p>
         <label for="resolve-reflection">关键思路（可选）</label>
-        <el-input
+        <van-field
           id="resolve-reflection"
           v-model="resolveReflection"
           type="textarea"
-          :rows="5"
+          rows="5"
           maxlength="500"
           show-word-limit
-          resize="none"
+          autosize
           :disabled="resolveSubmitting"
           placeholder="例如：我先确定受力方向，再利用平衡条件判断……"
           aria-label="本次思考的关键思路"
+          class="resolve-reflection-field"
         />
         <p
           class="resolve-dialog__hint"
@@ -3523,41 +3629,38 @@ onMounted(async () => {
           {{ resolveReflectionHint }}
         </p>
       </div>
-      <template #footer>
-        <div class="resolve-dialog__actions">
-          <button type="button" class="ghost-button" :disabled="resolveSubmitting" @click="resetResolveDialog">
-            取消
-          </button>
-          <button
-            type="button"
-            class="ghost-button"
-            :disabled="resolveSubmitting || !canSkipReflection"
-            @click="completeConversation(true)"
-          >
-            跳过反思并完成
-          </button>
-          <button
-            type="button"
-            class="primary-button"
-            :disabled="resolveSubmitting || !canSubmitReflection"
-            @click="completeConversation(false)"
-          >
-            {{ resolveSubmitting ? '正在保存...' : '提交反思并完成' }}
-          </button>
-        </div>
-      </template>
-    </el-dialog>
+      <div class="resolve-dialog__actions">
+        <button type="button" class="ghost-button" :disabled="resolveSubmitting" @click="resetResolveDialog">
+          取消
+        </button>
+        <button
+          type="button"
+          class="ghost-button"
+          :disabled="resolveSubmitting || !canSkipReflection"
+          @click="completeConversation(true)"
+        >
+          跳过反思并完成
+        </button>
+        <button
+          type="button"
+          class="primary-button"
+          :disabled="resolveSubmitting || !canSubmitReflection"
+          @click="completeConversation(false)"
+        >
+          {{ resolveSubmitting ? '正在保存...' : '提交反思并完成' }}
+        </button>
+      </div>
+    </van-dialog>
 
-    <el-dialog
-      v-model="cropDialogVisible"
+    <van-dialog
+      :show="cropDialogVisible"
       class="image-crop-dialog"
       title="框选有效题目范围"
-      width="min(94vw, 860px)"
-      align-center
-      append-to-body
-      :close-on-click-modal="false"
-      :close-on-press-escape="!cropApplying"
-      :show-close="!cropApplying"
+      :show-confirm-button="false"
+      :show-cancel-button="false"
+      :close-on-click-overlay="false"
+      :teleport="undefined"
+      @update:show="cropDialogVisible = $event"
       @closed="handleCropDialogClosed"
     >
       <div class="image-cropper">
@@ -3634,71 +3737,87 @@ onMounted(async () => {
           拖动四角或四边调整题目范围，拖动框内可平移，或在空白处重新框选；也可直接点击「使用原图」。
         </p>
       </div>
-      <template #footer>
-        <div class="image-crop-dialog__footer">
-          <button type="button" class="ghost-button" :disabled="cropApplying || cropRotating" @click="cancelCropDialog">取消</button>
-          <button type="button" class="ghost-button" :disabled="cropApplying || cropRotating || !cropSourceFile" @click="useOriginalCropSource">使用原图</button>
-          <button type="button" class="primary-button" :disabled="cropApplying || cropRotating || !cropImageReady" @click="applyImageCrop">
-            {{ cropApplying ? '裁剪中...' : '确认裁剪' }}
-          </button>
-        </div>
-      </template>
-    </el-dialog>
+      <div class="image-crop-dialog__footer">
+        <button type="button" class="ghost-button" :disabled="cropApplying || cropRotating" @click="cancelCropDialog">取消</button>
+        <button type="button" class="ghost-button" :disabled="cropApplying || cropRotating || !cropSourceFile" @click="useOriginalCropSource">使用原图</button>
+        <button type="button" class="primary-button" :disabled="cropApplying || cropRotating || !cropImageReady" @click="applyImageCrop">
+          {{ cropApplying ? '裁剪中...' : '确认裁剪' }}
+        </button>
+      </div>
+    </van-dialog>
 
-    <el-dialog
-      v-model="activeReplyDialog"
+    <van-dialog
+      :show="activeReplyDialog"
       title="上一条回答仍在生成"
-      width="min(620px, 94vw)"
-      :close-on-click-modal="false"
-      :close-on-press-escape="!activeReply.stopping"
-      :show-close="!activeReply.stopping"
+      class="active-reply-dialog"
+      :show-confirm-button="false"
+      :show-cancel-button="false"
+      :close-on-click-overlay="false"
+      :teleport="undefined"
+      @update:show="activeReplyDialog = $event"
       @close="closeActiveReplyPreview"
     >
-      <p>这次的问题已保留为草稿。</p>
-      <p v-if="activeReply.error" role="alert">{{ activeReply.error }}</p>
-      <div
-        v-if="activeReply.content"
-        class="message-body active-reply-preview"
-        v-html="renderMessageBody(activeReply.content, activeReply.assets)"
-      ></div>
-      <p v-else-if="activeReply.viewing && !activeReply.error" role="status">正在续接上一条回答…</p>
-      <template #footer>
-        <div class="row-actions">
-          <button type="button" class="ghost-button" :disabled="activeReply.stopping" @click="activeReplyDialog = false">返回草稿</button>
-          <button v-if="!activeReply.finished" type="button" class="ghost-button" :disabled="activeReply.stopping || (activeReply.viewing && !activeReply.error)" @click="viewActiveReply">继续查看</button>
-          <button type="button" class="primary-button" :disabled="activeReply.stopping" @click="stopActiveReplyAndSend">
-            {{ activeReply.stopping ? '正在停止…' : activeReply.finished ? '发送草稿' : '停止后发送' }}
-          </button>
-        </div>
-      </template>
-    </el-dialog>
+      <div class="active-reply-dialog__body">
+        <p>这次的问题已保留为草稿。</p>
+        <p v-if="activeReply.error" role="alert">{{ activeReply.error }}</p>
+        <div
+          v-if="activeReply.content"
+          class="message-body active-reply-preview"
+          v-html="renderMessageBody(activeReply.content, activeReply.assets)"
+        ></div>
+        <p v-else-if="activeReply.viewing && !activeReply.error" role="status">正在续接上一条回答…</p>
+      </div>
+      <div class="active-reply-dialog__footer">
+        <button type="button" class="ghost-button" :disabled="activeReply.stopping" @click="activeReplyDialog = false">返回草稿</button>
+        <button v-if="!activeReply.finished" type="button" class="ghost-button" :disabled="activeReply.stopping || (activeReply.viewing && !activeReply.error)" @click="viewActiveReply">继续查看</button>
+        <button type="button" class="primary-button" :disabled="activeReply.stopping" @click="stopActiveReplyAndSend">
+          {{ activeReply.stopping ? '正在停止…' : activeReply.finished ? '发送草稿' : '停止后发送' }}
+        </button>
+      </div>
+    </van-dialog>
 
-    <el-dialog
-      v-model="chatBanDialogVisible"
+    <van-dialog
+      :show="chatBanDialogVisible"
       title="问答权限已封禁"
-      width="min(460px, 92vw)"
-      :close-on-click-modal="false"
-      append-to-body
+      class="chat-ban-dialog"
+      :show-confirm-button="false"
+      :show-cancel-button="false"
+      :close-on-click-overlay="false"
+      :teleport="undefined"
+      @update:show="chatBanDialogVisible = $event"
     >
-      <p style="white-space: pre-line; line-height: 1.8; overflow-wrap: anywhere">{{ chatBanDialogMessage }}</p>
-      <template #footer>
+      <div class="chat-ban-dialog__body">
+        <p style="white-space: pre-line; line-height: 1.8; overflow-wrap: anywhere">{{ chatBanDialogMessage }}</p>
+      </div>
+      <div class="chat-ban-dialog__footer">
         <button type="button" class="ghost-button" @click="openChatBanAppeal">意见反馈/申诉</button>
         <button type="button" class="primary-button" @click="chatBanDialogVisible = false">我知道了</button>
-      </template>
-    </el-dialog>
+      </div>
+    </van-dialog>
 
-    <el-dialog v-model="imagePreviewVisible" class="chat-image-dialog" title="查看完整题图" width="min(96vw, 1000px)" @closed="previewAttachment = null">
-      <div class="row-actions">
-        <button class="ghost-button" @click="imagePreviewZoom = Math.min(4, imagePreviewZoom + 0.5)">放大</button>
-        <button class="ghost-button" @click="imagePreviewZoom = Math.max(1, imagePreviewZoom - 0.5)">缩小</button>
+    <van-dialog
+      :show="imagePreviewVisible"
+      class="chat-image-dialog"
+      title="查看完整题图"
+      :show-confirm-button="false"
+      :show-cancel-button="false"
+      :teleport="undefined"
+      @update:show="imagePreviewVisible = $event"
+      @closed="previewAttachment = null"
+    >
+      <div class="chat-image-dialog__body">
+        <div class="row-actions">
+          <button class="ghost-button" @click="imagePreviewZoom = Math.min(4, imagePreviewZoom + 0.5)">放大</button>
+          <button class="ghost-button" @click="imagePreviewZoom = Math.max(1, imagePreviewZoom - 0.5)">缩小</button>
+        </div>
+        <div class="chat-image-preview">
+          <img v-if="imagePreviewUrl && !imagePreviewError" :src="imagePreviewUrl" :alt="previewAttachment?.filename || '题图'" :style="{ width: imagePreviewZoom === 1 ? 'auto' : `${imagePreviewZoom * 100}%`, maxWidth: imagePreviewZoom === 1 ? '100%' : 'none', maxHeight: imagePreviewZoom === 1 ? '50vh' : 'none', marginInline: 'auto' }" @error="imagePreviewError = '图片加载失败，请重试'" />
+          <p v-else>{{ imagePreviewError || '图片加载中...' }}</p>
+        </div>
+        <button v-if="imagePreviewError" class="ghost-button" @click="openMessageAttachment(previewAttachment)">重试加载</button>
       </div>
-      <div class="chat-image-preview">
-        <img v-if="imagePreviewUrl && !imagePreviewError" :src="imagePreviewUrl" :alt="previewAttachment?.filename || '题图'" :style="{ width: imagePreviewZoom === 1 ? 'auto' : `${imagePreviewZoom * 100}%`, maxWidth: imagePreviewZoom === 1 ? '100%' : 'none', maxHeight: imagePreviewZoom === 1 ? '50vh' : 'none', marginInline: 'auto' }" @error="imagePreviewError = '图片加载失败，请重试'" />
-        <p v-else>{{ imagePreviewError || '图片加载中...' }}</p>
-      </div>
-      <button v-if="imagePreviewError" class="ghost-button" @click="openMessageAttachment(previewAttachment)">重试加载</button>
-      <template #footer><button type="button" class="primary-button" @click="imagePreviewVisible = false">关闭题图</button></template>
-    </el-dialog>
+      <div class="chat-image-dialog__footer"><button type="button" class="primary-button" @click="imagePreviewVisible = false">关闭题图</button></div>
+    </van-dialog>
   </section>
 </template>
 
@@ -3707,4 +3826,195 @@ onMounted(async () => {
 .campus-material h2 {font-size:1.1rem;margin:0 0 8px}
 .campus-material img {max-width:100%;max-height:44vh;object-fit:contain}
 .campus-return {min-width:44px;min-height:44px}
+
+.session-menu {
+  min-width: 220px;
+  padding: 6px;
+}
+
+.session-menu__item {
+  display: block;
+  width: 100%;
+  min-height: 44px;
+  padding: 10px 14px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  text-align: left;
+  font-size: 14px;
+  color: inherit;
+  cursor: pointer;
+}
+
+.session-menu__item:hover {
+  background: rgba(0, 0, 0, 0.05);
+}
+
+.session-menu__item--resolve small {
+  display: block;
+  margin-top: 2px;
+  color: var(--muted, #909399);
+  font-size: 12px;
+}
+
+.session-menu__divider {
+  height: 1px;
+  margin: 6px 8px;
+  background: var(--line, rgba(0, 0, 0, 0.08));
+}
+
+.subject-picker {
+  display: flex;
+  flex-direction: column;
+  max-height: 56vh;
+}
+
+.subject-picker__header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 12px 16px;
+}
+
+.subject-picker__options {
+  flex: 1;
+  overflow-y: auto;
+  padding: 0 8px 12px;
+}
+
+.subject-picker__option {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  width: 100%;
+  min-height: 52px;
+  padding: 8px 12px;
+  border: 0;
+  border-radius: 10px;
+  background: transparent;
+  text-align: left;
+  cursor: pointer;
+}
+
+.subject-picker__option[aria-selected='true'] {
+  background: rgba(25, 118, 111, 0.1);
+}
+
+.subject-picker__option:disabled {
+  cursor: not-allowed;
+  opacity: 0.6;
+}
+
+.subject-picker__hint {
+  padding: 12px;
+  color: var(--muted, #909399);
+  font-size: 13px;
+  text-align: center;
+}
+
+.notices-popup__header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 14px 16px;
+}
+
+.notices-popup__header h2 {
+  margin: 0;
+  font-size: 1.05rem;
+}
+
+.notices-popup__body {
+  height: calc(100% - 56px);
+  overflow-y: auto;
+  padding: 0 16px 16px;
+  box-sizing: border-box;
+}
+
+.chat-model-dialog,
+.edit-question-dialog,
+.resolve-dialog,
+.image-crop-dialog,
+.active-reply-dialog,
+.chat-ban-dialog,
+.chat-image-dialog {
+  width: min(94vw, 560px);
+}
+
+.image-crop-dialog {
+  width: min(94vw, 860px);
+}
+
+.chat-model-dialog {
+  width: min(460px, calc(100vw - 32px));
+}
+
+.active-reply-dialog {
+  width: min(620px, 94vw);
+}
+
+.chat-ban-dialog {
+  width: min(460px, 92vw);
+}
+
+.chat-image-dialog {
+  width: min(96vw, 1000px);
+}
+
+.chat-model-dialog :deep(.van-dialog__content),
+.resolve-dialog :deep(.van-dialog__content),
+.image-crop-dialog :deep(.van-dialog__content),
+.chat-image-dialog :deep(.van-dialog__content) {
+  max-height: 70vh;
+  overflow-y: auto;
+}
+
+.chat-model-dialog__footer,
+.edit-question-dialog__footer,
+.active-reply-dialog__footer,
+.chat-ban-dialog__footer,
+.chat-image-dialog__footer {
+  display: flex;
+  justify-content: flex-end;
+  gap: 12px;
+  padding: 12px 16px;
+}
+
+.edit-question-dialog__body {
+  padding: 4px 16px 0;
+}
+
+.edit-question-dialog__textarea {
+  width: 100%;
+  min-height: 120px;
+  padding: 10px;
+  box-sizing: border-box;
+  border: 1px solid var(--line, rgba(0, 0, 0, 0.12));
+  border-radius: 8px;
+  font: inherit;
+  resize: vertical;
+}
+
+.resolve-dialog__actions {
+  display: flex;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+  gap: 12px;
+  padding: 12px 16px;
+}
+
+.image-crop-dialog__footer {
+  display: flex;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+  gap: 12px;
+  padding: 12px 16px;
+}
+
+.recommendation-keyword-field {
+  border: 1px solid var(--line, rgba(0, 0, 0, 0.12));
+  border-radius: 8px;
+  overflow: hidden;
+}
 </style>

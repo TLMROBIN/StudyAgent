@@ -1,11 +1,10 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import axios from 'axios'
-import { ElMessage, ElMessageBox } from 'element-plus'
-import type { UploadFile, UploadFiles, UploadInstance, UploadUserFile } from 'element-plus'
 
 import { useAuthorizedAssets } from '../composables/useAuthorizedAssets'
 import { api, type KnowledgeAsset } from '../utils/api'
+import { infoDialog, toastError, toastSuccess, toast } from '../utils/notify'
 import { collectInlineAssetIds, renderRichText, type InlineRichTextAsset } from '../utils/richText'
 
 interface KnowledgeDoc {
@@ -258,14 +257,21 @@ const questionTagFilter = ref('')
 const questionKeyword = ref('')
 const questionPage = ref(1)
 const uploading = ref(false)
-const uploadRef = ref<UploadInstance | null>(null)
-const selectedUploadFiles = ref<UploadUserFile[]>([])
+const selectedUploadFiles = ref<File[]>([])
+const uploadFileInput = ref<HTMLInputElement | null>(null)
 const uploadStructureLoading = ref(false)
 const uploadStructureOptions = ref<KnowledgeStructureOption[]>([])
 const reingestingDocumentIds = ref<number[]>([])
 const deletingTaskIds = ref<number[]>([])
 const deletingDocumentIds = ref<number[]>([])
 const uploadTagDraft = ref('')
+// 原生 datalist 数据源（替代 el-autocomplete 的 fetch-suggestions 回调）
+const uploadTagSuggestions = ref<string[]>([])
+const documentChapterSuggestions = ref<string[]>([])
+const documentSectionSuggestions = ref<string[]>([])
+const documentTagSuggestions = ref<string[]>([])
+const questionChapterSuggestions = ref<string[]>([])
+const questionTagSuggestions = ref<string[]>([])
 const chunkCache = reactive<Record<number, KnowledgeChunk[]>>({})
 const chunkSummaryCache = reactive<Record<number, ChunkPreviewSummary>>({})
 const taskTotal = ref(0)
@@ -725,7 +731,7 @@ async function fetchDocumentById(documentId: number) {
 
 async function openChunkPreview(document: KnowledgeDoc) {
   if (document.status !== 'completed') {
-    ElMessage.info('资料尚未完成导入，当前没有可预览的切分结果')
+    toast('资料尚未完成导入，当前没有可预览的切分结果', 'info')
     return
   }
   previewDialogVisible.value = true
@@ -812,13 +818,11 @@ function mergeTagSuggestion(rawValue: string, suggestion: string) {
 async function fetchMetadataSuggestions(
   field: 'chapter' | 'section' | 'tag',
   queryString: string,
-  callback: (items: SuggestionItem[]) => void,
   subject?: string,
-) {
+): Promise<SuggestionItem[]> {
   const trimmedQuery = queryString.trim()
   if (!trimmedQuery) {
-    callback([])
-    return
+    return []
   }
 
   try {
@@ -830,16 +834,17 @@ async function fetchMetadataSuggestions(
         limit: 8,
       },
     })
-    callback(data.map((value) => ({ value })))
+    return data.map((value) => ({ value }))
   } catch (error) {
     console.error(error)
-    callback([])
+    return []
   }
 }
 
-function fetchUploadTagSuggestions(queryString: string, callback: (items: SuggestionItem[]) => void) {
+async function fetchUploadTagSuggestions(queryString: string) {
   uploadTagDraft.value = queryString
-  void fetchMetadataSuggestions('tag', currentTagFragment(queryString), callback, uploadForm.subject)
+  const items = await fetchMetadataSuggestions('tag', currentTagFragment(queryString), uploadForm.subject)
+  uploadTagSuggestions.value = items.map((item) => item.value)
 }
 
 async function loadUploadStructureOptions() {
@@ -875,27 +880,34 @@ async function loadUploadStructureOptions() {
   }
 }
 
-function fetchFilterChapterSuggestions(queryString: string, callback: (items: SuggestionItem[]) => void) {
-  void fetchMetadataSuggestions('chapter', queryString, callback, documentSubjectFilter.value === 'all' ? undefined : documentSubjectFilter.value)
+async function fetchFilterChapterSuggestions(queryString: string) {
+  documentChapterSuggestions.value = (await fetchMetadataSuggestions(
+    'chapter', queryString,
+    documentSubjectFilter.value === 'all' ? undefined : documentSubjectFilter.value,
+  )).map((item) => item.value)
 }
 
-function fetchFilterSectionSuggestions(queryString: string, callback: (items: SuggestionItem[]) => void) {
-  void fetchMetadataSuggestions('section', queryString, callback, documentSubjectFilter.value === 'all' ? undefined : documentSubjectFilter.value)
+async function fetchFilterSectionSuggestions(queryString: string) {
+  documentSectionSuggestions.value = (await fetchMetadataSuggestions(
+    'section', queryString,
+    documentSubjectFilter.value === 'all' ? undefined : documentSubjectFilter.value,
+  )).map((item) => item.value)
 }
 
-function fetchFilterTagSuggestions(queryString: string, callback: (items: SuggestionItem[]) => void) {
-  void fetchMetadataSuggestions('tag', queryString, callback, documentSubjectFilter.value === 'all' ? undefined : documentSubjectFilter.value)
+async function fetchFilterTagSuggestions(queryString: string) {
+  documentTagSuggestions.value = (await fetchMetadataSuggestions(
+    'tag', queryString,
+    documentSubjectFilter.value === 'all' ? undefined : documentSubjectFilter.value,
+  )).map((item) => item.value)
 }
 
 async function fetchQuestionMetadataSuggestions(
   field: 'chapter' | 'tag',
   queryString: string,
-  callback: (items: SuggestionItem[]) => void,
-) {
+): Promise<SuggestionItem[]> {
   const trimmedQuery = queryString.trim()
   if (!trimmedQuery) {
-    callback([])
-    return
+    return []
   }
 
   try {
@@ -911,19 +923,21 @@ async function fetchQuestionMetadataSuggestions(
         limit: 8,
       },
     })
-    callback(data.map((value) => ({ value })))
+    return data.map((value) => ({ value }))
   } catch (error) {
     console.error(error)
-    callback([])
+    return []
   }
 }
 
-function fetchQuestionChapterSuggestions(queryString: string, callback: (items: SuggestionItem[]) => void) {
-  void fetchQuestionMetadataSuggestions('chapter', queryString, callback)
+async function fetchQuestionChapterSuggestions(queryString: string) {
+  questionChapterSuggestions.value = (await fetchQuestionMetadataSuggestions('chapter', queryString))
+    .map((item) => item.value)
 }
 
-function fetchQuestionTagSuggestions(queryString: string, callback: (items: SuggestionItem[]) => void) {
-  void fetchQuestionMetadataSuggestions('tag', queryString, callback)
+async function fetchQuestionTagSuggestions(queryString: string) {
+  questionTagSuggestions.value = (await fetchQuestionMetadataSuggestions('tag', queryString))
+    .map((item) => item.value)
 }
 
 function applyUploadTagSuggestion(item: SuggestionItem) {
@@ -1111,7 +1125,7 @@ async function refreshData(silent = false) {
   } catch (error) {
     console.error(error)
     if (!silent) {
-      ElMessage.error('知识库数据加载失败')
+      toastError('知识库数据加载失败')
     }
   }
 }
@@ -1162,32 +1176,41 @@ async function uploadSingleFile(uploadFile: File) {
 
 function clearSelectedUploadFiles() {
   selectedUploadFiles.value = []
-  uploadRef.value?.clearFiles()
+  if (uploadFileInput.value) {
+    uploadFileInput.value.value = ''
+  }
 }
 
 function isDocxFileName(filename: string) {
   return filename.trim().toLowerCase().endsWith('.docx')
 }
 
-function handleUploadSelection(_file: UploadFile, fileList: UploadFiles) {
-  selectedUploadFiles.value = [...fileList]
+function handleUploadSelection(event: Event) {
+  const input = event.target as HTMLInputElement
+  const picked = Array.from(input.files ?? [])
+  const known = new Set(selectedUploadFiles.value.map((file) => `${file.name}:${file.size}`))
+  for (const file of picked) {
+    const key = `${file.name}:${file.size}`
+    if (!known.has(key)) {
+      selectedUploadFiles.value.push(file)
+      known.add(key)
+    }
+  }
 }
 
-function handleUploadRemove(_file: UploadFile, fileList: UploadFiles) {
-  selectedUploadFiles.value = [...fileList]
+function handleUploadRemove(index: number) {
+  selectedUploadFiles.value.splice(index, 1)
 }
 
 async function submitSelectedUploads() {
   const files = selectedUploadFiles.value
-    .map((item) => item.raw)
-    .filter((item): item is File => item instanceof File)
 
   if (!files.length) {
-    ElMessage.error('请先选择资料')
+    toastError('请先选择资料')
     return
   }
   if (questionResourceTypes.has(uploadForm.resource_type) && files.some((file) => !isDocxFileName(file.name))) {
-    ElMessage.error('习题例题和题库试卷仅支持 DOCX 文件')
+    toastError('习题例题和题库试卷仅支持 DOCX 文件')
     return
   }
 
@@ -1209,14 +1232,14 @@ async function submitSelectedUploads() {
       startPolling()
     }
     if (!failures.length) {
-      ElMessage.success(uploadedCount > 1 ? `已提交 ${uploadedCount} 个文件，系统将自动排队处理` : '上传成功，已进入导入队列')
+      toastSuccess(uploadedCount > 1 ? `已提交 ${uploadedCount} 个文件，系统将自动排队处理` : '上传成功，已进入导入队列')
       clearSelectedUploadFiles()
       return
     }
-    ElMessage.warning(`成功 ${uploadedCount} 个，失败 ${failures.length} 个`)
-    await ElMessageBox.alert(failureListHtml(failures), '上传失败列表', {
-      dangerouslyUseHTMLString: true,
-      confirmButtonText: '知道了',
+    toast(`成功 ${uploadedCount} 个，失败 ${failures.length} 个`, 'warning')
+    await infoDialog({
+      title: '上传失败列表',
+      message: failureListHtml(failures),
     })
   } finally {
     uploading.value = false
@@ -1227,16 +1250,16 @@ async function cancelTask(taskId: number) {
   try {
     await api.post(`/knowledge/tasks/${taskId}/cancel`)
     await refreshData(true)
-    ElMessage.success('已请求取消任务')
+    toastSuccess('已请求取消任务')
   } catch (error) {
     console.error(error)
-    ElMessage.error('取消失败')
+    toastError('取消失败')
   }
 }
 
 async function deleteTask(task: ImportTask) {
   if (isActiveStatus(task.status)) {
-    ElMessage.error('进行中的任务不能直接删除，请先取消')
+    toastError('进行中的任务不能直接删除，请先取消')
     return
   }
   const taskLabel = task.document_filename || `文档 #${task.document_id}`
@@ -1248,10 +1271,10 @@ async function deleteTask(task: ImportTask) {
   try {
     await api.delete(`/knowledge/tasks/${task.id}`)
     await refreshData(true)
-    ElMessage.success('任务记录已删除')
+    toastSuccess('任务记录已删除')
   } catch (error) {
     console.error(error)
-    ElMessage.error('删除任务失败')
+    toastError('删除任务失败')
   } finally {
     clearBusy(deletingTaskIds, task.id)
   }
@@ -1290,14 +1313,14 @@ async function saveDocumentMetadata() {
     })
     editDialogVisible.value = false
     await refreshData(true)
-    ElMessage.success(
+    toastSuccess(
       needsReingest
         ? '资料 metadata 已更新；资料类型变化不会自动重新切分，如需按新类型处理请删除后重新上传'
         : '资料 metadata 已更新',
     )
   } catch (error) {
     console.error(error)
-    ElMessage.error('保存 metadata 失败')
+    toastError('保存 metadata 失败')
   } finally {
     editSaving.value = false
   }
@@ -1305,7 +1328,7 @@ async function saveDocumentMetadata() {
 
 function openBatchDialog() {
   if (!selectedEditableDocumentIds.value.length) {
-    ElMessage.error('请先选择至少一份可编辑资料')
+    toastError('请先选择至少一份可编辑资料')
     return
   }
   resetBatchForm()
@@ -1314,7 +1337,7 @@ function openBatchDialog() {
 
 async function saveBatchMetadata() {
   if (!selectedEditableDocumentIds.value.length) {
-    ElMessage.error('没有可批量编辑的资料')
+    toastError('没有可批量编辑的资料')
     return
   }
 
@@ -1352,7 +1375,7 @@ async function saveBatchMetadata() {
   }
 
   if (!fieldCount) {
-    ElMessage.error('请至少勾选一个要批量更新的字段')
+    toastError('请至少勾选一个要批量更新的字段')
     return
   }
 
@@ -1361,14 +1384,14 @@ async function saveBatchMetadata() {
     await api.put('/knowledge/documents/bulk', payload)
     batchDialogVisible.value = false
     await refreshData(true)
-    ElMessage.success(
+    toastSuccess(
       needsReingest
         ? `已批量更新 ${selectedCount} 份资料；资料类型变化不会自动重新切分，如需按新类型处理请删除后重新上传`
         : `已批量更新 ${selectedCount} 份资料`,
     )
   } catch (error) {
     console.error(error)
-    ElMessage.error('批量更新失败')
+    toastError('批量更新失败')
   } finally {
     batchSaving.value = false
   }
@@ -1400,7 +1423,7 @@ async function deleteDocuments(documentIds: number[]) {
 
 async function reingestDocument(document: KnowledgeDoc) {
   if (documentHasActiveTask(document.id)) {
-    ElMessage.error('资料仍在导入中，请稍后再试')
+    toastError('资料仍在导入中，请稍后再试')
     return
   }
   if (!window.confirm(`确认基于原文件重新切片“${document.filename}”？现有切片会在新任务写入时被替换。`)) {
@@ -1413,10 +1436,10 @@ async function reingestDocument(document: KnowledgeDoc) {
     latestTask.value = response.data
     await refreshData(true)
     startPolling()
-    ElMessage.success('已创建重新切片任务')
+    toastSuccess('已创建重新切片任务')
   } catch (error) {
     console.error(error)
-    ElMessage.error(extractApiErrorDetail(error) || '重新切片失败')
+    toastError(extractApiErrorDetail(error) || '重新切片失败')
   } finally {
     clearBusy(reingestingDocumentIds, document.id)
   }
@@ -1424,7 +1447,7 @@ async function reingestDocument(document: KnowledgeDoc) {
 
 async function deleteDocument(document: KnowledgeDoc) {
   if (documentHasActiveTask(document.id)) {
-    ElMessage.error('资料仍在导入中，请先取消任务')
+    toastError('资料仍在导入中，请先取消任务')
     return
   }
   if (!window.confirm(`确认删除资料“${document.filename}”？这会同时删除原文件、索引片段和关联任务记录。`)) {
@@ -1433,15 +1456,15 @@ async function deleteDocument(document: KnowledgeDoc) {
 
   const { deletedCount, failures } = await deleteDocuments([document.id])
   if (deletedCount) {
-    ElMessage.success('资料已删除')
+    toastSuccess('资料已删除')
     return
   }
-  ElMessage.error(failures[0] || '删除资料失败')
+  toastError(failures[0] || '删除资料失败')
 }
 
 async function deleteSelectedDocuments() {
   if (!selectedEditableDocumentIds.value.length) {
-    ElMessage.error('请先选择至少一份可删除资料')
+    toastError('请先选择至少一份可删除资料')
     return
   }
 
@@ -1452,14 +1475,14 @@ async function deleteSelectedDocuments() {
 
   const { deletedCount, failures } = await deleteDocuments(documentIds)
   if (!failures.length) {
-    ElMessage.success(`已批量删除 ${deletedCount} 份资料`)
+    toastSuccess(`已批量删除 ${deletedCount} 份资料`)
     return
   }
   if (deletedCount) {
-    ElMessage.warning(`已删除 ${deletedCount} 份，失败 ${failures.length} 份`)
+    toast(`已删除 ${deletedCount} 份，失败 ${failures.length} 份`, 'warning')
     return
   }
-  ElMessage.error(failures[0] || '批量删除失败')
+  toastError(failures[0] || '批量删除失败')
 }
 
 function openQuestionEditDialog(question: KnowledgeQuestion) {
@@ -1491,10 +1514,10 @@ async function saveQuestionMetadata() {
     delete chunkSummaryCache[updatedQuestion.document_id]
     questionEditDialogVisible.value = false
     await loadQuestions()
-    ElMessage.success('题目 metadata 已更新')
+    toastSuccess('题目 metadata 已更新')
   } catch (error) {
     console.error(error)
-    ElMessage.error('保存题目 metadata 失败')
+    toastError('保存题目 metadata 失败')
   } finally {
     questionEditSaving.value = false
   }
@@ -1516,10 +1539,10 @@ async function toggleQuestionDisabled(question: KnowledgeQuestion) {
     delete chunkCache[updatedQuestion.document_id]
     delete chunkSummaryCache[updatedQuestion.document_id]
     await loadQuestions()
-    ElMessage.success(question.is_disabled ? '题目已恢复' : '题目已停用')
+    toastSuccess(question.is_disabled ? '题目已恢复' : '题目已停用')
   } catch (error) {
     console.error(error)
-    ElMessage.error(question.is_disabled ? '恢复题目失败' : '停用题目失败')
+    toastError(question.is_disabled ? '恢复题目失败' : '停用题目失败')
   } finally {
     clearBusy(questionActionIds, question.id)
   }
@@ -1561,14 +1584,14 @@ watch(taskStatusFilter, () => {
   }
   void Promise.all([loadLatestTask(), loadTasks()]).catch((error) => {
     console.error(error)
-    ElMessage.error('任务列表加载失败')
+    toastError('任务列表加载失败')
   })
 })
 
 watch(taskPage, () => {
   void Promise.all([loadLatestTask(), loadTasks()]).catch((error) => {
     console.error(error)
-    ElMessage.error('任务列表加载失败')
+    toastError('任务列表加载失败')
   })
 })
 
@@ -1596,7 +1619,7 @@ watch(
       })
       .catch((error) => {
         console.error(error)
-        ElMessage.error('资料列表加载失败')
+        toastError('资料列表加载失败')
       })
   },
 )
@@ -1609,7 +1632,7 @@ watch(documentPage, () => {
     })
     .catch((error) => {
       console.error(error)
-      ElMessage.error('资料列表加载失败')
+      toastError('资料列表加载失败')
     })
 })
 
@@ -1630,7 +1653,7 @@ watch(
     }
     void loadQuestions().catch((error) => {
       console.error(error)
-      ElMessage.error('题目总表加载失败')
+      toastError('题目总表加载失败')
     })
   },
 )
@@ -1638,7 +1661,7 @@ watch(
 watch(questionPage, () => {
   void loadQuestions().catch((error) => {
     console.error(error)
-    ElMessage.error('题目总表加载失败')
+    toastError('题目总表加载失败')
   })
 })
 
@@ -1666,72 +1689,64 @@ onBeforeUnmount(() => {
         <button class="ghost-button" @click="refreshData()">刷新</button>
       </div>
       <div class="knowledge-meta-grid">
-        <el-select v-model="uploadForm.subject" placeholder="选择学科">
-          <el-option v-for="item in subjectOptions" :key="item" :label="item" :value="item" />
-        </el-select>
-        <el-select v-model="uploadForm.resource_type" placeholder="资料类型" @change="sanitizeUploadMetadata">
-          <el-option v-for="item in resourceTypeOptions" :key="item.value" :label="item.label" :value="item.value" />
-        </el-select>
-        <el-select v-model="uploadForm.grade" placeholder="适用年级">
-          <el-option v-for="item in gradeOptions" :key="item.label" :label="item.label" :value="item.value" />
-        </el-select>
-        <el-select
-          v-if="uploadSupportsDifficulty"
-          v-model="uploadForm.difficulty"
-          clearable
-          placeholder="题目难度"
-        >
-          <el-option v-for="item in difficultyOptions" :key="item.value" :label="item.label" :value="item.value" />
-        </el-select>
-        <el-select
-          v-if="uploadSupportsChapter"
-          v-model="uploadForm.chapter"
-          clearable
-          filterable
-          :loading="uploadStructureLoading"
-          placeholder="选择章节"
-        >
-          <el-option v-for="item in uploadChapterOptions" :key="item" :label="item" :value="item" />
-        </el-select>
-        <el-select
-          v-if="uploadSupportsChapter"
-          v-model="uploadForm.section"
-          clearable
-          filterable
-          :loading="uploadStructureLoading"
-          :disabled="!uploadForm.chapter || !uploadSectionOptions.length"
-          placeholder="选择小节"
-        >
-          <el-option v-for="item in uploadSectionOptions" :key="item" :label="item" :value="item" />
-        </el-select>
-        <el-autocomplete
+        <select v-model="uploadForm.subject" class="toolbar-field toolbar-field--input" aria-label="选择学科">
+          <option v-for="item in subjectOptions" :key="item" :value="item">{{ item }}</option>
+        </select>
+        <select v-model="uploadForm.resource_type" class="toolbar-field toolbar-field--input" aria-label="资料类型" @change="sanitizeUploadMetadata">
+          <option v-for="item in resourceTypeOptions" :key="item.value" :value="item.value">{{ item.label }}</option>
+        </select>
+        <select v-model="uploadForm.grade" class="toolbar-field toolbar-field--input" aria-label="适用年级">
+          <option v-for="item in gradeOptions" :key="item.label" :value="item.value">{{ item.label }}</option>
+        </select>
+        <select v-model="uploadForm.difficulty" class="toolbar-field toolbar-field--input" v-if="uploadSupportsDifficulty" aria-label="题目难度">
+          <option v-for="item in difficultyOptions" :key="item.value" :value="item.value">{{ item.label }}</option>
+          <option value="">不限难度</option>
+        </select>
+        <select v-model="uploadForm.chapter" class="toolbar-field toolbar-field--input" v-if="uploadSupportsChapter" aria-label="选择章节">
+          <option v-for="item in uploadChapterOptions" :key="item" :value="item">{{ item }}</option>
+          <option value="">不选章节</option>
+        </select>
+        <select v-model="uploadForm.section" class="toolbar-field toolbar-field--input" v-if="uploadSupportsChapter" :disabled="!uploadForm.chapter || !uploadSectionOptions.length" aria-label="选择小节">
+          <option v-for="item in uploadSectionOptions" :key="item" :value="item">{{ item }}</option>
+          <option value="">不选小节</option>
+        </select>
+        <input
           v-model="uploadForm.tags"
-          :fetch-suggestions="fetchUploadTagSuggestions"
-          :trigger-on-focus="false"
-          class="knowledge-meta-grid__wide"
-          @select="applyUploadTagSuggestion"
+          class="knowledge-meta-grid__wide toolbar-field--input"
+          list="datalist-uploadForm-tags"
           placeholder="标签，多个标签用逗号分隔"
+          aria-label="标签，多个标签用逗号分隔"
+          @input="fetchUploadTagSuggestions($event.target.value)"
         />
+        <datalist id="datalist-uploadForm-tags">
+          <option v-for="s in uploadTagSuggestions" :key="s" :value="s" />
+        </datalist>
       </div>
       <div class="toolbar toolbar-wrap toolbar-end">
-        <el-upload
-          ref="uploadRef"
-          v-model:file-list="selectedUploadFiles"
-          :show-file-list="true"
-          :auto-upload="false"
-          multiple
-          :accept="uploadAccept"
-          :on-change="handleUploadSelection"
-          :on-remove="handleUploadRemove"
-        >
-          <button class="ghost-button" type="button" :disabled="uploading">
+        <span class="upload-picker">
+          <input
+            ref="uploadFileInput"
+            class="upload-picker__input"
+            type="file"
+            multiple
+            :accept="uploadAccept"
+            aria-label="选择要上传的资料文件"
+            @change="handleUploadSelection"
+          />
+          <button class="ghost-button" type="button" :disabled="uploading" @click="uploadFileInput?.click()">
             {{ uploading ? '选择中...' : '选择资料' }}
           </button>
-        </el-upload>
+        </span>
         <button class="primary-button" type="button" :disabled="uploading || !selectedUploadFiles.length" @click="submitSelectedUploads">
           {{ uploading ? '上传中...' : `上传已选资料${selectedUploadFiles.length ? `（${selectedUploadFiles.length}）` : ''}` }}
         </button>
       </div>
+      <ul v-if="selectedUploadFiles.length" class="upload-selected-list" aria-label="已选择的资料">
+        <li v-for="(file, index) in selectedUploadFiles" :key="`${file.name}:${file.size}:${index}`">
+          <span>{{ file.name }}（{{ Math.max(1, Math.round(file.size / 1024)) }} KB）</span>
+          <button type="button" class="ghost-button" :disabled="uploading" :aria-label="`移除 ${file.name}`" @click="handleUploadRemove(index)">移除</button>
+        </li>
+      </ul>
       <div class="meta-text-group">
         <span class="meta-text">任务总数 {{ taskSummary.total }}</span>
         <span class="meta-text">进行中 {{ taskSummary.active }}</span>
@@ -1744,7 +1759,7 @@ onBeforeUnmount(() => {
           <strong>最新任务</strong>
           <span>{{ latestTask.document_filename || `文档 #${latestTask.document_id}` }}</span>
         </div>
-        <el-progress :percentage="latestTask.progress" :status="progressStatus(latestTask.status)" />
+        <progress class="upload-progress" :value="latestTask.progress" max="100" aria-label="导入进度"></progress>
         <p>{{ taskStatusDisplay(latestTask) }}</p>
         <div v-if="latestTaskChunkSummary" class="meta-text-group">
           <span class="meta-text">{{ latestTaskChunkSummary.splitMode }}</span>
@@ -1801,9 +1816,10 @@ onBeforeUnmount(() => {
           <h2>导入任务列表</h2>
         </div>
         <div class="toolbar toolbar-wrap toolbar-end">
-          <el-select v-model="taskStatusFilter" class="toolbar-field" placeholder="筛选任务状态">
-            <el-option v-for="item in statusOptions" :key="item.value" :label="item.label" :value="item.value" />
-          </el-select>
+          <select v-model="taskStatusFilter" class="toolbar-field toolbar-field--input" aria-label="筛选任务状态">
+            <option value="all">全部状态</option>
+            <option v-for="item in statusOptions" :key="item.value" :value="item.value">{{ item.label }}</option>
+          </select>
         </div>
       </div>
       <div class="table-like">
@@ -1815,7 +1831,7 @@ onBeforeUnmount(() => {
             <span>更新时间 {{ formatDateTime(item.updated_at) }}</span>
           </div>
           <div class="task-side task-side--stack">
-            <el-progress :percentage="item.progress" :stroke-width="10" :status="progressStatus(item.status)" />
+            <progress class="upload-progress upload-progress--row" :value="item.progress" max="100" aria-label="导入进度"></progress>
             <div class="row-actions">
               <button
                 v-if="isActiveStatus(item.status)"
@@ -1848,14 +1864,13 @@ onBeforeUnmount(() => {
         </article>
         <p v-if="!tasks.length" class="panel-subcopy">暂无匹配的任务记录。</p>
       </div>
-      <el-pagination
+      <van-pagination
         v-if="taskTotal > TASKS_PAGE_SIZE"
         v-model:current-page="taskPage"
         class="table-pagination"
-        background
-        layout="total, prev, pager, next"
-        :page-size="TASKS_PAGE_SIZE"
-        :total="taskTotal"
+        :total-items="taskTotal"
+        :items-per-page="TASKS_PAGE_SIZE"
+        force-ellipses
       />
     </section>
 
@@ -1866,54 +1881,63 @@ onBeforeUnmount(() => {
           <h2>已上传资料管理</h2>
         </div>
         <div class="toolbar toolbar-wrap toolbar-end">
-          <el-select v-model="documentSubjectFilter" class="toolbar-field" placeholder="筛选学科">
-            <el-option label="全部学科" value="all" />
-            <el-option v-for="item in subjectOptions" :key="item" :label="item" :value="item" />
-          </el-select>
-          <el-select v-model="documentStatusFilter" class="toolbar-field" placeholder="筛选状态">
-            <el-option v-for="item in statusOptions" :key="item.value" :label="item.label" :value="item.value" />
-          </el-select>
-          <el-select v-model="documentResourceTypeFilter" class="toolbar-field" placeholder="筛选资料类型">
-            <el-option label="全部类型" value="all" />
-            <el-option v-for="item in resourceTypeOptions" :key="item.value" :label="item.label" :value="item.value" />
-          </el-select>
-          <el-select v-model="documentGradeFilter" class="toolbar-field" placeholder="筛选年级">
-            <el-option label="全部年级" value="all" />
-            <el-option v-for="item in gradeOptions.slice(1)" :key="item.label" :label="item.label" :value="item.value" />
-          </el-select>
-          <el-select v-model="documentDifficultyFilter" class="toolbar-field" placeholder="筛选难度">
-            <el-option label="全部难度" value="all" />
-            <el-option v-for="item in difficultyOptions" :key="item.value" :label="item.label" :value="item.value" />
-          </el-select>
-          <el-autocomplete
+          <select v-model="documentSubjectFilter" class="toolbar-field toolbar-field--input" aria-label="筛选学科">
+            <option value="all">全部学科</option>
+            <option v-for="item in subjectOptions" :key="item" :value="item">{{ item }}</option>
+          </select>
+          <select v-model="documentStatusFilter" class="toolbar-field toolbar-field--input" aria-label="筛选状态">
+            <option v-for="item in statusOptions" :key="item.value" :value="item.value">{{ item.label }}</option>
+          </select>
+          <select v-model="documentResourceTypeFilter" class="toolbar-field toolbar-field--input" aria-label="筛选资料类型">
+            <option value="all">全部类型</option>
+            <option v-for="item in resourceTypeOptions" :key="item.value" :value="item.value">{{ item.label }}</option>
+          </select>
+          <select v-model="documentGradeFilter" class="toolbar-field toolbar-field--input" aria-label="筛选年级">
+            <option value="all">全部年级</option>
+            <option v-for="item in gradeOptions.slice(1)" :key="item.label" :value="item.value">{{ item.label }}</option>
+          </select>
+          <select v-model="documentDifficultyFilter" class="toolbar-field toolbar-field--input" aria-label="筛选难度">
+            <option value="all">全部难度</option>
+            <option v-for="item in difficultyOptions" :key="item.value" :value="item.value">{{ item.label }}</option>
+          </select>
+          <input
             v-model="documentChapterFilter"
-            :fetch-suggestions="fetchFilterChapterSuggestions"
-            :trigger-on-focus="false"
-            clearable
-            class="toolbar-field"
+            class="toolbar-field toolbar-field--input"
+            list="datalist-documentChapterFilter"
             placeholder="筛选章节"
+            aria-label="筛选章节"
+            @input="fetchFilterChapterSuggestions($event.target.value)"
           />
-          <el-autocomplete
+          <datalist id="datalist-documentChapterFilter">
+            <option v-for="s in documentChapterSuggestions" :key="s" :value="s" />
+          </datalist>
+          <input
             v-model="documentSectionFilter"
-            :fetch-suggestions="fetchFilterSectionSuggestions"
-            :trigger-on-focus="false"
-            clearable
-            class="toolbar-field"
+            class="toolbar-field toolbar-field--input"
+            list="datalist-documentSectionFilter"
             placeholder="筛选小节"
+            aria-label="筛选小节"
+            @input="fetchFilterSectionSuggestions($event.target.value)"
           />
-          <el-autocomplete
+          <datalist id="datalist-documentSectionFilter">
+            <option v-for="s in documentSectionSuggestions" :key="s" :value="s" />
+          </datalist>
+          <input
             v-model="documentTagFilter"
-            :fetch-suggestions="fetchFilterTagSuggestions"
-            :trigger-on-focus="false"
-            clearable
-            class="toolbar-field"
+            class="toolbar-field toolbar-field--input"
+            list="datalist-documentTagFilter"
             placeholder="筛选标签"
+            aria-label="筛选标签"
+            @input="fetchFilterTagSuggestions($event.target.value)"
           />
-          <el-input
+          <datalist id="datalist-documentTagFilter">
+            <option v-for="s in documentTagSuggestions" :key="s" :value="s" />
+          </datalist>
+          <input
             v-model="documentKeyword"
-            clearable
-            class="toolbar-field toolbar-field--wide"
+            class="toolbar-field toolbar-field--input toolbar-field--wide"
             placeholder="按文件名、章节、小节、标签搜索"
+            aria-label="按文件名、章节、小节、标签搜索"
           />
         </div>
       </div>
@@ -2039,14 +2063,13 @@ onBeforeUnmount(() => {
         </article>
         <p v-if="!documents.length" class="panel-subcopy">暂无匹配的资料记录。</p>
       </div>
-      <el-pagination
+      <van-pagination
         v-if="documentTotal > DOCUMENTS_PAGE_SIZE"
         v-model:current-page="documentPage"
         class="table-pagination"
-        background
-        layout="total, prev, pager, next"
-        :page-size="DOCUMENTS_PAGE_SIZE"
-        :total="documentTotal"
+        :total-items="documentTotal"
+        :items-per-page="DOCUMENTS_PAGE_SIZE"
+        force-ellipses
       />
     </section>
 
@@ -2057,49 +2080,48 @@ onBeforeUnmount(() => {
           <h2>题目总表</h2>
         </div>
         <div class="toolbar toolbar-wrap toolbar-end">
-          <el-select v-model="questionSubjectFilter" class="toolbar-field" placeholder="筛选学科">
-            <el-option label="全部学科" value="all" />
-            <el-option v-for="item in subjectOptions" :key="item" :label="item" :value="item" />
-          </el-select>
-          <el-select v-model="questionResourceTypeFilter" class="toolbar-field" placeholder="筛选题库类型">
-            <el-option label="全部题库类型" value="all" />
-            <el-option
-              v-for="item in questionFilterResourceOptions"
-              :key="item.value"
-              :label="item.label"
-              :value="item.value"
-            />
-          </el-select>
-          <el-select v-model="questionDifficultyFilter" class="toolbar-field" placeholder="筛选难度">
-            <el-option label="全部难度" value="all" />
-            <el-option v-for="item in difficultyOptions" :key="item.value" :label="item.label" :value="item.value" />
-          </el-select>
-          <el-select v-model="questionDisabledFilter" class="toolbar-field" placeholder="筛选状态">
-            <el-option label="全部状态" value="all" />
-            <el-option label="已启用" value="enabled" />
-            <el-option label="已停用" value="disabled" />
-          </el-select>
-          <el-autocomplete
+          <select v-model="questionSubjectFilter" class="toolbar-field toolbar-field--input" aria-label="筛选学科">
+            <option value="all">全部学科</option>
+            <option v-for="item in subjectOptions" :key="item" :value="item">{{ item }}</option>
+          </select>
+          <select v-model="questionResourceTypeFilter" class="toolbar-field toolbar-field--input" aria-label="筛选题库类型">
+            <option value="all">全部题库类型</option>
+            <option v-for="item in resourceTypeOptions" :key="item.value" :value="item.value">{{ item.label }}</option>
+          </select>
+          <select v-model="questionDifficultyFilter" class="toolbar-field toolbar-field--input" aria-label="筛选难度">
+            <option value="all">全部难度</option>
+            <option v-for="item in difficultyOptions" :key="item.value" :value="item.value">{{ item.label }}</option>
+          </select>
+          <select v-model="questionDisabledFilter" class="toolbar-field toolbar-field--input" aria-label="筛选状态">
+            <option value="all">全部状态</option>
+            <option value="enabled">已启用</option>
+            <option value="disabled">已停用</option>
+          </select>
+          <input
             v-model="questionChapterFilter"
-            :fetch-suggestions="fetchQuestionChapterSuggestions"
-            :trigger-on-focus="false"
-            clearable
-            class="toolbar-field"
+            class="toolbar-field toolbar-field--input"
+            list="datalist-questionChapterFilter"
             placeholder="筛选章节"
+            aria-label="筛选章节"
           />
-          <el-autocomplete
+          <datalist id="datalist-questionChapterFilter">
+            <option v-for="s in questionChapterSuggestions" :key="s" :value="s" />
+          </datalist>
+          <input
             v-model="questionTagFilter"
-            :fetch-suggestions="fetchQuestionTagSuggestions"
-            :trigger-on-focus="false"
-            clearable
-            class="toolbar-field"
+            class="toolbar-field toolbar-field--input"
+            list="datalist-questionTagFilter"
             placeholder="筛选标签"
+            aria-label="筛选标签"
           />
-          <el-input
+          <datalist id="datalist-questionTagFilter">
+            <option v-for="s in questionTagSuggestions" :key="s" :value="s" />
+          </datalist>
+          <input
             v-model="questionKeyword"
-            clearable
-            class="toolbar-field toolbar-field--wide"
+            class="toolbar-field toolbar-field--input toolbar-field--wide"
             placeholder="按题号、题干搜索"
+            aria-label="按题号、题干搜索"
           />
         </div>
       </div>
@@ -2152,18 +2174,17 @@ onBeforeUnmount(() => {
         </article>
         <p v-if="!questions.length" class="panel-subcopy">暂无匹配的题目记录。</p>
       </div>
-      <el-pagination
+      <van-pagination
         v-if="questionTotal > QUESTIONS_PAGE_SIZE"
         v-model:current-page="questionPage"
         class="table-pagination"
-        background
-        layout="total, prev, pager, next"
-        :page-size="QUESTIONS_PAGE_SIZE"
-        :total="questionTotal"
+        :total-items="questionTotal"
+        :items-per-page="QUESTIONS_PAGE_SIZE"
+        force-ellipses
       />
     </section>
 
-    <el-dialog v-model="batchDialogVisible" title="批量编辑资料 metadata" width="760px">
+    <van-dialog :show="batchDialogVisible" title="批量编辑资料 metadata" class="wide-dialog" :show-confirm-button="false" :show-cancel-button="false" :teleport="undefined" @update:show="batchDialogVisible = $event">
       <p class="panel-subcopy">
         将对已选中的 {{ selectedEditableDocumentCount }} 份资料生效。未勾选的字段保持不变；勾选后留空表示清空。
       </p>
@@ -2176,150 +2197,144 @@ onBeforeUnmount(() => {
       <div class="batch-edit-grid">
         <label class="batch-edit-field">
           <span class="batch-edit-toggle"><input v-model="batchForm.apply_resource_type" type="checkbox"> 更新资料类型</span>
-          <el-select
-            v-model="batchForm.resource_type"
-            placeholder="资料类型"
-            :disabled="!batchForm.apply_resource_type"
-            @change="sanitizeBatchMetadata"
-          >
-            <el-option v-for="item in resourceTypeOptions" :key="item.value" :label="item.label" :value="item.value" />
-          </el-select>
+          <select v-model="batchForm.resource_type" class="toolbar-field toolbar-field--input" :disabled="!batchForm.apply_resource_type" @change="sanitizeBatchMetadata" aria-label="资料类型">
+            <option v-for="item in resourceTypeOptions" :key="item.value" :value="item.value">{{ item.label }}</option>
+          </select>
         </label>
         <label class="batch-edit-field">
           <span class="batch-edit-toggle"><input v-model="batchForm.apply_grade" type="checkbox"> 更新年级</span>
-          <el-select v-model="batchForm.grade" placeholder="适用年级" :disabled="!batchForm.apply_grade">
-            <el-option v-for="item in gradeOptions" :key="item.label" :label="item.label" :value="item.value" />
-          </el-select>
+          <select v-model="batchForm.grade" class="toolbar-field toolbar-field--input" :disabled="!batchForm.apply_grade" aria-label="适用年级">
+            <option v-for="item in gradeOptions" :key="item.label" :value="item.value">{{ item.label }}</option>
+          </select>
         </label>
         <label class="batch-edit-field">
           <span class="batch-edit-toggle"><input v-model="batchForm.apply_chapter" type="checkbox"> 更新章节</span>
-          <el-input
+          <input
             v-model="batchForm.chapter"
+            class="toolbar-field toolbar-field--input"
             placeholder="留空可清空章节"
+            aria-label="更新章节"
             :disabled="!batchForm.apply_chapter || (batchForm.apply_resource_type && !batchResourceTypeSupportsChapter)"
           />
         </label>
         <label class="batch-edit-field">
           <span class="batch-edit-toggle"><input v-model="batchForm.apply_section" type="checkbox"> 更新小节</span>
-          <el-input
+          <input
             v-model="batchForm.section"
+            class="toolbar-field toolbar-field--input"
             placeholder="留空可清空小节"
+            aria-label="更新小节"
             :disabled="!batchForm.apply_section || (batchForm.apply_resource_type && !batchResourceTypeSupportsChapter)"
           />
         </label>
         <label class="batch-edit-field">
           <span class="batch-edit-toggle"><input v-model="batchForm.apply_difficulty" type="checkbox"> 更新难度</span>
-          <el-select
-            v-model="batchForm.difficulty"
-            clearable
-            placeholder="题目难度"
-            :disabled="!batchForm.apply_difficulty || (batchForm.apply_resource_type && !batchResourceTypeSupportsDifficulty)"
-          >
-            <el-option v-for="item in difficultyOptions" :key="item.value" :label="item.label" :value="item.value" />
-          </el-select>
+          <select v-model="batchForm.difficulty" class="toolbar-field toolbar-field--input" :disabled="!batchForm.apply_difficulty || (batchForm.apply_resource_type && !batchResourceTypeSupportsDifficulty)" aria-label="题目难度">
+            <option v-for="item in difficultyOptions" :key="item.value" :value="item.value">{{ item.label }}</option>
+            <option value="">不限难度</option>
+          </select>
         </label>
         <label class="batch-edit-field batch-edit-field--wide">
           <span class="batch-edit-toggle"><input v-model="batchForm.apply_tags" type="checkbox"> 更新标签</span>
-          <el-input
+          <input
             v-model="batchForm.tags"
+            class="toolbar-field toolbar-field--input"
             placeholder="多个标签用逗号分隔；留空可清空全部标签"
+            aria-label="更新标签"
             :disabled="!batchForm.apply_tags"
           />
         </label>
       </div>
-      <template #footer>
-        <div class="row-actions">
-          <button class="ghost-button" @click="batchDialogVisible = false">取消</button>
-          <button class="primary-button" :disabled="batchSaving" @click="saveBatchMetadata">
-            {{ batchSaving ? '保存中...' : '批量保存 metadata' }}
-          </button>
-        </div>
-      </template>
-    </el-dialog>
+      <div class="row-actions dialog-actions">
+        <button class="ghost-button" @click="batchDialogVisible = false">取消</button>
+        <button class="primary-button" :disabled="batchSaving" @click="saveBatchMetadata">
+          {{ batchSaving ? '保存中...' : '批量保存 metadata' }}
+        </button>
+      </div>
+    </van-dialog>
 
-    <el-dialog v-model="editDialogVisible" title="编辑资料 metadata" width="720px">
+    <van-dialog :show="editDialogVisible" title="编辑资料 metadata" class="wide-dialog" :show-confirm-button="false" :show-cancel-button="false" :teleport="undefined" @update:show="editDialogVisible = $event">
       <div v-if="editNeedsReingest" class="warning-banner">
         你正在修改资料类型。注意：保存后只会更新 metadata，不会自动重新切分内容；如需按新类型处理，请删除后重新上传。
       </div>
       <div class="knowledge-meta-grid">
-        <el-select v-model="editForm.resource_type" placeholder="资料类型" @change="sanitizeEditMetadata">
-          <el-option v-for="item in resourceTypeOptions" :key="item.value" :label="item.label" :value="item.value" />
-        </el-select>
-        <el-select v-model="editForm.grade" placeholder="适用年级">
-          <el-option v-for="item in gradeOptions" :key="item.label" :label="item.label" :value="item.value" />
-        </el-select>
-        <el-select
-          v-if="editSupportsDifficulty"
-          v-model="editForm.difficulty"
-          clearable
-          placeholder="题目难度"
-        >
-          <el-option v-for="item in difficultyOptions" :key="item.value" :label="item.label" :value="item.value" />
-        </el-select>
-        <el-input
+        <select v-model="editForm.resource_type" class="toolbar-field toolbar-field--input" aria-label="资料类型" @change="sanitizeEditMetadata">
+          <option v-for="item in resourceTypeOptions" :key="item.value" :value="item.value">{{ item.label }}</option>
+        </select>
+        <select v-model="editForm.grade" class="toolbar-field toolbar-field--input" aria-label="适用年级">
+          <option v-for="item in gradeOptions" :key="item.label" :value="item.value">{{ item.label }}</option>
+        </select>
+        <select v-model="editForm.difficulty" class="toolbar-field toolbar-field--input" v-if="editSupportsDifficulty" aria-label="题目难度">
+          <option v-for="item in difficultyOptions" :key="item.value" :value="item.value">{{ item.label }}</option>
+          <option value="">不限难度</option>
+        </select>
+        <input
           v-if="editSupportsChapter"
           v-model="editForm.chapter"
+          class="toolbar-field toolbar-field--input"
           placeholder="章节，例如：第二章 机械运动"
+          aria-label="章节"
         />
-        <el-input
+        <input
           v-if="editSupportsChapter"
           v-model="editForm.section"
+          class="toolbar-field toolbar-field--input"
           placeholder="小节，例如：2.1 匀变速直线运动"
+          aria-label="小节"
         />
-        <el-input
+        <input
           v-model="editForm.tags"
-          class="knowledge-meta-grid__wide"
+          class="knowledge-meta-grid__wide toolbar-field--input"
           placeholder="标签，多个标签用逗号分隔"
+          aria-label="标签"
         />
       </div>
-      <template #footer>
-        <div class="row-actions">
-          <button class="ghost-button" @click="editDialogVisible = false">取消</button>
-          <button class="primary-button" :disabled="editSaving" @click="saveDocumentMetadata">
-            {{ editSaving ? '保存中...' : '保存 metadata' }}
-          </button>
-        </div>
-      </template>
-    </el-dialog>
+      <div class="row-actions dialog-actions">
+        <button class="ghost-button" @click="editDialogVisible = false">取消</button>
+        <button class="primary-button" :disabled="editSaving" @click="saveDocumentMetadata">
+          {{ editSaving ? '保存中...' : '保存 metadata' }}
+        </button>
+      </div>
+    </van-dialog>
 
-    <el-dialog v-model="questionEditDialogVisible" title="编辑题目 metadata" width="720px">
+    <van-dialog :show="questionEditDialogVisible" title="编辑题目 metadata" class="wide-dialog" :show-confirm-button="false" :show-cancel-button="false" :teleport="undefined" @update:show="questionEditDialogVisible = $event">
       <div v-if="editingQuestion" class="panel-subcopy">
         {{ editingQuestion.question_number ? `第${editingQuestion.question_number}题` : `题目 #${editingQuestion.id}` }}
         · {{ editingQuestion.document_filename || `资料 #${editingQuestion.document_id}` }}
       </div>
       <div class="knowledge-meta-grid">
-        <el-select
-          v-model="questionEditForm.difficulty"
-          clearable
-          placeholder="题目难度"
-        >
-          <el-option v-for="item in difficultyOptions" :key="item.value" :label="item.label" :value="item.value" />
-        </el-select>
-        <el-input
+        <select v-model="questionEditForm.difficulty" class="toolbar-field toolbar-field--input" aria-label="题目难度">
+          <option v-for="item in difficultyOptions" :key="item.value" :value="item.value">{{ item.label }}</option>
+          <option value="">不限难度</option>
+        </select>
+        <input
           v-model="questionEditForm.chapter"
+          class="toolbar-field toolbar-field--input"
           placeholder="章节，例如：第二章 机械运动"
+          aria-label="章节"
         />
-        <el-input
+        <input
           v-model="questionEditForm.section"
+          class="toolbar-field toolbar-field--input"
           placeholder="小节，例如：2.1 匀变速直线运动"
+          aria-label="小节"
         />
-        <el-input
+        <input
           v-model="questionEditForm.tags"
-          class="knowledge-meta-grid__wide"
+          class="knowledge-meta-grid__wide toolbar-field--input"
           placeholder="标签，多个标签用逗号分隔"
+          aria-label="标签"
         />
       </div>
-      <template #footer>
-        <div class="row-actions">
-          <button class="ghost-button" @click="questionEditDialogVisible = false">取消</button>
-          <button class="primary-button" :disabled="questionEditSaving" @click="saveQuestionMetadata">
-            {{ questionEditSaving ? '保存中...' : '保存 metadata' }}
-          </button>
-        </div>
-      </template>
-    </el-dialog>
+      <div class="row-actions dialog-actions">
+        <button class="ghost-button" @click="questionEditDialogVisible = false">取消</button>
+        <button class="primary-button" :disabled="questionEditSaving" @click="saveQuestionMetadata">
+          {{ questionEditSaving ? '保存中...' : '保存 metadata' }}
+        </button>
+      </div>
+    </van-dialog>
 
-    <el-dialog v-model="previewDialogVisible" title="切分结果预览" width="1120px">
+    <van-dialog :show="previewDialogVisible" title="切分结果预览" class="wide-dialog preview-dialog-wrap" :show-confirm-button="false" :show-cancel-button="false" :teleport="undefined" @update:show="previewDialogVisible = $event">
       <div v-if="previewDocument" class="preview-dialog">
         <div class="preview-summary">
           <div class="task-card-head">
@@ -2437,6 +2452,98 @@ onBeforeUnmount(() => {
           </article>
         </div>
       </div>
-    </el-dialog>
+    </van-dialog>
   </section>
 </template>
+
+<style scoped>
+.toolbar-field--input {
+  min-height: 40px;
+  padding: 6px 10px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: #fff;
+  color: var(--ink);
+  font: inherit;
+}
+
+.upload-picker {
+  display: inline-flex;
+  align-items: center;
+}
+
+.upload-picker__input {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
+  white-space: nowrap;
+}
+
+.upload-selected-list {
+  margin: 10px 0;
+  padding: 0;
+  list-style: none;
+  display: grid;
+  gap: 6px;
+}
+
+.upload-selected-list li {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 6px 10px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+
+.upload-progress {
+  width: 100%;
+  height: 10px;
+  appearance: none;
+  border: 0;
+  border-radius: 999px;
+  overflow: hidden;
+  background: rgba(50, 109, 96, 0.14);
+}
+
+.upload-progress--row {
+  width: 160px;
+}
+
+.upload-progress::-webkit-progress-bar {
+  border-radius: 999px;
+  background: rgba(50, 109, 96, 0.14);
+}
+
+.upload-progress::-webkit-progress-value {
+  border-radius: 999px;
+  background: linear-gradient(90deg, #94a3b8, #1e293b);
+}
+
+.upload-progress::-moz-progress-bar {
+  border-radius: 999px;
+  background: linear-gradient(90deg, #94a3b8, #1e293b);
+}
+
+.dialog-actions {
+  padding: 12px 16px;
+}
+
+.wide-dialog {
+  width: min(94vw, 760px);
+}
+
+.preview-dialog-wrap {
+  width: min(96vw, 1120px);
+}
+
+.wide-dialog :deep(.van-dialog__content) {
+  max-height: 74vh;
+  overflow-y: auto;
+}
+</style>

@@ -1,7 +1,7 @@
-import { ElMessage } from 'element-plus'
 import type { Pinia } from 'pinia'
 import type { Router } from 'vue-router'
 
+import { toast } from './notify'
 import { useAuthStore } from '../stores/auth'
 import { SESSION_EXPIRED_EVENT, redirectToSsoLogoutIfNeeded } from './authSession'
 import { forceLoginRedirect, isLoginPath } from './navigation'
@@ -34,6 +34,6 @@ export function installSessionLifecycle(pinia: Pinia, router: Router) {
       }
     }
 
-    ElMessage.warning(message)
+    toast(message, 'warning')
   })
 }

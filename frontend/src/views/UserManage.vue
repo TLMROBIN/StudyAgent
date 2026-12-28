@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { onMounted, reactive, ref } from 'vue'
-import { ElMessage, ElMessageBox } from 'element-plus'
+import { confirmDialog, toastError, toastSuccess } from '../utils/notify'
 
 import { api } from '../utils/api'
 
@@ -48,6 +48,7 @@ type GradeStatus = 'unset' | '1' | '2' | '3' | 'graduated'
 const users = ref<UserRow[]>([])
 const classroomOptions = ref<ClassroomOption[]>([])
 const importResult = ref<ImportResult | null>(null)
+const importFileInput = ref<HTMLInputElement | null>(null)
 const usersLoading = ref(false)
 const classroomsLoading = ref(false)
 const gradeOptions = [
@@ -161,7 +162,7 @@ async function createUser() {
     ...parseGradePayload(form.grade_status),
   }
   await api.post('/admin/users', payload)
-  ElMessage.success('本地档案已创建；登录账号请在统一目录管理')
+  toastSuccess('本地档案已创建；登录账号请在统一目录管理')
   Object.assign(form, {
     full_name: '',
     role: 'teacher',
@@ -171,6 +172,15 @@ async function createUser() {
   await Promise.all([loadUsers(), loadClassrooms()])
 }
 
+async function onImportFileChange(event: Event) {
+  const input = event.target as HTMLInputElement
+  const file = input.files?.[0]
+  input.value = ''
+  if (file) {
+    await importStudents(file)
+  }
+}
+
 async function importStudents(file: File) {
   const formData = new FormData()
   formData.append('file', file)
@@ -178,7 +188,7 @@ async function importStudents(file: File) {
     headers: { 'Content-Type': 'multipart/form-data' },
   })
   importResult.value = data
-  ElMessage.success(`批量创建已处理：新增 ${data.created}，跳过 ${data.skipped_existing}，异常 ${data.invalid}`)
+  toastSuccess(`批量创建已处理：新增 ${data.created}，跳过 ${data.skipped_existing}，异常 ${data.invalid}`)
   await Promise.all([loadUsers(), loadClassrooms()])
 }
 
@@ -203,28 +213,28 @@ async function saveUserEdit() {
     ...(editForm.role === 'student' ? parseGradePayload(editForm.grade_status) : { grade: null, is_graduated: false }),
   }
   await api.put(`/admin/users/${editForm.id}`, payload)
-  ElMessage.success('用户信息已更新；如姓名或班级变化，登录账号会自动重算')
+  toastSuccess('用户信息已更新；如姓名或班级变化，登录账号会自动重算')
   editDialogVisible.value = false
   await Promise.all([loadUsers(), loadClassrooms()])
 }
 
 async function deleteUser(user: UserRow) {
+  const confirmed = await confirmDialog({
+    title: '删除用户',
+    message: `确认删除 ${user.full_name}（${user.username}）？`,
+    confirmText: '删除',
+  })
+  if (!confirmed) {
+    return
+  }
   try {
-    await ElMessageBox.confirm(`确认删除 ${user.full_name}（${user.username}）？`, '删除用户', {
-      type: 'warning',
-      confirmButtonText: '删除',
-      cancelButtonText: '取消',
-      customClass: 'user-delete-confirm',
-      confirmButtonClass: 'user-delete-confirm__confirm',
-      cancelButtonClass: 'user-delete-confirm__cancel',
-    })
     await api.delete(`/admin/users/${user.id}`)
-    ElMessage.success('用户已删除')
+    toastSuccess('用户已删除')
     await loadUsers()
   } catch (error) {
     const detail = (error as { response?: { data?: { detail?: string } } }).response?.data?.detail
     if (detail) {
-      ElMessage.error(detail)
+      toastError(detail)
     }
   }
 }
@@ -248,12 +258,12 @@ async function saveChatBan(remove = false) {
   const student = chatBanStudent.value
   if (!student || chatBanSaving.value) return
   if (!remove && (!chatBanForm.endDate || !chatBanForm.reason.trim())) {
-    ElMessage.warning('请选择截止日期并填写原因')
+    toast('请选择截止日期并填写原因', 'warning')
     return
   }
   const until = new Date(new Date(`${chatBanForm.endDate}T00:00:00+08:00`).getTime() + 86400000)
   if (!remove && (!Number.isFinite(until.getTime()) || until.getTime() <= Date.now())) {
-    ElMessage.warning('截止日期不能早于今天')
+    toast('截止日期不能早于今天', 'warning')
     return
   }
   chatBanSaving.value = true
@@ -265,12 +275,12 @@ async function saveChatBan(remove = false) {
         until: until.toISOString(), reason: chatBanForm.reason.trim(),
       })
     }
-    ElMessage.success(remove ? '问答权限已恢复' : '问答权限已禁用，到期自动恢复')
+    toastSuccess(remove ? '问答权限已恢复' : '问答权限已禁用，到期自动恢复')
     chatBanDialogVisible.value = false
     await loadUsers()
   } catch (error) {
     const detail = (error as { response?: { data?: { detail?: unknown } } }).response?.data?.detail
-    ElMessage.error(typeof detail === 'string' ? detail : '问答权限设置失败，请稍后重试')
+    toastError(typeof detail === 'string' ? detail : '问答权限设置失败，请稍后重试')
   } finally {
     chatBanSaving.value = false
   }
@@ -308,21 +318,29 @@ onMounted(async () => {
         </div>
       </div>
       <div class="user-form-grid">
-        <el-input v-model="form.full_name" placeholder="姓名" />
-        <el-select v-model="form.role">
-          <el-option label="教师" value="teacher" />
-          <el-option label="学生" value="student" />
-        </el-select>
-        <el-input v-if="form.role === 'student'" v-model="form.classroom_name" placeholder="班级，如 3班" />
-        <el-select v-if="form.role === 'student'" v-model="form.grade_status" placeholder="学生年级">
-          <el-option v-for="item in gradeOptions" :key="item.value" :label="item.label" :value="item.value" />
-        </el-select>
+        <input v-model="form.full_name" class="toolbar-field toolbar-field--input" type="text" placeholder="姓名" aria-label="姓名" />
+        <select v-model="form.role" class="toolbar-field toolbar-field--input" aria-label="身份">
+          <option value="teacher">教师</option>
+          <option value="student">学生</option>
+        </select>
+        <input v-if="form.role === 'student'" v-model="form.classroom_name" class="toolbar-field toolbar-field--input" type="text" placeholder="班级，如 3班" aria-label="班级" />
+        <select v-if="form.role === 'student'" v-model="form.grade_status" class="toolbar-field toolbar-field--input" aria-label="学生年级">
+          <option v-for="item in gradeOptions" :key="item.value" :value="item.value">{{ item.label }}</option>
+        </select>
       </div>
       <div class="toolbar">
         <button class="primary-button" @click="createUser">创建用户</button>
-        <el-upload :show-file-list="false" :auto-upload="false" :on-change="(file) => importStudents(file.raw!)">
-          <button class="ghost-button">批量创建 CSV / XLSX</button>
-        </el-upload>
+        <span class="upload-picker">
+          <input
+            ref="importFileInput"
+            class="upload-picker__input"
+            type="file"
+            accept=".csv,.xlsx"
+            aria-label="批量创建 CSV / XLSX"
+            @change="onImportFileChange"
+          />
+          <button class="ghost-button" type="button" @click="importFileInput?.click()">批量创建 CSV / XLSX</button>
+        </span>
       </div>
       <div class="task-card">
         <div class="task-card-head">
@@ -410,31 +428,32 @@ onMounted(async () => {
         </div>
       </div>
       <div class="user-form-grid user-filter-grid">
-        <el-input
+        <input
           v-model="filters.keyword"
-          clearable
+          class="toolbar-field toolbar-field--input"
+          type="text"
           placeholder="按姓名搜索"
+          aria-label="按姓名搜索"
           @keyup.enter="loadUsers"
-          @clear="loadUsers"
         />
-        <el-select v-model="filters.grade" clearable placeholder="按年级筛选" @change="handleGradeFilterChange" @clear="handleGradeFilterChange">
-          <el-option label="未设置" value="unset" />
-          <el-option label="高一" value="1" />
-          <el-option label="高二" value="2" />
-          <el-option label="高三" value="3" />
-          <el-option label="毕业" value="graduated" />
-        </el-select>
-        <el-select
+        <select v-model="filters.grade" class="toolbar-field toolbar-field--input" aria-label="按年级筛选" @change="handleGradeFilterChange">
+          <option value="">全部年级</option>
+          <option value="unset">未设置</option>
+          <option value="1">高一</option>
+          <option value="2">高二</option>
+          <option value="3">高三</option>
+          <option value="graduated">毕业</option>
+        </select>
+        <select
           v-model="filters.classroom_name"
-          clearable
-          filterable
+          class="toolbar-field toolbar-field--input"
           :disabled="classroomsLoading || !classroomOptions.length"
-          placeholder="按班级筛选"
+          aria-label="按班级筛选"
           @change="loadUsers"
-          @clear="loadUsers"
         >
-          <el-option v-for="item in classroomOptions" :key="item.id" :label="item.label" :value="item.name" />
-        </el-select>
+          <option value="">全部班级</option>
+          <option v-for="item in classroomOptions" :key="item.id" :value="item.name">{{ item.label }}</option>
+        </select>
         <div class="toolbar">
           <button class="primary-button" :disabled="usersLoading" @click="loadUsers">筛选</button>
           <button class="ghost-button" :disabled="usersLoading" @click="resetFilters">清空</button>
@@ -459,44 +478,110 @@ onMounted(async () => {
     </section>
   </section>
 
-  <el-dialog v-model="chatBanDialogVisible" title="设置学生问答权限" width="min(480px, 94vw)" :close-on-click-modal="!chatBanSaving" :show-close="!chatBanSaving">
+  <van-dialog
+    :show="chatBanDialogVisible"
+    title="设置学生问答权限"
+    class="user-dialog"
+    :show-confirm-button="false"
+    :show-cancel-button="false"
+    :close-on-click-overlay="!chatBanSaving"
+    :teleport="undefined"
+    @update:show="chatBanDialogVisible = $event"
+  >
     <div v-if="chatBanStudent" class="dashboard-stack">
       <strong>{{ chatBanStudent.classroom_label }} · {{ chatBanStudent.full_name }}</strong>
       <p class="panel-subcopy">禁用后暂停发送问题和获取推荐题目，仍可登录、查看历史与通知、提交反馈。到期自动恢复，也可提前解除。</p>
       <p v-if="chatBanStudent.chat_banned" class="danger-text">当前已禁用，将于北京时间 {{ formatChatBanTime(chatBanStudent.chat_banned_until) }} 恢复。</p>
       <label>禁用至（北京时间，包含当天）</label>
-      <el-date-picker v-model="chatBanForm.endDate" type="date" value-format="YYYY-MM-DD" placeholder="选择最后禁用日期" :disabled="chatBanSaving" />
+      <input
+        v-model="chatBanForm.endDate"
+        class="toolbar-field toolbar-field--input"
+        type="date"
+        placeholder="选择最后禁用日期"
+        aria-label="禁用至日期"
+        :disabled="chatBanSaving"
+      />
       <label>禁用原因</label>
-      <el-input v-model="chatBanForm.reason" type="textarea" :rows="3" maxlength="500" show-word-limit :disabled="chatBanSaving" />
+      <textarea
+        v-model="chatBanForm.reason"
+        class="toolbar-field toolbar-field--input user-reason-textarea"
+        rows="3"
+        maxlength="500"
+        aria-label="禁用原因"
+        :disabled="chatBanSaving"
+      ></textarea>
     </div>
-    <template #footer>
+    <div class="row-actions dialog-actions">
       <button v-if="chatBanStudent?.chat_banned" class="ghost-button" :disabled="chatBanSaving" @click="saveChatBan(true)">解除禁用</button>
       <button class="ghost-button" :disabled="chatBanSaving" @click="chatBanDialogVisible = false">取消</button>
       <button class="primary-button" :disabled="chatBanSaving" @click="saveChatBan(false)">{{ chatBanSaving ? '保存中…' : '保存禁用设置' }}</button>
-    </template>
-  </el-dialog>
-
-  <el-dialog v-model="editDialogVisible" title="编辑用户" width="480px">
-    <div class="dashboard-stack">
-      <el-input v-model="editForm.full_name" placeholder="姓名" />
-      <el-select v-model="editForm.role" placeholder="身份">
-        <el-option label="教师" value="teacher" />
-        <el-option label="学生" value="student" />
-      </el-select>
-      <el-input v-if="editForm.role === 'student'" v-model="editForm.classroom_name" placeholder="班级，如 3班" />
-      <el-select v-if="editForm.role === 'student'" v-model="editForm.grade_status" placeholder="学生年级">
-        <el-option v-for="item in gradeOptions" :key="item.value" :label="item.label" :value="item.value" />
-      </el-select>
-      <el-switch
-        v-model="editForm.is_active"
-        inline-prompt
-        active-text="启用"
-        inactive-text="停用"
-      />
     </div>
-    <template #footer>
+  </van-dialog>
+
+  <van-dialog
+    :show="editDialogVisible"
+    title="编辑用户"
+    class="user-dialog"
+    :show-confirm-button="false"
+    :show-cancel-button="false"
+    :teleport="undefined"
+    @update:show="editDialogVisible = $event"
+  >
+    <div class="dashboard-stack">
+      <input v-model="editForm.full_name" class="toolbar-field toolbar-field--input" type="text" placeholder="姓名" aria-label="姓名" />
+      <select v-model="editForm.role" class="toolbar-field toolbar-field--input" aria-label="身份">
+        <option value="teacher">教师</option>
+        <option value="student">学生</option>
+      </select>
+      <input v-if="editForm.role === 'student'" v-model="editForm.classroom_name" class="toolbar-field toolbar-field--input" type="text" placeholder="班级，如 3班" aria-label="班级" />
+      <select v-if="editForm.role === 'student'" v-model="editForm.grade_status" class="toolbar-field toolbar-field--input" aria-label="学生年级">
+        <option v-for="item in gradeOptions" :key="item.value" :value="item.value">{{ item.label }}</option>
+      </select>
+      <label class="checkbox-label-inline" for="user-active-toggle">
+        <input id="user-active-toggle" v-model="editForm.is_active" type="checkbox" />
+        {{ editForm.is_active ? '启用' : '停用' }}
+      </label>
+    </div>
+    <div class="row-actions dialog-actions">
       <button class="ghost-button" @click="editDialogVisible = false">取消</button>
       <button class="primary-button" @click="saveUserEdit">保存</button>
-    </template>
-  </el-dialog>
+    </div>
+  </van-dialog>
 </template>
+
+<style scoped>
+.upload-picker {
+  display: inline-flex;
+  align-items: center;
+}
+
+.upload-picker__input {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
+  white-space: nowrap;
+}
+
+.user-dialog {
+  width: min(94vw, 480px);
+}
+
+.user-dialog :deep(.van-dialog__content) {
+  max-height: 74vh;
+  overflow-y: auto;
+}
+
+.dialog-actions {
+  display: flex;
+  gap: 10px;
+  justify-content: flex-end;
+  padding: 12px 16px;
+}
+
+.user-reason-textarea {
+  resize: vertical;
+  font: inherit;
+}
+</style>

@@ -1,7 +1,5 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from 'vue'
-import { ElMessage } from 'element-plus'
-
 import {
   fetchIncentivePraises,
   fetchIncentiveReport,
@@ -11,6 +9,7 @@ import {
   type IncentiveReport,
   type IncentiveSummary,
 } from '../utils/api'
+import { toastError } from '../utils/notify'
 
 const LEVEL_TITLES = ['好奇新芽', '提问学徒', '追问行者', '思路编织者', '推导能手', '独立解题人', '举一反三者', '思辨达人', '融会贯通者', '思维大师']
 const period = ref<'week' | 'month'>('week')
@@ -59,7 +58,7 @@ async function load() {
     }
   } catch (error) {
     console.error(error)
-    ElMessage.error('成长记录加载失败')
+    toastError('成长记录加载失败')
   } finally {
     loading.value = false
   }
@@ -78,7 +77,8 @@ onMounted(load)
 </script>
 
 <template>
-  <section v-loading="loading" class="dashboard-stack growth-page">
+  <section class="dashboard-stack growth-page">
+    <p v-if="loading" class="panel-subcopy" role="status">成长记录加载中…</p>
     <section class="panel growth-hero">
       <div>
         <p class="eyebrow">Personal Growth</p>
@@ -89,7 +89,7 @@ onMounted(load)
         <strong>{{ summary.total_points }}</strong>
         <span>成长积分</span>
       </div>
-      <el-progress :percentage="progress" :stroke-width="12" />
+      <progress class="growth-progress" :value="progress" max="100" aria-label="成长进度"></progress>
       <div class="detail-chip-group">
         <span class="detail-chip">连续学习 {{ summary.current_streak_days }} 天</span>
         <span class="detail-chip">最长 {{ summary.longest_streak_days }} 天</span>
@@ -111,8 +111,11 @@ onMounted(load)
       <div class="panel-header panel-header--wrap">
         <div><p class="eyebrow">Growth Report</p><h2>成长报告</h2></div>
         <div class="growth-report-actions">
-          <el-button plain @click="printReport">打印报告</el-button>
-          <el-segmented :model-value="period" :options="[{ label: '本周', value: 'week' }, { label: '本月', value: 'month' }]" @change="changePeriod" />
+          <button type="button" class="ghost-button" @click="printReport">打印报告</button>
+          <span class="growth-period-switch" role="group" aria-label="统计周期">
+            <button type="button" :class="period === 'week' ? 'primary-button' : 'ghost-button'" :aria-pressed="period === 'week'" @click="changePeriod('week')">本周</button>
+            <button type="button" :class="period === 'month' ? 'primary-button' : 'ghost-button'" :aria-pressed="period === 'month'" @click="changePeriod('month')">本月</button>
+          </span>
         </div>
       </div>
       <p class="growth-narrative">{{ report?.narrative || '本期还没有足够的学习记录。' }}</p>
@@ -145,6 +148,11 @@ onMounted(load)
 
 <style scoped>
 .growth-page { max-width: 1120px; margin: 0 auto; }
+.growth-progress { width: 100%; height: 12px; appearance: none; border: 0; border-radius: 999px; overflow: hidden; background: rgba(50, 109, 96, .14); }
+.growth-progress::-webkit-progress-bar { border-radius: 999px; background: rgba(50, 109, 96, .14); }
+.growth-progress::-webkit-progress-value { border-radius: 999px; background: linear-gradient(90deg, #94a3b8, #1e293b); }
+.growth-progress::-moz-progress-bar { border-radius: 999px; background: linear-gradient(90deg, #94a3b8, #1e293b); }
+.growth-period-switch { display: inline-flex; gap: 8px; }
 .growth-hero { display: grid; gap: 18px; }
 .growth-score { display: flex; align-items: baseline; gap: 10px; }
 .growth-score strong { font-size: clamp(2.6rem, 7vw, 5rem); line-height: 1; color: var(--accent); }
@@ -156,7 +164,7 @@ onMounted(load)
 .growth-chart { min-height: 170px; display: flex; align-items: flex-end; gap: 12px; overflow-x: auto; padding: 18px 6px 0; }
 .growth-report-actions { display: flex; align-items: center; gap: 10px; }
 .growth-bar-item { min-width: 42px; display: grid; justify-items: center; gap: 5px; }
-.growth-bar { width: 24px; border-radius: 8px 8px 3px 3px; background: linear-gradient(180deg, #70ad97, #326d60); }
+.growth-bar { width: 24px; border-radius: 8px 8px 3px 3px; background: linear-gradient(180deg, #94a3b8, #1e293b); }
 @media (max-width: 700px) { .growth-chart { gap: 8px; } }
 @media print {
   .growth-report-actions, :global(.app-sidebar), :global(.app-header) { display: none !important; }

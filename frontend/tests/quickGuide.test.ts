@@ -80,27 +80,11 @@ assert.match(
   /command === 'guide'[\s\S]*?openQuickGuide\?\.\(\)/,
   'StudentChat.vue should open quick guide from the More menu command',
 )
-assert.match(
-  studentChatSource,
-  /<el-dropdown-item command="guide">\s*使用指南\s*<\/el-dropdown-item>/,
-  'StudentChat.vue More menu should include 使用指南',
-)
 
-assert.match(quickGuideModalSource, /<el-dialog[\s\S]*?append-to-body/, 'QuickGuideModal should use el-dialog with append-to-body')
+assert.match(quickGuideModalSource, /<van-dialog[\s\S]*?:teleport="undefined"/, 'QuickGuideModal should use van-dialog mounted in place')
 assert.match(quickGuideModalSource, /role="tablist"/, 'QuickGuideModal should expose accessible tablist')
 assert.match(quickGuideModalSource, /role="tab"/, 'QuickGuideModal should expose accessible tabs')
 assert.match(quickGuideModalSource, /role="tabpanel"/, 'QuickGuideModal should expose accessible tabpanel')
-assert.doesNotMatch(
-  quickGuideModalSource,
-  /:close-on-click-modal="false"|:close-on-press-escape="false"/,
-  'QuickGuideModal should allow light-dismiss via backdrop click and Escape',
-)
-
-assert.match(
-  styles,
-  /\.quick-guide-dialog\.el-dialog[\s\S]*?--app-viewport-height/,
-  'quick guide dialog should respect --app-viewport-height on tablets and mobile WebViews',
-)
 assert.match(
   styles,
   /\.quick-guide-body[\s\S]*?-webkit-overflow-scrolling:\s*touch[\s\S]*?overscroll-behavior:\s*contain/,

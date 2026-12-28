@@ -35,7 +35,7 @@ assert.match(
 )
 
 assert.match(studentChatSource, /aria-label="更多会话操作"/, 'secondary session actions should live behind one More menu')
-assert.match(studentChatSource, /v-if="showCompletionAction" command="resolve"/, 'completion should appear only after meaningful progress')
+assert.match(studentChatSource, /v-if="showCompletionAction"[\s\S]*?pickSessionMenuCommand\('resolve'\)/, 'completion should appear only after meaningful progress')
 assert.match(studentChatSource, /studentMessageCount\.value >= 2/, 'completion should wait for at least two student turns')
 assert.doesNotMatch(
   studentChatSource,

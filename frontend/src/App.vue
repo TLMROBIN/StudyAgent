@@ -1,5 +1,4 @@
 <script setup lang="ts">
-import { ElMessage } from 'element-plus'
 import { computed, provide, ref, watch, watchEffect } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 
@@ -8,6 +7,7 @@ import UserNoticeModal from './components/UserNoticeModal.vue'
 import { useAuthStore } from './stores/auth'
 import { fetchFeedbackUnreadSummary, fetchIncentiveSummary, type FeedbackUnreadSummary } from './utils/api'
 import { isCampusSsoSession } from './utils/authSession'
+import { toast } from './utils/notify'
 import { forceLoginRedirect } from './utils/navigation'
 import { OPEN_QUICK_GUIDE_KEY, type QuickGuideTab } from './utils/quickGuide'
 
@@ -182,7 +182,7 @@ function toggleSidebar() {
 }
 
 function showToolboxUnavailable() {
-  ElMessage.warning('当前入口不支持此跳转方式')
+  toast('当前入口不支持此跳转方式', 'warning')
 }
 
 async function handleDeclineUserNotice() {

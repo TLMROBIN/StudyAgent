@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
-import { ElMessage, ElMessageBox } from 'element-plus'
+import { confirmDialog, infoDialog, promptDialog, toastError, toastSuccess } from '../utils/notify'
 
 import { renderRichText } from '../utils/richText'
 import { useAuthStore } from '../stores/auth'
@@ -114,8 +114,8 @@ const trend = ref<UsageTrend>({
   available_subjects: [],
   series: [],
 })
-const trendColors = ['#0f766e', '#db6b2c', '#2563eb', '#7c3aed', '#be123c', '#15803d', '#b45309', '#0891b2', '#4b5563']
-const subjectPieColors = ['#0f766e', '#db6b2c', '#2563eb', '#be123c', '#7c3aed', '#15803d', '#b45309', '#0891b2']
+const trendColors = ['#334155', '#db6b2c', '#2563eb', '#7c3aed', '#be123c', '#334155', '#b45309', '#0891b2', '#4b5563']
+const subjectPieColors = ['#334155', '#db6b2c', '#2563eb', '#be123c', '#7c3aed', '#334155', '#b45309', '#0891b2']
 const granularityOptions = [
   { label: '每日', value: 'day' },
   { label: '每周', value: 'week' },
@@ -216,7 +216,7 @@ async function loadNotifications() {
     notifications.value = await fetchAdminNotifications()
   } catch (error) {
     console.error(error)
-    ElMessage.error('通知加载失败')
+    toastError('通知加载失败')
   } finally {
     notificationLoading.value = false
   }
@@ -226,27 +226,27 @@ async function submitNotification() {
   const title = notificationForm.value.title.trim()
   const content = notificationForm.value.content.trim()
   if (!title || !content) {
-    ElMessage.info('请填写通知标题和内容')
+    toast('请填写通知标题和内容', 'info')
     return
   }
   if (Array.from(content).length > 20000) {
-    ElMessage.warning('通知正文最多 20,000 字，请缩短后再发布')
+    toast('通知正文最多 20,000 字，请缩短后再发布', 'warning')
     return
   }
   notificationSaving.value = true
   try {
     if (editingNotificationId.value) {
       await updateAdminNotification(editingNotificationId.value, { title, content })
-      ElMessage.success('通知已更新')
+      toastSuccess('通知已更新')
     } else {
       await createAdminNotification({ title, content })
-      ElMessage.success('通知已发布')
+      toastSuccess('通知已发布')
     }
     resetNotificationForm()
     await loadNotifications()
   } catch (error) {
     console.error(error)
-    ElMessage.error('通知保存失败')
+    toastError('通知保存失败')
   } finally {
     notificationSaving.value = false
   }
@@ -263,10 +263,10 @@ async function archiveNotification(item: NotificationItem) {
       resetNotificationForm()
     }
     await loadNotifications()
-    ElMessage.success('通知已归档')
+    toastSuccess('通知已归档')
   } catch (error) {
     console.error(error)
-    ElMessage.error('通知归档失败')
+    toastError('通知归档失败')
   } finally {
     notificationSaving.value = false
   }
@@ -323,25 +323,22 @@ async function loadDashboard() {
 }
 
 async function sendPraise(item: TeacherIncentivePortrait) {
+  const praise = await promptDialog({
+    title: '过程性表扬',
+    message: `请描述 ${item.student_name} 做得好的思考过程。`,
+    confirmText: '发表扬',
+    placeholder: '例如：你今天能主动检查条件并修正思路，这种认真推理很可贵。',
+    validate: (value) => (value || '').trim().length >= 5 || '请至少写 5 个字',
+  })
+  if (praise === null) {
+    return
+  }
   try {
-    const result = await ElMessageBox.prompt(
-      `请描述 ${item.student_name} 做得好的思考过程。`,
-      '过程性表扬',
-      {
-        confirmButtonText: '发表扬',
-        cancelButtonText: '取消',
-        inputType: 'textarea',
-        inputPlaceholder: '例如：你今天能主动检查条件并修正思路，这种认真推理很可贵。',
-        inputValidator: (value) => (value || '').trim().length >= 5 || '请至少写 5 个字',
-      },
-    )
-    await praiseStudent(item.student_id, result.value.trim())
-    ElMessage.success('表扬已发送')
+    await praiseStudent(item.student_id, praise.trim())
+    toastSuccess('表扬已发送')
     await loadIncentives()
   } catch (error) {
-    if (error !== 'cancel' && error !== 'close') {
-      console.error(error)
-    }
+    console.error(error)
   }
 }
 
@@ -351,13 +348,14 @@ async function showReflections(item: TeacherIncentivePortrait) {
     const content = page.items.length
       ? page.items.map((entry) => `${entry.subject || '未分类'} · ${new Date(entry.created_at).toLocaleDateString()}\n${entry.reflection}`).join('\n\n')
       : '这位学生还没有提交反思。'
-    await ElMessageBox.alert(content, `${item.student_name}的学习反思`, {
-      confirmButtonText: '关闭',
-      customClass: 'reflection-review-dialog',
+    await infoDialog({
+      title: `${item.student_name}的学习反思`,
+      message: content,
+      confirmText: '关闭',
     })
   } catch (error) {
     console.error(error)
-    ElMessage.error('反思记录加载失败')
+    toastError('反思记录加载失败')
   }
 }
 
@@ -407,7 +405,7 @@ async function exportStats() {
     URL.revokeObjectURL(url)
   } catch (error) {
     console.error(error)
-    ElMessage.error('导出失败')
+    toastError('导出失败')
   }
 }
 
@@ -487,7 +485,7 @@ onMounted(() => {
             </button>
           </div>
         </form>
-        <div v-loading="notificationLoading" class="table-like notification-list">
+        <div v-if="!notificationLoading" class="table-like notification-list">
           <article v-for="item in notifications" :key="item.id" class="table-row table-row-wrap notification-row">
             <div class="table-main table-main--grow">
               <strong>{{ item.title }}</strong>
@@ -583,29 +581,45 @@ onMounted(() => {
           <h2>使用次数变化</h2>
         </div>
         <div class="trend-controls">
-          <el-segmented v-model="trendGranularity" :options="granularityOptions" />
-          <el-date-picker
-            v-model="trendDateRange"
-            type="daterange"
-            range-separator="至"
-            start-placeholder="开始日期"
-            end-placeholder="结束日期"
-            value-format="YYYY-MM-DD"
-            :clearable="false"
+          <span class="trend-granularity" role="group" aria-label="统计粒度">
+            <button
+              v-for="option in granularityOptions"
+              :key="option.value"
+              type="button"
+              :class="trendGranularity === option.value ? 'primary-button' : 'ghost-button'"
+              :aria-pressed="trendGranularity === option.value"
+              @click="trendGranularity = option.value"
+            >{{ option.label }}</button>
+          </span>
+          <input
+            v-model="trendDateRange[0]"
+            class="trend-date-input"
+            type="date"
+            aria-label="开始日期"
+          />
+          <span class="trend-date-separator" aria-hidden="true">至</span>
+          <input
+            v-model="trendDateRange[1]"
+            class="trend-date-input"
+            type="date"
+            aria-label="结束日期"
           />
         </div>
       </div>
       <div class="trend-subjects">
         <span>学科</span>
-        <el-checkbox-group v-model="selectedSubjects">
-          <el-checkbox v-for="subject in trend.available_subjects" :key="subject" :label="subject" :value="subject" />
-        </el-checkbox-group>
+        <span class="trend-subject-picker" role="group" aria-label="选择学科">
+          <label v-for="subject in trend.available_subjects" :key="subject" class="checkbox-label-inline">
+            <input v-model="selectedSubjects" type="checkbox" :value="subject" />
+            {{ subject }}
+          </label>
+        </span>
       </div>
       <p v-if="trendError" class="panel-subcopy" role="alert">
         {{ trendError }}
         <button class="ghost-button" :disabled="trendLoading" @click="loadTrend">重试</button>
       </p>
-      <div v-loading="trendLoading" class="trend-chart">
+      <div v-if="!trendLoading" class="trend-chart">
         <svg
           v-if="trend.labels.length"
           class="trend-svg"
@@ -743,3 +757,31 @@ onMounted(() => {
     </section>
   </section>
 </template>
+
+<style scoped>
+.trend-granularity {
+  display: inline-flex;
+  gap: 8px;
+}
+
+.trend-date-input {
+  min-height: 36px;
+  padding: 5px 8px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: #fff;
+  color: var(--ink);
+  font: inherit;
+}
+
+.trend-date-separator {
+  color: var(--muted);
+  align-self: center;
+}
+
+.trend-subject-picker {
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: 8px 14px;
+}
+</style>

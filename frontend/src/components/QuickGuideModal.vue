@@ -56,14 +56,14 @@ function close() {
 </script>
 
 <template>
-  <el-dialog
-    :model-value="visible"
+  <van-dialog
+    :show="visible"
     title="简明使用指南"
-    width="min(720px, 94vw)"
     class="quick-guide-dialog"
-    append-to-body
-    align-center
-    @update:model-value="emit('update:visible', $event)"
+    :show-confirm-button="false"
+    :show-cancel-button="false"
+    :teleport="undefined"
+    @update:show="emit('update:visible', $event)"
   >
     <p class="quick-guide-dialog__subtitle">
       集中说明拍照传题、公式编辑、学习记录等常用操作，随时可从左侧“指南”打开。
@@ -92,11 +92,23 @@ function close() {
         <p v-if="section.tip" class="quick-guide-tip">{{ section.tip }}</p>
       </section>
     </div>
-    <template #footer>
-      <div class="quick-guide-dialog__footer">
-        <span class="quick-guide-dialog__note">查看指南不会影响当前对话和草稿。</span>
-        <button type="button" class="primary-button" @click="close">知道了</button>
-      </div>
-    </template>
-  </el-dialog>
+    <div class="quick-guide-dialog__footer">
+      <span class="quick-guide-dialog__note">查看指南不会影响当前对话和草稿。</span>
+      <button type="button" class="primary-button" @click="close">知道了</button>
+    </div>
+  </van-dialog>
 </template>
+
+<style scoped>
+.quick-guide-dialog {
+  width: min(720px, 94vw);
+}
+
+.quick-guide-dialog :deep(.van-dialog__content) {
+  max-height: 72vh;
+}
+
+.quick-guide-dialog :deep(.quick-guide-body) {
+  overflow-y: auto;
+}
+</style>

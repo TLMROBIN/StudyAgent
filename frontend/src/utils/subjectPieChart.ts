@@ -38,7 +38,7 @@ interface PieModelOptions {
   colors?: string[]
 }
 
-const DEFAULT_COLORS = ['#0f766e', '#db6b2c', '#2563eb', '#be123c', '#7c3aed', '#15803d', '#b45309', '#0891b2']
+const DEFAULT_COLORS = ['#334155', '#db6b2c', '#2563eb', '#be123c', '#7c3aed', '#334155', '#b45309', '#0891b2']
 
 function polarToCartesian(centerX: number, centerY: number, radius: number, angleDegrees: number) {
   const angleRadians = (angleDegrees * Math.PI) / 180

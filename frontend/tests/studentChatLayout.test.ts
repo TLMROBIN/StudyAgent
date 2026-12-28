@@ -69,7 +69,7 @@ assert.match(cropHandleRule, /height:\s*44px/, 'crop resize handle should expose
 
 assert.match(
   studentChatSource,
-  /<el-drawer[\s\S]*?v-model="historyOpen"[\s\S]*?class="study-history-drawer"/,
+  /<van-popup[\s\S]*?:show="historyOpen"[\s\S]*?class="study-history-drawer"/,
   'conversation history should be an on-demand drawer',
 )
 assert.doesNotMatch(
@@ -78,7 +78,7 @@ assert.doesNotMatch(
   'conversation history should not permanently consume the study viewport',
 )
 assert.match(studentChatSource, /class="study-session-header"/, 'student task mode should have a focused session header')
-assert.match(studentChatSource, /class="session-subject-select"/, 'subject should stay visible near the session title')
+assert.match(studentChatSource, /class="[^"]*session-subject-select"/, 'subject should stay visible near the session title')
 assert.match(studentChatSource, /subject:\s*'物理'/, 'the first session should default to the only subject with a complete knowledge base')
 assert.doesNotMatch(studentChatSource, /class="chat-model-select"/, 'model selection should not be exposed in the primary student flow')
 assert.match(

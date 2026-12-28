@@ -2,7 +2,7 @@ import { defineConfig } from 'vite'
 import vue from '@vitejs/plugin-vue'
 import AutoImport from 'unplugin-auto-import/vite'
 import Components from 'unplugin-vue-components/vite'
-import { ElementPlusResolver } from 'unplugin-vue-components/resolvers'
+import { VantResolver } from '@vant/auto-import-resolver'
 
 const apiProxyTarget = process.env.VITE_API_PROXY_TARGET || 'http://127.0.0.1:8001'
 const publicBase = process.env.VITE_PUBLIC_BASE || '/'
@@ -12,10 +12,10 @@ export default defineConfig({
   plugins: [
     vue(),
     AutoImport({
-      resolvers: [ElementPlusResolver()],
+      resolvers: [VantResolver()],
     }),
     Components({
-      resolvers: [ElementPlusResolver()],
+      resolvers: [VantResolver()],
     }),
   ],
   server: {
@@ -43,6 +43,9 @@ export default defineConfig({
           }
           if (id.includes('node_modules/axios')) {
             return 'network'
+          }
+          if (id.includes('node_modules/vant/')) {
+            return 'vant'
           }
           if (
             id.includes('node_modules/vue/')

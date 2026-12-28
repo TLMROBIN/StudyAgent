@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { prepareChatImageUpload } from '../utils/chatImageUpload'
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
-import { ElMessage } from 'element-plus'
+import { toastError, toastSuccess } from '../utils/notify'
 
 import {
   createFeedback,
@@ -98,7 +98,7 @@ async function loadFeedback() {
     unreadSummary.value.has_unread = unreadSummary.value.unread_feedback_replies + unreadSummary.value.unread_release_notes > 0
   } catch (error) {
     console.error(error)
-    ElMessage.error('反馈记录加载失败')
+    toastError('反馈记录加载失败')
   } finally {
     loading.value = false
   }
@@ -121,7 +121,7 @@ async function loadReleaseNotes() {
     unreadSummary.value.has_unread = unreadSummary.value.unread_feedback_replies + unreadSummary.value.unread_release_notes > 0
   } catch (error) {
     console.error(error)
-    ElMessage.error('更新日志加载失败')
+    toastError('更新日志加载失败')
   } finally {
     releaseNotesLoading.value = false
   }
@@ -165,7 +165,7 @@ async function markReleaseNoteItemRead(item: ReleaseNoteItem) {
 async function submitFeedback() {
   const text = content.value.trim()
   if (!text) {
-    ElMessage.info('请先填写反馈内容')
+    toast('请先填写反馈内容', 'info')
     return
   }
   saving.value = true
@@ -185,11 +185,11 @@ async function submitFeedback() {
     content.value = ''
     clearSelectedImages()
     persistDraft()
-    ElMessage.success('反馈已提交')
+    toastSuccess('反馈已提交')
     await loadFeedback()
   } catch (error) {
     console.error(error)
-    ElMessage.error(responseDetail(error, '反馈提交失败'))
+    toastError(responseDetail(error, '反馈提交失败'))
   } finally {
     saving.value = false
   }
@@ -213,7 +213,7 @@ async function addSelectedImages(event: Event) {
   try {
     for (const file of files) {
       if (selectedImages.value.length >= MAX_FEEDBACK_IMAGES) {
-        ElMessage.warning(`每次最多上传 ${MAX_FEEDBACK_IMAGES} 张图片`)
+        toast(`每次最多上传 ${MAX_FEEDBACK_IMAGES} 张图片`, 'warning')
         break
       }
       try {
@@ -226,7 +226,7 @@ async function addSelectedImages(event: Event) {
         })
         persistDraft()
       } catch (error) {
-        ElMessage.error(error instanceof Error ? error.message : '图片处理失败，请重试')
+        toastError(error instanceof Error ? error.message : '图片处理失败，请重试')
       }
     }
   } finally {
@@ -360,9 +360,17 @@ onMounted(() => {
             >×</button>
           </div>
         </div>
-        <el-dialog :model-value="draftImagePreview !== null" title="反馈图片预览" width="min(90vw, 720px)" append-to-body @update:model-value="draftImagePreview = null">
+        <van-dialog
+          :show="draftImagePreview !== null"
+          title="反馈图片预览"
+          class="feedback-preview-dialog"
+          :show-confirm-button="false"
+          :show-cancel-button="false"
+          :teleport="undefined"
+          @update:show="draftImagePreview = null"
+        >
           <img v-if="draftImagePreview" class="feedback-draft-preview" :src="draftImagePreview.url" :alt="draftImagePreview.file.name" />
-        </el-dialog>
+        </van-dialog>
         <div class="row-actions">
           <span class="panel-subcopy">{{ content.trim().length }}/1000</span>
           <button
@@ -383,7 +391,7 @@ onMounted(() => {
           <h2>我的反馈记录</h2>
         </div>
       </div>
-      <div v-loading="loading" class="table-like feedback-list">
+      <div v-if="!loading" class="table-like feedback-list">
         <article v-for="item in items" :key="item.id" class="table-row table-row-wrap feedback-row" @click="markFeedbackItemRead(item)">
           <div class="table-main table-main--grow">
             <strong class="feedback-history-content">
@@ -412,7 +420,7 @@ onMounted(() => {
           <p class="panel-subcopy">查看管理员发布的功能更新、使用说明和重要调整。</p>
         </div>
       </div>
-      <div v-loading="releaseNotesLoading" class="table-like feedback-list">
+      <div v-if="!releaseNotesLoading" class="table-like feedback-list">
         <article
           v-for="item in releaseNotes"
           :key="item.id"
@@ -435,6 +443,10 @@ onMounted(() => {
 </template>
 
 <style scoped>
+.feedback-preview-dialog {
+  width: min(90vw, 720px);
+}
+
 .feedback-form {
   display: grid;
   gap: 14px;
@@ -538,7 +550,7 @@ onMounted(() => {
   padding: 12px;
   border: 1px solid var(--line);
   border-radius: 8px;
-  background: rgba(15, 118, 110, 0.08);
+  background: rgba(51, 65, 85, 0.08);
 }
 
 .feedback-reply p {

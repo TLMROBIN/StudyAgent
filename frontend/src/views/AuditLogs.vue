@@ -1,8 +1,8 @@
 <script setup lang="ts">
 import { computed, onMounted, reactive, ref } from 'vue'
-import { ElMessage } from 'element-plus'
 
 import { api } from '../utils/api'
+import { toastError } from '../utils/notify'
 
 interface AuditLogRow {
   id: number
@@ -41,7 +41,7 @@ async function loadLogs() {
     logs.value = data
   } catch (error) {
     console.error(error)
-    ElMessage.error('审计日志加载失败')
+    toastError('审计日志加载失败')
   } finally {
     loading.value = false
   }
@@ -69,18 +69,29 @@ onMounted(loadLogs)
         <button class="ghost-button" :disabled="loading" @click="loadLogs">刷新</button>
       </div>
       <div class="toolbar">
-        <el-select v-model="filters.action" clearable placeholder="按动作筛选">
-          <el-option v-for="item in actionOptions" :key="item" :label="item" :value="item" />
-        </el-select>
-        <el-select v-model="filters.result" clearable placeholder="按结果筛选">
-          <el-option label="success" value="success" />
-          <el-option label="accepted" value="accepted" />
-        </el-select>
-        <el-select v-model="filters.limit" placeholder="查看条数">
-          <el-option :label="50" :value="50" />
-          <el-option :label="100" :value="100" />
-          <el-option :label="200" :value="200" />
-        </el-select>
+        <label class="audit-filter">
+          <span class="audit-filter__label">动作</span>
+          <select v-model="filters.action" class="audit-filter__control" aria-label="按动作筛选">
+            <option value="">全部</option>
+            <option v-for="item in actionOptions" :key="item" :value="item">{{ item }}</option>
+          </select>
+        </label>
+        <label class="audit-filter">
+          <span class="audit-filter__label">结果</span>
+          <select v-model="filters.result" class="audit-filter__control" aria-label="按结果筛选">
+            <option value="">全部</option>
+            <option value="success">success</option>
+            <option value="accepted">accepted</option>
+          </select>
+        </label>
+        <label class="audit-filter">
+          <span class="audit-filter__label">条数</span>
+          <select v-model.number="filters.limit" class="audit-filter__control" aria-label="查看条数">
+            <option :value="50">50</option>
+            <option :value="100">100</option>
+            <option :value="200">200</option>
+          </select>
+        </label>
         <button class="primary-button" @click="loadLogs">应用筛选</button>
       </div>
     </section>
@@ -111,3 +122,26 @@ onMounted(loadLogs)
     </section>
   </section>
 </template>
+
+<style scoped>
+.audit-filter {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.audit-filter__label {
+  color: var(--muted);
+  font-size: 13px;
+}
+
+.audit-filter__control {
+  min-height: 40px;
+  padding: 6px 10px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: #fff;
+  color: var(--ink);
+  font: inherit;
+}
+</style>

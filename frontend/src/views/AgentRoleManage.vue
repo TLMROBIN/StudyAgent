@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, onMounted, reactive, ref } from 'vue'
-import { ElMessage, ElMessageBox } from 'element-plus'
+import { confirmDialog, toastError, toastSuccess } from '../utils/notify'
 
 import { api } from '../utils/api'
 
@@ -139,7 +139,7 @@ function editRole(role: AgentRole) {
 
 async function saveRole() {
   if (!form.name.trim() || !form.display_name.trim()) {
-    ElMessage.info('请填写角色标识和显示名称')
+    toast('请填写角色标识和显示名称', 'info')
     return
   }
   saving.value = true
@@ -154,16 +154,16 @@ async function saveRole() {
   try {
     if (editingId.value) {
       await api.put(`/agent-roles/${editingId.value}`, payload)
-      ElMessage.success('角色已更新；风格变化会自动生成新修订版')
+      toastSuccess('角色已更新；风格变化会自动生成新修订版')
     } else {
       await api.post('/agent-roles/', { name: form.name, ...payload })
-      ElMessage.success('角色已创建，启用后学生才能选择')
+      toastSuccess('角色已创建，启用后学生才能选择')
     }
     resetForm()
     await loadRoles()
   } catch (error) {
     const detail = (error as { response?: { data?: { detail?: string } } })?.response?.data?.detail
-    ElMessage.error(detail || '保存失败，请检查填写内容')
+    toastError(detail || '保存失败，请检查填写内容')
   } finally {
     saving.value = false
   }
@@ -172,25 +172,24 @@ async function saveRole() {
 async function toggleRole(role: AgentRole) {
   try {
     await api.put(`/agent-roles/${role.id}/enabled`, { is_enabled: !role.is_enabled })
-    ElMessage.success(role.is_enabled ? '角色已停用' : '角色已启用')
+    toastSuccess(role.is_enabled ? '角色已停用' : '角色已启用')
     await loadRoles()
   } catch {
-    ElMessage.error('角色状态更新失败')
+    toastError('角色状态更新失败')
   }
 }
 
 async function importDefaults() {
-  try {
-    await ElMessageBox.confirm('导入费曼、爱因斯坦、莎士比亚三个内置角色？导入后默认保持停用。', '导入内置角色', {
-      confirmButtonText: '导入',
-      cancelButtonText: '取消',
-      type: 'info',
-    })
-  } catch {
+  const confirmed = await confirmDialog({
+    title: '导入内置角色',
+    message: '导入费曼、爱因斯坦、莎士比亚三个内置角色？导入后默认保持停用。',
+    confirmText: '导入',
+  })
+  if (!confirmed) {
     return
   }
   const { data } = await api.post<{ created: number; skipped: number }>('/agent-roles/import-defaults')
-  ElMessage.success(`已创建 ${data.created} 个，跳过 ${data.skipped} 个已有角色`)
+  toastSuccess(`已创建 ${data.created} 个，跳过 ${data.skipped} 个已有角色`)
   await loadRoles()
 }
 
@@ -223,42 +222,52 @@ onMounted(loadRoles)
       <div class="role-form-grid">
         <label>
           角色标识
-          <el-input v-model="form.name" :disabled="Boolean(editingId)" placeholder="如 feynman" />
+          <input v-model="form.name" class="role-input" type="text" :disabled="Boolean(editingId)" placeholder="如 feynman" aria-label="角色标识" />
           <small>创建后不可修改，仅使用小写字母、数字、短横线或下划线。</small>
         </label>
         <label>
           显示名称
-          <el-input v-model="form.display_name" placeholder="如 费曼老师" />
+          <input v-model="form.display_name" class="role-input" type="text" placeholder="如 费曼老师" aria-label="显示名称" />
         </label>
         <label>
           表情
-          <el-input v-model="form.emoji" maxlength="16" placeholder="可选，如 🧠" />
+          <input v-model="form.emoji" class="role-input" type="text" maxlength="16" placeholder="可选，如 🧠" aria-label="表情" />
         </label>
         <label>
           排序
-          <el-input-number v-model="form.sort_order" :min="-10000" :max="10000" controls-position="right" />
+          <input v-model.number="form.sort_order" class="role-input role-input--number" type="number" min="-10000" max="10000" aria-label="排序" />
         </label>
         <label class="role-form-grid__wide">
           简介
-          <el-input v-model="form.description" maxlength="255" show-word-limit placeholder="给学生看的简短说明" />
+          <input v-model="form.description" class="role-input" type="text" maxlength="255" placeholder="给学生看的简短说明" aria-label="简介" />
         </label>
         <label class="role-form-grid__wide">
           适用学科
-          <el-select v-model="form.subjects" multiple collapse-tags collapse-tags-tooltip placeholder="留空表示全部学科">
-            <el-option v-for="subject in SUBJECTS" :key="subject" :label="subject" :value="subject" />
-          </el-select>
+          <span class="role-subject-picker" role="group" aria-label="适用学科（留空表示全部学科）">
+            <label v-for="subject in SUBJECTS" :key="subject" class="checkbox-label-inline">
+              <input v-model="form.subjects" type="checkbox" :value="subject" />
+              {{ subject }}
+            </label>
+          </span>
         </label>
       </div>
 
       <div class="role-style-section">
         <h3>结构化表达风格</h3>
         <div class="role-form-grid role-form-grid--style">
-          <label>语气<el-select v-model="form.style_config.tone"><el-option v-for="item in TONES" :key="item.value" v-bind="item" /></el-select></label>
-          <label>讲解节奏<el-select v-model="form.style_config.explanation_pace"><el-option v-for="item in PACES" :key="item.value" v-bind="item" /></el-select></label>
-          <label>类比方式<el-select v-model="form.style_config.analogy_style"><el-option v-for="item in ANALOGIES" :key="item.value" v-bind="item" /></el-select></label>
-          <label>措辞正式度<el-select v-model="form.style_config.formality"><el-option label="对话自然" value="conversational" /><el-option label="自然规范" value="natural" /><el-option label="正式严谨" value="formal" /></el-select></label>
-          <label>句子长度<el-select v-model="form.style_config.sentence_length"><el-option label="短句为主" value="short" /><el-option label="长度适中" value="medium" /><el-option label="长短结合" value="varied" /></el-select></label>
-          <label class="role-form-grid__wide">附加特征（最多 3 项）<el-select v-model="form.style_config.traits" multiple :multiple-limit="3" collapse-tags><el-option v-for="item in TRAITS" :key="item.value" v-bind="item" /></el-select></label>
+          <label>语气<select v-model="form.style_config.tone" class="role-input" :aria-label="语气"><option v-for="item in TONES" :key="item.value" :value="item.value">{{ item.label }}</option></select></label>
+          <label>讲解节奏<select v-model="form.style_config.explanation_pace" class="role-input" :aria-label="讲解节奏"><option v-for="item in PACES" :key="item.value" :value="item.value">{{ item.label }}</option></select></label>
+          <label>类比方式<select v-model="form.style_config.analogy_style" class="role-input" :aria-label="类比方式"><option v-for="item in ANALOGIES" :key="item.value" :value="item.value">{{ item.label }}</option></select></label>
+          <label>措辞正式度<select v-model="form.style_config.formality" class="role-input" aria-label="措辞正式度"><option value="conversational">对话自然</option><option value="natural">自然规范</option><option value="formal">正式严谨</option></select></label>
+          <label>句子长度<select v-model="form.style_config.sentence_length" class="role-input" aria-label="句子长度"><option value="short">短句为主</option><option value="medium">长度适中</option><option value="varied">长短结合</option></select></label>
+          <label class="role-form-grid__wide">附加特征（最多 3 项）
+            <span class="role-subject-picker" role="group" aria-label="附加特征">
+              <label v-for="item in TRAITS" :key="item.value" class="checkbox-label-inline">
+                <input v-model="form.style_config.traits" type="checkbox" :value="item.value" :disabled="form.style_config.traits.length >= 3 && !form.style_config.traits.includes(item.value)" />
+                {{ item.label }}
+              </label>
+            </span>
+          </label>
         </div>
       </div>
 
@@ -309,6 +318,31 @@ onMounted(loadRoles)
 
 <style scoped>
 .role-editor { max-width: 1120px; }
+.role-input {
+  width: 100%;
+  min-height: 40px;
+  padding: 7px 10px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: #fff;
+  color: var(--ink);
+  font: inherit;
+  box-sizing: border-box;
+}
+
+.role-input:disabled {
+  opacity: 0.6;
+}
+
+.role-input--number {
+  max-width: 160px;
+}
+
+.role-subject-picker {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 14px;
+}
 .role-form-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px 20px; }
 .role-form-grid label { display: flex; min-width: 0; flex-direction: column; gap: 7px; color: var(--ink); font-size: 13px; font-weight: 600; }
 .role-form-grid small { color: var(--muted); font-weight: 400; line-height: 1.45; }
@@ -318,12 +352,12 @@ onMounted(loadRoles)
 .role-editor__actions { justify-content: flex-end; margin-top: 22px; }
 .role-row { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 16px; padding: 18px 0; border-top: 1px solid rgba(15, 23, 42, 0.09); }
 .role-row__identity { display: flex; min-width: 280px; flex: 1 1 440px; gap: 14px; align-items: flex-start; }
-.role-row__emoji { display: grid; width: 40px; height: 40px; flex: 0 0 40px; place-items: center; border-radius: 12px; background: rgba(15, 118, 110, 0.1); font-size: 21px; }
+.role-row__emoji { display: grid; width: 40px; height: 40px; flex: 0 0 40px; place-items: center; border-radius: 12px; background: rgba(51, 65, 85, 0.1); font-size: 21px; }
 .role-row__title { display: flex; align-items: center; gap: 9px; }
 .role-row p { margin: 5px 0; color: var(--ink); line-height: 1.5; }
 .role-row small { color: var(--muted); }
 .role-state { padding: 2px 8px; border-radius: 999px; background: rgba(100, 116, 139, 0.12); color: #475569; font-size: 11px; font-weight: 600; }
-.role-state--enabled { background: rgba(15, 118, 110, 0.12); color: #0f5f58; }
+.role-state--enabled { background: rgba(51, 65, 85, 0.12); color: #1e293b; }
 .role-revisions { display: flex; width: 100%; flex-direction: column; gap: 7px; padding: 12px 14px; border-radius: 12px; background: rgba(15, 23, 42, 0.035); }
 .role-revision { display: grid; grid-template-columns: 44px minmax(180px, 1fr) auto; gap: 12px; align-items: center; font-size: 12px; }
 .role-revision code { color: var(--muted); }

@@ -1,16 +1,15 @@
 <script setup lang="ts">
 import { ref, watch } from 'vue'
-import { ElImageViewer, ElMessage } from 'element-plus'
-import 'element-plus/es/components/image-viewer/style/css'
+import { showImagePreview } from 'vant'
 
 import { useAuthorizedAssets } from '../composables/useAuthorizedAssets'
+import { toastError } from '../utils/notify'
 import type { FeedbackAttachment } from '../utils/api'
 
 const props = defineProps<{ attachments: FeedbackAttachment[] }>()
 const { assetUrl, ensureAssetUrl } = useAuthorizedAssets()
 const failed = ref<Record<string, boolean>>({})
 const opening = ref<string | null>(null)
-const previewUrl = ref('')
 let openRequest = 0
 
 async function load(attachment: FeedbackAttachment) {
@@ -32,9 +31,9 @@ async function preview(attachment: FeedbackAttachment) {
   opening.value = attachment.attachment_id
   try {
     const url = await load(attachment)
-    if (request === openRequest) previewUrl.value = url
+    if (request === openRequest) showImagePreview({ images: [url], closeable: true })
   } catch {
-    if (request === openRequest) ElMessage.error('图片加载失败，请点击图片重试')
+    if (request === openRequest) toastError('图片加载失败，请点击图片重试')
   } finally {
     if (request === openRequest) opening.value = null
   }
@@ -57,13 +56,6 @@ async function preview(attachment: FeedbackAttachment) {
       <span v-else>图片加载中...</span>
     </button>
   </div>
-  <ElImageViewer
-    v-if="previewUrl"
-    :url-list="[previewUrl]"
-    teleported
-    hide-on-click-modal
-    @close="previewUrl = ''"
-  />
 </template>
 
 <style scoped>
