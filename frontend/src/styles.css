@@ -3142,8 +3142,9 @@ html[data-android-viewport="true"][data-compact-viewport="true"] {
   min-height: 0;
 }
 .app-root--student-chat .app-main--student-chat {
-  /* 面板高 = 视口 − 18px（margin 8×2 + 边框 1×2），白色填满框内 */
-  --student-panel-height: calc(var(--app-viewport-height) - 18px);
+  /* 面板高 = 视口 − 42px（margin 8×2 + 边框 1×2 + app-main 上下 padding 10+14），
+     白色填满框内；不足会被边框裁掉 */
+  --student-panel-height: calc(var(--app-viewport-height) - 42px);
   padding: 10px 14px 14px;
   background: #ffffff;
 }
@@ -3177,7 +3178,7 @@ html[data-android-viewport="true"][data-compact-viewport="true"] {
 .model-switcher {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
+  gap: 14px;
   flex: 0 0 auto;
   padding: 6px 10px;
   border: none;
