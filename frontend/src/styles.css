@@ -1568,25 +1568,11 @@ textarea {
     width 0.5s cubic-bezier(0.22, 1.3, 0.5, 1);
 }
 
-/* 输入框悬浮在流上方。不加模糊（模糊只在标题栏），但给一层白色渐变
-   衬底：消息从输入框两侧与上方滑过时渐隐可见，视觉上延伸到输入框下方；
-   遮罩层 pointer-events:none，交互由 .composer-pill 承接 */
+/* 输入框悬浮在流上方。不加任何衬底/雾层（白色矩形衬底会在输入框
+   附近显出方形边界），消息直接从输入框下方滑过，由安全空间保证
+   滚到底时不被遮挡；交互由 .composer-pill 承接 */
 .student-study-page .chat-composer {
   pointer-events: none;
-}
-
-.student-study-page .chat-composer::before {
-  content: "";
-  position: absolute;
-  left: -22px;
-  right: -22px;
-  top: -26px;
-  bottom: -6px;
-  z-index: -1;
-  pointer-events: none;
-  background: linear-gradient(to top, rgba(255, 255, 255, 0.95) 34%, rgba(255, 255, 255, 0.55) 68%, rgba(255, 255, 255, 0));
-  -webkit-mask-image: linear-gradient(to top, #000 62%, transparent);
-  mask-image: linear-gradient(to top, #000 62%, transparent);
 }
 
 /* 输入壳本体恢复交互（容器只让出空白区域给流内容点击/滚动） */
@@ -3212,7 +3198,7 @@ html[data-android-viewport="true"][data-compact-viewport="true"] {
   min-height: 0;
   gap: 6px;
   /* Keep a plain calc fallback for WebViews without CSS max()/env(). */
-  padding: 0 20px calc(10px + var(--student-system-bar-clearance, 0px));
+  padding: 0 44px calc(10px + var(--student-system-bar-clearance, 0px));
   padding-bottom: max(calc(10px + var(--student-system-bar-clearance, 0px)), env(safe-area-inset-bottom, 0px));
   /* 单层框：白底在 app-main 上，面板即内容容器；标题栏悬浮，流铺满面板 */
   border: none;
@@ -3326,9 +3312,10 @@ html[data-android-viewport="true"][data-compact-viewport="true"] {
   min-height: 32px;
   padding: 4px 10px;
 }
-.student-study-page .message-row.assistant { max-width: min(92%, 760px); }
+.student-study-page .message-row.assistant { max-width: min(88%, 760px); }
+.student-study-page .message-row.user { max-width: min(88%, 760px); }
 .student-study-page .bubble.assistant { background: transparent; border: 0; padding: 10px 0; box-shadow: none; }
-.student-study-page .bubble.user { background: #1a1a1a; color: #ffffff; border: 0; }
+.student-study-page .bubble.user { background: #1a1a1a; color: #ffffff; border: 0; border-radius: 999px; }
 .app-sidebar .sidebar-body { flex: 1 1 auto; min-height: 0; overflow-y: auto; gap: 12px; }
 .app-sidebar .sidebar-footer { flex: 0 0 auto; }
 .app-sidebar .nav-list > button {
