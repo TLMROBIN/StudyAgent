@@ -1122,6 +1122,8 @@ textarea {
 }
 
 .chat-empty-state {
+  position: relative;
+  z-index: 1;
   display: grid;
   align-content: center;
   justify-items: start;
@@ -1138,7 +1140,7 @@ textarea {
   content: "";
   position: fixed;
   inset: 0;
-  z-index: -1;
+  z-index: 0;
   pointer-events: none;
   background-image:
     radial-gradient(rgba(0, 0, 0, 0.16) 1px, transparent 1.6px),
@@ -1156,7 +1158,7 @@ textarea {
   content: "";
   position: fixed;
   inset: 0;
-  z-index: -1;
+  z-index: 0;
   pointer-events: none;
   background-image:
     radial-gradient(rgba(0, 0, 0, 0.2) 1.4px, transparent 2.1px),
@@ -3328,10 +3330,20 @@ html[data-android-viewport="true"][data-compact-viewport="true"] {
   /* Keep a plain calc fallback for WebViews without CSS max()/env(). */
   padding: 0 44px calc(10px + var(--student-system-bar-clearance, 0px));
   padding-bottom: max(calc(10px + var(--student-system-bar-clearance, 0px)), env(safe-area-inset-bottom, 0px));
-  /* 单层框：白底在 app-main 上，面板即内容容器；标题栏悬浮，流铺满面板 */
+  /* 单层框：白底在 app-main 上，面板即内容容器；标题栏悬浮，流铺满面板。
+     空会话时面板底透明，让出 app-main 白底给像素世界地图（地图在 ::before/::after
+     上以 z-index:-1 定位在 app-main 白底之上、composer 之下） */
   border: none;
   border-radius: 0;
   box-shadow: none;
+  background: transparent;
+}
+
+/* 有消息/材料后地图随空态一起消失，面板恢复白底（滚动内容需要不透明白底） */
+.student-study-page .chat-panel:has(.message-row),
+.student-study-page .chat-panel:has(.campus-material),
+.student-study-page .chat-panel:has(.chat-composer:not(.chat-composer--centered)) {
+  background: #ffffff;
 }
 .student-study-page .chat-reading-area {
   /* 面板高全部给流（标题栏已悬浮），顶部 pad 让首条消息不被标题栏压住 */
