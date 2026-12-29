@@ -2558,7 +2558,7 @@ async function runMessage(
     failure_reason: null,
     attachment,
   })
-  messages.value.push({ role: 'assistant', content: '', assets: [], suggested_replies: [], deep_reasoning: pending.deepReasoning })
+  messages.value.push({ role: 'assistant', content: '', assets: [], suggested_replies: [], deep_reasoning: pending.deepReasoning, pending_reply: true })
   queueScrollToBottom()
 
   // 后端按句子边界与安全校验闸门成批发射 chunk；这里把已到达的文本平滑成
@@ -2654,6 +2654,7 @@ async function runMessage(
           const last = messages.value[messages.value.length - 1]
           if (last && last.role === 'assistant' && typeof data.content === 'string') {
             if (typeof data.hint_id === 'string') last.hint_id = data.hint_id
+            last.pending_reply = false
             // 服务器成批发射的文本先进平滑器，按节奏追加到气泡
             streamSmoother.push(last.content ? data.content : data.content.replace(/^\s+/, ''))
           }
@@ -2663,6 +2664,7 @@ async function runMessage(
           if (last?.role === 'assistant' && typeof data.summary === 'string') {
             last.reasoning_progress = data.summary
             if (typeof data.elapsed_seconds === 'number') last.reasoning_elapsed = data.elapsed_seconds
+            if (last.pending_reply) last.pending_reply = false
           }
         }
         if (event === 'learning_summary') {
@@ -3208,6 +3210,16 @@ onMounted(async () => {
               <button v-if="assetFailed(item.attachment)" type="button" class="ghost-button" @click="retryMessageAttachment(item.attachment)">重试加载题图</button>
             </div>
             <p v-if="item.error" class="chat-error" role="alert">{{ item.error }}</p>
+            <div
+              v-if="item.role === 'assistant' && item.pending_reply && !item.content"
+              class="assistant-loading"
+              role="status"
+              aria-label="正在准备回复"
+            >
+              <span class="assistant-loading__dot"></span>
+              <span class="assistant-loading__dot"></span>
+              <span class="assistant-loading__dot"></span>
+            </div>
             <div class="message-body" :id="item.id ? 'msg-'+item.id : undefined" :data-hint-id="item.hint_id || undefined" v-html="renderMessageBody(item.content, item.assets || [])"></div>
             <PhysicsLinks v-if="form.subject==='物理' && item.role==='assistant' && item.physics_resources && item.id && currentConversationId && !contextUnavailable && !currentConversationArchived" :key="item.id" :message="item.id" :conversation="currentConversationId" :scroll="scrollPosition" />
             <p

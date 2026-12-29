@@ -72,6 +72,8 @@ export interface ChatMessageRead {
   learning_summary?: string
   deep_reasoning?: boolean
   error?: string
+  /** 前端本地标记：AI 已入列但还没有任何回复内容（加载动画期间） */
+  pending_reply?: boolean
 }
 
 export interface AgentRoleSnapshot {
