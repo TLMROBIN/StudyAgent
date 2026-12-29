@@ -3216,9 +3216,7 @@ onMounted(async () => {
               role="status"
               aria-label="正在准备回复"
             >
-              <span class="assistant-loading__dot"></span>
-              <span class="assistant-loading__dot"></span>
-              <span class="assistant-loading__dot"></span>
+              <span v-for="i in 9" :key="i" class="assistant-loading__dot"></span>
             </div>
             <div class="message-body" :id="item.id ? 'msg-'+item.id : undefined" :data-hint-id="item.hint_id || undefined" v-html="renderMessageBody(item.content, item.assets || [])"></div>
             <PhysicsLinks v-if="form.subject==='物理' && item.role==='assistant' && item.physics_resources && item.id && currentConversationId && !contextUnavailable && !currentConversationArchived" :key="item.id" :message="item.id" :conversation="currentConversationId" :scroll="scrollPosition" />

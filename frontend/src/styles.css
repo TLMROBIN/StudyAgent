@@ -1161,8 +1161,10 @@ textarea {
   background-size: 760px 384px;
   background-repeat: repeat-x;
   background-position: 0 100%;
-  -webkit-mask-image: linear-gradient(to top, #000 55%, transparent 100%);
-  mask-image: linear-gradient(to top, #000 55%, transparent 100%);
+  -webkit-mask-image: linear-gradient(to top, #000 55%, transparent 100%), linear-gradient(to right, transparent 0, #000 9%, #000 91%, transparent 100%);
+  -webkit-mask-composite: source-in;
+  mask-image: linear-gradient(to top, #000 55%, transparent 100%), linear-gradient(to right, transparent 0, #000 9%, #000 91%, transparent 100%);
+  mask-composite: intersect;
   animation: pixel-worldmap-drift 160s linear infinite;
   opacity: 0.12;
 }
@@ -1306,38 +1308,46 @@ textarea {
 }
 
 /* AI 准备回复中的加载动画：三点呼吸，灰阶 */
+/* AI 准备回复中的加载动画：3×3 像素方阵整体斜 45° 立起（菱形轮廓），
+   九个点按行从上往下逐行闪动（灰阶，与像素视觉语言一致） */
 .assistant-loading {
-  display: inline-flex;
-  align-items: center;
+  display: inline-grid;
+  grid-template-columns: repeat(3, 8px);
+  grid-auto-rows: 8px;
   gap: 5px;
-  padding: 4px 0;
+  padding: 10px;
+  margin: 4px 0;
+  transform: rotate(45deg);
 }
 
 .assistant-loading__dot {
-  width: 7px;
-  height: 7px;
-  border-radius: 50%;
+  width: 8px;
+  height: 8px;
+  border-radius: 2px;
   background: #8a8a8a;
-  animation: assistant-loading-breathe 1.2s ease-in-out infinite;
+  animation: assistant-loading-row 1.35s ease-in-out infinite;
 }
 
-.assistant-loading__dot:nth-child(2) {
+/* 九点分三行：1-3 / 4-6 / 7-9，行间错相 0.18s，从上往下扫 */
+.assistant-loading__dot:nth-child(-n + 3) {
+  animation-delay: 0s;
+}
+
+.assistant-loading__dot:nth-child(n + 4):nth-child(-n + 6) {
   animation-delay: 0.18s;
 }
 
-.assistant-loading__dot:nth-child(3) {
+.assistant-loading__dot:nth-child(n + 7) {
   animation-delay: 0.36s;
 }
 
-@keyframes assistant-loading-breathe {
+@keyframes assistant-loading-row {
   0%,
   100% {
-    opacity: 0.3;
-    transform: translateY(0);
+    opacity: 0.25;
   }
-  40% {
+  30% {
     opacity: 1;
-    transform: translateY(-3px);
   }
 }
 
@@ -3437,7 +3447,7 @@ html[data-android-viewport="true"][data-compact-viewport="true"] {
 .student-study-page .message-row.assistant { max-width: min(88%, 760px); }
 .student-study-page .message-row.user { max-width: min(88%, 760px); }
 .student-study-page .bubble.assistant { background: transparent; border: 0; padding: 10px 0; box-shadow: none; }
-.student-study-page .bubble.user { background: #1a1a1a; color: #ffffff; border: 0; border-radius: 999px; }
+.student-study-page .bubble.user { background: #1a1a1a; color: #ffffff; border: 0; border-radius: 999px; padding: 16px 26px; }
 .app-sidebar .sidebar-body { flex: 1 1 auto; min-height: 0; overflow-y: auto; gap: 12px; align-content: center; }
 .app-sidebar .sidebar-footer { flex: 0 0 auto; }
 .app-sidebar .nav-list > button {
