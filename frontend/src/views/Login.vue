@@ -38,19 +38,22 @@ function loginWithSso() {
     <div class="login-card">
       <div class="login-card-head">
         <p class="eyebrow">Secure Access</p>
-        <h2>统一认证登录</h2>
-        <p>请使用学校统一账号登录，登录后可继续使用答疑、知识库与管理功能。</p>
+        <h2>{{ campusReopen ? CAMPUS_REOPEN : '统一认证登录' }}</h2>
+        <p v-if="campusReopen" role="status">
+          返回学校中控，在「学校智能体」中重新打开 StudyAgent。若中控无法登录，请联系学校账号管理员核对账号。
+        </p>
+        <p v-else>请使用学校统一账号登录，登录后可继续使用答疑、知识库与管理功能。</p>
       </div>
-      <p v-if="campusReopen" class="login-note" role="status">{{ CAMPUS_REOPEN }}</p>
       <button
         v-if="oidcLoginEnabled"
-        class="primary-button login-submit"
+        class="login-submit"
+        :class="campusReopen ? 'secondary-button' : 'primary-button'"
         type="button"
         @click="loginWithSso"
       >
-        使用统一平台登录
+        {{ campusReopen ? '使用统一平台账号登录' : '使用统一平台登录' }}
       </button>
-      <p v-else class="login-note">统一平台登录暂未启用，请联系管理员。</p>
+      <p v-else-if="!campusReopen" class="login-note">统一平台登录暂未启用，请联系管理员。</p>
     </div>
   </section>
 </template>
