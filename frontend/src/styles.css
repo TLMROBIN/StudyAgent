@@ -1134,24 +1134,33 @@ textarea {
   padding: clamp(20px, 5vh, 48px) 0;
 }
 
-/* 空会话背景：像素世界地图。
-   地图本体是一张手工逐块绘制的点阵 SVG（data URI，内含亚欧/非洲/
-   美洲/澳洲等可辨识轮廓），以 42px 灰阶像素块渲染，整个地图缓慢
-   向右漂移（120s 一屏）；fixed 铺满面板、灰阶低对比、
-   pointer-events:none，只出现在无任何消息的新会话 */
+/* 空会话背景：像素世界地图（贴参考风格：小像素 + Bayer 抖动扩散感）。
+   地图为 data-URI SVG：矩形像素块拼出世界轮廓，陆块核心是 6px 实块、
+   边缘散布 3px 碎块形成「由密到疏的像素扩散」；只渲染下半屏
+   （bottom:0 起，高 46vh），地图缓慢向左漂移 120s 一屏。
+   纯灰阶低对比、pointer-events:none，只出现在无任何消息的新会话 */
 .chat-empty-state::before {
   content: "";
-  position: fixed;
-  inset: 0;
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  height: 46vh;
   z-index: 0;
+  overflow: hidden;
   pointer-events: none;
-  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='640' height='320' viewBox='0 0 640 320'%3E%3Crect width='640' height='320' fill='none'/%3E%3Cg fill='%23000000' fill-opacity='0.13'%3E%3C!-- 北美 --%3E%3Crect x='60' y='40' width='26' height='18'/%3E%3Crect x='52' y='58' width='34' height='22'/%3E%3Crect x='48' y='80' width='30' height='18'/%3E%3Crect x='72' y='98' width='20' height='26'/%3E%3Crect x='78' y='124' width='16' height='30'/%3E%3Crect x='40' y='58' width='12' height='26'/%3E%3C!-- 格陵兰 --%3E%3Crect x='118' y='30' width='16' height='14'/%3E%3Crect x='122' y='44' width='10' height='8'/%3E%3C!-- 南美 --%3E%3Crect x='104' y='168' width='18' height='24'/%3E%3Crect x='100' y='192' width='22' height='28'/%3E%3Crect x='106' y='220' width='14' height='26'/%3E%3Crect x='110' y='246' width='8' height='18'/%3E%3C!-- 欧洲 --%3E%3Crect x='282' y='44' width='18' height='14'/%3E%3Crect x='274' y='58' width='24' height='18'/%3E%3Crect x='280' y='76' width='16' height='10'/%3E%3C!-- 非洲 --%3E%3Crect x='284' y='104' width='26' height='20'/%3E%3Crect x='280' y='124' width='30' height='26'/%3E%3Crect x='286' y='150' width='20' height='28'/%3E%3Crect x='292' y='178' width='12' height='22'/%3E%3Crect x='316' y='120' width='12' height='18'/%3E%3C!-- 亚洲 --%3E%3Crect x='330' y='36' width='60' height='22'/%3E%3Crect x='318' y='58' width='76' height='26'/%3E%3Crect x='330' y='84' width='56' height='20'/%3E%3Crect x='348' y='104' width='34' height='18'/%3E%3Crect x='392' y='60' width='26' height='16'/%3E%3Crect x='404' y='84' width='18' height='14'/%3E%3Crect x='424' y='96' width='12' height='18'/%3E%3Crect x='444' y='70' width='20' height='22'/%3E%3Crect x='470' y='82' width='14' height='16'/%3E%3C!-- 东南亚群岛 --%3E%3Crect x='432' y='126' width='12' height='8'/%3E%3Crect x='450' y='132' width='10' height='8'/%3E%3Crect x='466' y='128' width='8' height='6'/%3E%3C!-- 澳洲 --%3E%3Crect x='472' y='176' width='26' height='16'/%3E%3Crect x='466' y='192' width='30' height='12'/%3E%3Crect x='478' y='204' width='16' height='8'/%3E%3Crect x='510' y='188' width='8' height='6'/%3E%3C!-- 日本 --%3E%3Crect x='446' y='56' width='8' height='12'/%3E%3Crect x='452' y='68' width='6' height='8'/%3E%3C!-- 英国 --%3E%3Crect x='268' y='40' width='8' height='10'/%3E%3C!-- 新西兰 --%3E%3Crect x='530' y='210' width='6' height='12'/%3E%3C/g%3E%3C/svg%3E");
-  background-size: 960px 480px;
+  -webkit-mask-image: linear-gradient(to top, #000 55%, transparent 100%);
+  mask-image: linear-gradient(to top, #000 55%, transparent 100%);
+  opacity: 0.5;
+}
+
+/* 地图行进层：内嵌一个比容器宽一倍的滚动条带 */
+.chat-empty-state::before {
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='960' height='240' viewBox='0 0 960 240'%3E%3Cg fill='%23000000'%3E%3C!-- 北美：核心块 + 边缘碎块 --%3E%3Crect x='64' y='46' width='24' height='18'/%3E%3Crect x='88' y='52' width='12' height='10'/%3E%3Crect x='52' y='64' width='30' height='18'/%3E%3Crect x='46' y='82' width='22' height='12'/%3E%3Crect x='70' y='82' width='16' height='20'/%3E%3Crect x='76' y='102' width='12' height='22'/%3E%3Crect x='60' y='58' width='8' height='6'/%3E%3Crect x='94' y='44' width='8' height='6'/%3E%3Crect x='40' y='74' width='8' height='8'/%3E%3Crect x='90' y='104' width='6' height='8'/%3E%3Crect x='82' y='126' width='6' height='6'/%3E%3C!-- 格陵兰 --%3E%3Crect x='126' y='34' width='12' height='10'/%3E%3Crect x='132' y='44' width='8' height='6'/%3E%3Crect x='124' y='44' width='6' height='6'/%3E%3C!-- 南美 --%3E%3Crect x='104' y='152' width='16' height='18'/%3E%3Crect x='98' y='170' width='20' height='20'/%3E%3Crect x='104' y='190' width='14' height='18'/%3E%3Crect x='108' y='208' width='8' height='14'/%3E%3Crect x='112' y='222' width='6' height='8'/%3E%3Crect x='94' y='166' width='6' height='8'/%3E%3Crect x='120' y='188' width='6' height='8'/%3E%3C!-- 欧洲 --%3E%3Crect x='292' y='52' width='16' height='10'/%3E%3Crect x='284' y='62' width='20' height='12'/%3E%3Crect x='288' y='74' width='12' height='8'/%3E%3Crect x='278' y='58' width='6' height='6'/%3E%3Crect x='304' y='48' width='8' height='6'/%3E%3C!-- 英国 --%3E%3Crect x='272' y='50' width='8' height='8'/%3E%3Crect x='270' y='58' width='6' height='6'/%3E%3C!-- 非洲 --%3E%3Crect x='294' y='94' width='20' height='16'/%3E%3Crect x='288' y='110' width='26' height='20'/%3E%3Crect x='294' y='130' width='18' height='20'/%3E%3Crect x='300' y='150' width='12' height='16'/%3E%3Crect x='304' y='166' width='8' height='12'/%3E%3Crect x='284' y='106' width='6' height='10'/%3E%3Crect x='316' y='114' width='8' height='12'/%3E%3Crect x='322' y='106' width='6' height='8'/%3E%3Crect x='314' y='134' width='6' height='8'/%3E%3C!-- 亚洲 --%3E%3Crect x='340' y='42' width='44' height='18'/%3E%3Crect x='330' y='60' width='60' height='20'/%3E%3Crect x='340' y='80' width='46' height='16'/%3E%3Crect x='354' y='96' width='28' height='14'/%3E%3Crect x='386' y='66' width='20' height='12'/%3E%3Crect x='398' y='84' width='14' height='10'/%3E%3Crect x='416' y='92' width='10' height='14'/%3E%3Crect x='432' y='74' width='16' height='16'/%3E%3Crect x='454' y='84' width='12' height='12'/%3E%3Crect x='322' y='52' width='8' height='8'/%3E%3Crect x='446' y='64' width='8' height='8'/%3E%3Crect x='470' y='88' width='8' height='10'/%3E%3Crect x='410' y='56' width='8' height='6'/%3E%3Crect x='438' y='96' width='6' height='8'/%3E%3C!-- 日本 --%3E%3Crect x='462' y='58' width='6' height='10'/%3E%3Crect x='468' y='68' width='6' height='8'/%3E%3Crect x='462' y='78' width='4' height='6'/%3E%3C!-- 东南亚群岛 --%3E%3Crect x='436' y='112' width='10' height='6'/%3E%3Crect x='452' y='118' width='8' height='6'/%3E%3Crect x='466' y='114' width='6' height='6'/%3E%3Crect x='478' y='120' width='6' height='4'/%3E%3C!-- 澳洲 --%3E%3Crect x='472' y='148' width='22' height='12'/%3E%3Crect x='466' y='160' width='26' height='10'/%3E%3Crect x='478' y='170' width='12' height='6'/%3E%3Crect x='500' y='156' width='6' height='6'/%3E%3Crect x='462' y='152' width='6' height='6'/%3E%3C!-- 新西兰 --%3E%3Crect x='512' y='172' width='6' height='8'/%3E%3Crect x='518' y='180' width='4' height='6'/%3E%3C/g%3E%3C/svg%3E");
+  background-size: 960px 240px;
   background-repeat: repeat-x;
-  -webkit-mask-image: linear-gradient(to bottom, transparent 0, #000 12%, #000 78%, transparent 100%);
-  mask-image: linear-gradient(to bottom, transparent 0, #000 12%, #000 78%, transparent 100%);
+  background-position: 0 40%;
   animation: pixel-worldmap-drift 120s linear infinite;
-  opacity: 0.8;
 }
 
 @keyframes pixel-worldmap-drift {
