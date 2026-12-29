@@ -217,14 +217,14 @@ async function handleDeclineUserNotice() {
     <div class="ambient ambient-one"></div>
     <div class="ambient ambient-two"></div>
     <aside v-if="shellActive" :class="['app-sidebar', { 'app-sidebar--collapsed': sidebarIsCollapsed }]">
+      <div class="sidebar-head">
+        <button class="sidebar-toggle" type="button" :aria-expanded="!sidebarIsCollapsed" aria-label="展开或收起侧边栏" @click="toggleSidebar">
+          <svg class="sidebar-toggle__icon" viewBox="0 0 16 16" aria-hidden="true">
+            <path d="M10.5 3 5.5 8l5 5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" />
+          </svg>
+        </button>
+      </div>
       <div class="sidebar-body">
-        <div class="sidebar-head">
-          <button class="sidebar-toggle" type="button" :aria-expanded="!sidebarIsCollapsed" aria-label="展开或收起侧边栏" @click="toggleSidebar">
-            <svg class="sidebar-toggle__icon" viewBox="0 0 16 16" aria-hidden="true">
-              <path d="M10.5 3 5.5 8l5 5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" />
-            </svg>
-          </button>
-        </div>
         <nav class="nav-list">
           <RouterLink
             v-for="item in navigationItems"
@@ -239,7 +239,6 @@ async function handleDeclineUserNotice() {
             <span class="nav-link__label">{{ item.label }}</span>
             <span v-if="item.showUnreadDot" class="nav-unread-dot" aria-label="有未读内容"></span>
           </RouterLink>
-
         </nav>
       </div>
       <div class="sidebar-footer">

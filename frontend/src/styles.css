@@ -1220,9 +1220,10 @@ textarea {
   border: 1px solid var(--study-line);
 }
 
-/* 用户消息发送动画：从输入框位置（下方）滑升入列；AI 回复淡入 */
+/* 用户消息发送动画：从输入框位置（下方）缓慢滑升入列；
+   AI 回复纯淡入（文字随气泡内容逐字出现，气泡以淡入进场） */
 .msg-appear-enter-active {
-  transition: transform 0.45s cubic-bezier(0.22, 1.3, 0.5, 1), opacity 0.3s ease-out;
+  transition: transform 0.9s cubic-bezier(0.22, 1, 0.36, 1), opacity 0.55s ease-out;
 }
 
 .msg-appear-enter-from {
@@ -1237,6 +1238,20 @@ textarea {
 .message-row.assistant .msg-appear-enter-from,
 .bubble.assistant.msg-appear-enter-from {
   transform: none;
+}
+
+/* AI 文字淡入：流式追加进来的富文本块带轻微上浮淡入 */
+.message-row.assistant .message-body > * {
+  animation: assistant-fade-in 0.6s ease-out both;
+}
+
+@keyframes assistant-fade-in {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
 }
 
 .suggested-replies {
@@ -1632,19 +1647,29 @@ textarea {
   gap: 4px;
   width: 100%;
   padding: 6px;
-  border: 1px solid #d9d9d9;
+  border: 1px solid rgba(255, 255, 255, 0.6);
   border-radius: 28px;
-  background: #ffffff;
+  /* 云母（mica）质感：半透明白 + 背景模糊 + 顶部高光 + 柔和投影，
+     滚到输入框后面的消息会透出淡淡轮廓 */
+  background: rgba(255, 255, 255, 0.72);
+  -webkit-backdrop-filter: blur(20px) saturate(1.1);
+  backdrop-filter: blur(20px) saturate(1.1);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.85),
+    inset 0 0 0 1px rgba(255, 255, 255, 0.28),
+    0 4px 18px rgba(0, 0, 0, 0.08);
   transition:
     border-radius 0.3s cubic-bezier(0.22, 1.3, 0.5, 1),
-    border-color 0.2s,
     box-shadow 0.2s,
     padding 0.3s cubic-bezier(0.22, 1.3, 0.5, 1);
 }
 
 .input-shell:focus-within {
-  border-color: #8a8a8a;
-  box-shadow: inset 0 0 0 1px #8a8a8a;
+  border-color: rgba(255, 255, 255, 0.75);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.9),
+    inset 0 0 0 1px rgba(0, 0, 0, 0.06),
+    0 6px 22px rgba(0, 0, 0, 0.1);
 }
 
 .chat-composer--focused .input-shell {
@@ -3288,9 +3313,9 @@ html[data-android-viewport="true"][data-compact-viewport="true"] {
   flex-grow: 0.0001;
 }
 /* 流内容延伸到标题栏下方；顶部留出标题栏安全空间（滚动到最顶时
-   第一条消息完整可见），底部留输入框安全空间（约 96px：
-   输入壳 ~76px + 间隙），滚到底时最后一条消息完整可见 */
-.chat-reading-area .chat-stream { width: 100%; padding-top: 72px; padding-bottom: 96px; }
+   第一条消息完整可见），底部安全空间加大到屏幕高度约一半（内容
+   沉到屏幕中线以下即开始让位），滚到底时最后一条消息完整可见 */
+.chat-reading-area .chat-stream { width: 100%; padding-top: 72px; padding-bottom: 50vh; }
 .chat-return-latest {
   position: absolute;
   right: 12px;
@@ -3316,7 +3341,7 @@ html[data-android-viewport="true"][data-compact-viewport="true"] {
 .student-study-page .message-row.user { max-width: min(88%, 760px); }
 .student-study-page .bubble.assistant { background: transparent; border: 0; padding: 10px 0; box-shadow: none; }
 .student-study-page .bubble.user { background: #1a1a1a; color: #ffffff; border: 0; border-radius: 999px; }
-.app-sidebar .sidebar-body { flex: 1 1 auto; min-height: 0; overflow-y: auto; gap: 12px; align-content: center; }
+.app-sidebar .sidebar-body { flex: 1 1 auto; min-height: 0; overflow-y: auto; gap: 12px; }
 .app-sidebar .sidebar-footer { flex: 0 0 auto; }
 .app-sidebar .nav-list > button {
   display: flex;
@@ -4406,7 +4431,7 @@ html[data-keyboard-open="true"] .student-study-page .chat-panel {
   padding-bottom: max(8px, env(safe-area-inset-bottom, 0px));
 }
 html[data-keyboard-open="true"] .chat-reading-area .chat-stream {
-  padding-bottom: 72px;
+  padding-bottom: 44vh;
 }
 html[data-keyboard-open="true"] .app-root--student-chat .app-sidebar,
 html[data-compact-viewport="true"] .app-root--student-chat .app-sidebar {
@@ -4429,7 +4454,7 @@ html[data-compact-viewport="true"] .student-study-page .study-tool-button {
   padding-bottom: 2px;
 }
 html[data-compact-viewport="true"] .chat-reading-area .chat-stream {
-  padding-bottom: 84px;
+  padding-bottom: 50vh;
 }
 html[data-compact-viewport="true"] .student-study-page .chat-composer {
   gap: 4px;
