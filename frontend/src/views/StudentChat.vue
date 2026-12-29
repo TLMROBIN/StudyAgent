@@ -1010,6 +1010,15 @@ function openModelPicker() {
   void refreshChatModelStatuses()
 }
 
+/* 弹层开关由 vant Popover reference 点击自动切换（v-model:show）；
+   这里只负责在打开瞬间懒加载数据，避免与 vant 内部 toggle 打架 */
+watch(modelPickerOpen, (open) => {
+  if (open) {
+    void loadChatModels()
+    void refreshChatModelStatuses()
+  }
+})
+
 function modelChoiceStorageKey() {
   return `studyagent:chat-model:${authStore.user?.id ?? 'student'}`
 }
@@ -2982,7 +2991,6 @@ onMounted(async () => {
               :disabled="sending"
               :aria-label="`答疑模型：${selectedModel?.name || '默认答疑'}（${selectedModelQuota}）`"
               :title="selectedModel ? `${selectedModel.name} · ${selectedModelQuota}${selectedModelProblem ? ` · ${selectedModelProblem}` : ''}` : '选择答疑模型'"
-              @click="openModelPicker"
             >
               <svg class="model-switcher__caret" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 9l6 6 6-6" /></svg>
               <span class="model-switcher__name">{{ selectedModel?.name || '默认答疑' }}</span>
@@ -3931,37 +3939,37 @@ onMounted(async () => {
 .campus-return {min-width:44px;min-height:44px}
 
 /* 「答疑模型」展开面板：嵌在菜单内，选中项墨点标记 */
+/* 左上角模型选择弹层：与弹出菜单同一套设计语言
+   （浮层 16px 圆角投影、项 10px 圆角、选中墨点、说明弱化灰） */
 .session-model-picker {
   display: grid;
   gap: 2px;
-  margin: 2px 0 4px;
-  padding: 6px;
-  border-radius: 12px;
-  background: #f7f7f7;
+  min-width: 220px;
+  padding: 8px;
 }
 
 .session-model-picker__option {
   display: grid;
   gap: 2px;
   width: 100%;
-  min-height: 44px;
-  padding: 8px 12px;
+  min-height: 46px;
+  padding: 9px 14px;
   border: 0;
-  border-radius: 8px;
+  border-radius: 10px;
   background: transparent;
   text-align: left;
-  font-size: 13px;
+  font-size: 14px;
   color: #2b2b2b;
   cursor: pointer;
   transition: background 0.15s ease;
 }
 
 .session-model-picker__option:hover {
-  background: #ededed;
+  background: #f0f0f0;
 }
 
 .session-model-picker__option:active {
-  background: #e5e5e5;
+  background: #e8e8e8;
 }
 
 .session-model-picker__option:disabled {
