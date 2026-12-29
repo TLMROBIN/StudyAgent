@@ -908,7 +908,12 @@ function handleChatScroll() {
 
 function returnToLatest() {
   followLatest.value = true
-  scrollToBottom()
+  returnToLatestSmooth()
+}
+
+/* 回到底部：平滑滚动（与流式跟随的瞬时定位区分开，长对话不闪跳） */
+function returnToLatestSmooth() {
+  chatStreamRef.value?.scrollTo({ top: chatStreamRef.value.scrollHeight, behavior: 'smooth' })
 }
 
 function scrollToBottom() {
@@ -3913,9 +3918,19 @@ onMounted(async () => {
 .campus-material img {max-width:100%;max-height:44vh;object-fit:contain}
 .campus-return {min-width:44px;min-height:44px}
 
+/* 弹出菜单浮层（Popover teleport 到 body，须全局覆盖）：
+   大圆角 + 悬浮投影，替换 vant 默认轻投影方角 */
+body > .van-popover.van-popover {
+  border-radius: 16px;
+  box-shadow: 0 18px 48px rgba(0, 0, 0, 0.14), 0 4px 12px rgba(0, 0, 0, 0.08);
+  overflow: hidden;
+}
+
 .session-menu {
-  min-width: 220px;
-  padding: 6px;
+  min-width: 240px;
+  padding: 8px;
+  border-radius: 16px;
+  overflow: hidden;
 }
 
 .session-menu__item {
@@ -3924,24 +3939,32 @@ onMounted(async () => {
   min-height: 44px;
   padding: 10px 14px;
   border: 0;
-  border-radius: 8px;
+  border-radius: 10px;
   background: transparent;
   text-align: left;
   font-size: 14px;
-  color: inherit;
+  font-weight: 500;
+  color: #2b2b2b;
   cursor: pointer;
+  transition: background 0.15s ease;
 }
 
 .session-menu__item:hover {
-  background: rgba(0, 0, 0, 0.05);
+  background: #f0f0f0;
 }
 
+.session-menu__item:active {
+  background: #e8e8e8;
+}
+
+.session-menu__item small,
 .session-menu__item--resolve small,
 .session-menu__item--model small {
   display: block;
   margin-top: 2px;
-  color: var(--muted, #909399);
+  color: #9a9a9a;
   font-size: 12px;
+  font-weight: 400;
 }
 
 .session-menu__item--problem span:first-child {
@@ -3950,8 +3973,32 @@ onMounted(async () => {
 
 .session-menu__divider {
   height: 1px;
-  margin: 6px 8px;
-  background: var(--line, rgba(0, 0, 0, 0.08));
+  margin: 7px 10px;
+  background: #ececec;
+}
+
+/* 「完成本次思考」主操作：墨色胶囊反白，区隔于普通项 */
+.session-menu__item--resolve {
+  background: #1a1a1a;
+  color: #ffffff;
+}
+
+.session-menu__item--resolve:hover {
+  background: #333333;
+}
+
+.session-menu__item--resolve small {
+  color: rgba(255, 255, 255, 0.62);
+}
+
+/* 弹出浮层本体：大圆角 + 悬浮投影（全局样式表已覆盖，此处保留占位说明） */
+
+.session-menu__item--resolve .resolve-menu-item {
+  display: block;
+}
+
+.resolve-menu-item {
+  display: block;
 }
 
 .subject-picker {

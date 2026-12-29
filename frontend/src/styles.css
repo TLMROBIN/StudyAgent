@@ -1150,7 +1150,9 @@ textarea {
 .chat-empty-state::before {
   content: "";
   position: fixed;
-  left: 0;
+  /* 左缘对齐侧边栏右缘（随展开/收起变化），地图不钻到侧栏底下，
+     左渐隐带才能在内容区可见 */
+  left: var(--shell-sidebar-width, 0px);
   right: 0;
   bottom: 10px;
   height: 42vh;
