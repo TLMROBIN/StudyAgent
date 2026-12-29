@@ -3316,7 +3316,7 @@ html[data-android-viewport="true"][data-compact-viewport="true"] {
 .student-study-page .message-row.user { max-width: min(88%, 760px); }
 .student-study-page .bubble.assistant { background: transparent; border: 0; padding: 10px 0; box-shadow: none; }
 .student-study-page .bubble.user { background: #1a1a1a; color: #ffffff; border: 0; border-radius: 999px; }
-.app-sidebar .sidebar-body { flex: 1 1 auto; min-height: 0; overflow-y: auto; gap: 12px; }
+.app-sidebar .sidebar-body { flex: 1 1 auto; min-height: 0; overflow-y: auto; gap: 12px; align-content: center; }
 .app-sidebar .sidebar-footer { flex: 0 0 auto; }
 .app-sidebar .nav-list > button {
   display: flex;
@@ -3855,7 +3855,7 @@ summary,
 
 .chat-composer .chat-message-input--vant {
   border-color: var(--line);
-  background: #fbfcfb;
+  background: transparent;
 }
 
 .chat-composer .chat-message-input--vant:hover {
@@ -3863,7 +3863,7 @@ summary,
 }
 
 .chat-composer .chat-message-input--vant:focus {
-  background: #ffffff;
+  background: transparent;
 }
 
 .stream-hint {
