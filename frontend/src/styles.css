@@ -1132,6 +1132,72 @@ textarea {
   padding: clamp(20px, 5vh, 48px) 0;
 }
 
+/* 空会话背景：移动的像素世界地图（CSS 点阵绘制，两层反向缓移视差）。
+   纯灰阶、低对比，只出现在无任何消息的新会话 */
+.chat-empty-state::before {
+  content: "";
+  position: fixed;
+  inset: 0;
+  z-index: -1;
+  pointer-events: none;
+  background-image:
+    radial-gradient(rgba(0, 0, 0, 0.16) 1px, transparent 1.6px),
+    radial-gradient(rgba(0, 0, 0, 0.09) 1px, transparent 1.6px);
+  background-size: 26px 26px, 38px 38px;
+  background-position: 0 0, 13px 19px;
+  -webkit-mask-image: radial-gradient(ellipse 92% 78% at 50% 46%, #000 38%, transparent 78%);
+  mask-image: radial-gradient(ellipse 92% 78% at 50% 46%, #000 38%, transparent 78%);
+  animation: pixel-worldmap-drift 90s linear infinite;
+  opacity: 0.75;
+}
+
+/* 上层「陆地」点阵：用更密的点阵块拼出大块形状缓慢平移，模拟大陆漂移 */
+.chat-empty-state::after {
+  content: "";
+  position: fixed;
+  inset: 0;
+  z-index: -1;
+  pointer-events: none;
+  background-image:
+    radial-gradient(rgba(0, 0, 0, 0.2) 1.4px, transparent 2.1px),
+    radial-gradient(rgba(0, 0, 0, 0.12) 1.2px, transparent 1.9px);
+  background-size: 52px 52px, 74px 74px;
+  background-position: 0 0, 26px 35px;
+  -webkit-mask-image: radial-gradient(ellipse 70% 60% at 38% 40%, #000 22%, transparent 68%),
+    radial-gradient(ellipse 46% 52% at 74% 62%, #000 20%, transparent 66%);
+  -webkit-mask-composite: source-over;
+  mask-image: radial-gradient(ellipse 70% 60% at 38% 40%, #000 22%, transparent 68%),
+    radial-gradient(ellipse 46% 52% at 74% 62%, #000 20%, transparent 66%);
+  mask-composite: add;
+  animation: pixel-worldmap-drift-reverse 130s linear infinite;
+  opacity: 0.7;
+}
+
+@keyframes pixel-worldmap-drift {
+  from {
+    background-position: 0 0, 13px 19px;
+  }
+  to {
+    background-position: -520px -260px, -507px -241px;
+  }
+}
+
+@keyframes pixel-worldmap-drift-reverse {
+  from {
+    background-position: 0 0, 26px 35px;
+  }
+  to {
+    background-position: 624px 312px, 650px 347px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .chat-empty-state::before,
+  .chat-empty-state::after {
+    animation: none;
+  }
+}
+
 .chat-empty-copy {
   display: grid;
   gap: 10px;
@@ -1240,8 +1306,9 @@ textarea {
   transform: none;
 }
 
-/* AI 文字淡入：流式追加进来的富文本块带轻微上浮淡入 */
-.message-row.assistant .message-body > * {
+/* AI 消息整体淡入一次：气泡出现时 0.6s 淡入，之后的流式追加不再重播
+   （animation 挂在 bubble 上而非内容子块，子块追加不会重启动画） */
+.message-row.assistant .bubble.assistant {
   animation: assistant-fade-in 0.6s ease-out both;
 }
 
