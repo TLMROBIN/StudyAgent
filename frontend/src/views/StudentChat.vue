@@ -1259,6 +1259,12 @@ function pickSessionMenuCommand(command: string) {
   handleSessionMenuCommand(command)
 }
 
+/* 从更多菜单进入模型选择：先关菜单再打开左上角独立模型弹层 */
+function openModelPickerFromMenu() {
+  sessionMenuOpen.value = false
+  openModelPicker()
+}
+
 function handleSessionMenuCommand(command: string) {
   if (command === 'settings') {
     settingsOpen.value = !settingsOpen.value
@@ -1281,7 +1287,8 @@ function handleSessionMenuCommand(command: string) {
     return
   }
   if (command === 'model') {
-    openModelPicker()
+    /* 模型入口已直接绑 openModelPickerFromMenu，此处兜底 */
+    openModelPickerFromMenu()
     return
   }
   if (command === 'resolve' && showCompletionAction.value) {
@@ -2931,20 +2938,57 @@ onMounted(async () => {
     <section class="chat-panel study-surface">
       <header class="study-session-header">
         <button v-if="returnLink" class="ghost-button campus-return" @click="returnToSource">返回{{ returnLink.startsWith('/physics/') ? '练习' : '动画' }}</button>
-        <button
-          type="button"
-          class="model-switcher"
-          :class="{ 'model-switcher--problem': Boolean(selectedModelProblem) }"
-          aria-haspopup="dialog"
-          :aria-expanded="modelPickerOpen"
-          :disabled="sending"
-          :aria-label="`答疑模型：${selectedModel?.name || '默认答疑'}（${selectedModelQuota}）`"
-          :title="selectedModel ? `${selectedModel.name} · ${selectedModelQuota}${selectedModelProblem ? ` · ${selectedModelProblem}` : ''}` : '选择答疑模型'"
-          @click="openModelPicker"
+        <van-popover
+          v-model:show="modelPickerOpen"
+          placement="bottom-start"
+          teleport="body"
+          :duration="0.15"
+          :close-on-click-outside="true"
         >
-          <svg class="model-switcher__caret" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 9l6 6 6-6" /></svg>
-          <span class="model-switcher__name">{{ selectedModel?.name || '默认答疑' }}</span>
-        </button>
+          <div class="session-model-picker" role="menu" aria-label="选择答疑模型">
+            <button
+              v-for="model in chatModels"
+              :key="model.key"
+              type="button"
+              role="menuitemradio"
+              class="session-model-picker__option"
+              :aria-checked="chosenModel?.key === model.key ? 'true' : undefined"
+              :disabled="!!modelProblem(model, true)"
+              @click="chooseChatModel(model)"
+            >
+              <span class="session-model-picker__name">
+                {{ model.name }}<template v-if="model.key === defaultModel?.key">（默认）</template>
+              </span>
+              <small>{{ modelQuotaLabel(model) }}<template v-if="modelProblem(model, true)"> · {{ modelProblem(model, true) }}</template><template v-if="model.supports_deep_reasoning"> · 深度推理</template></small>
+            </button>
+            <button
+              type="button"
+              role="menuitemradio"
+              class="session-model-picker__option"
+              :aria-checked="!chosenModel ? 'true' : undefined"
+              @click="chooseChatModel(null)"
+            >
+              <span class="session-model-picker__name">默认模型自动选择</span>
+              <small>按可用额度自动路由</small>
+            </button>
+          </div>
+          <template #reference>
+            <button
+              type="button"
+              class="model-switcher"
+              :class="{ 'model-switcher--problem': Boolean(selectedModelProblem) }"
+              aria-haspopup="menu"
+              :aria-expanded="modelPickerOpen"
+              :disabled="sending"
+              :aria-label="`答疑模型：${selectedModel?.name || '默认答疑'}（${selectedModelQuota}）`"
+              :title="selectedModel ? `${selectedModel.name} · ${selectedModelQuota}${selectedModelProblem ? ` · ${selectedModelProblem}` : ''}` : '选择答疑模型'"
+              @click="openModelPicker"
+            >
+              <svg class="model-switcher__caret" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 9l6 6 6-6" /></svg>
+              <span class="model-switcher__name">{{ selectedModel?.name || '默认答疑' }}</span>
+            </button>
+          </template>
+        </van-popover>
         <div class="study-session-heading">
           <div class="study-session-title-row">
             <span class="study-stage-chip" :data-complete="currentConversationResolved">{{ sessionStageLabel }}</span>
@@ -3044,7 +3088,7 @@ onMounted(async () => {
                 class="session-menu__item session-menu__item--model"
                 :class="{ 'session-menu__item--problem': Boolean(selectedModelProblem) }"
                 :disabled="sending"
-                @click="pickSessionMenuCommand('model')"
+                @click="openModelPickerFromMenu"
               >
                 <span class="resolve-menu-item">
                   <span>答疑模型：{{ selectedModel?.name || '默认答疑' }}</span>
@@ -3410,38 +3454,6 @@ onMounted(async () => {
         </span>
         <GitHubRepoText tone="light" />
       </footer>
-
-      <van-dialog
-        :show="modelPickerOpen"
-        title="选择答疑模型"
-        class="chat-model-dialog"
-        :show-confirm-button="false"
-        :show-cancel-button="false"
-        :close-on-click-overlay="true"
-        teleport="body"
-        @update:show="modelPickerOpen = $event"
-      >
-        <div class="chat-model-options">
-          <button
-            v-for="model in chatModels"
-            :key="model.key"
-            type="button"
-            :aria-current="chosenModel?.key === model.key ? 'true' : undefined"
-            :disabled="!!modelProblem(model, true)"
-            @click="chooseChatModel(model)"
-          >
-            <strong>{{ model.name }}<template v-if="model.key === defaultModel?.key">（默认）</template></strong>
-            <small>
-              {{ modelQuotaLabel(model) }}<template v-if="modelProblem(model, true)"> · {{ modelProblem(model, true) }}</template>
-              <template v-if="model.supports_deep_reasoning"> · 支持深度推理</template>
-            </small>
-          </button>
-        </div>
-        <div class="chat-model-dialog__footer">
-          <button type="button" class="ghost-button" :aria-current="!chosenModel ? 'true' : undefined"
-            @click="chooseChatModel(null)">默认模型自动选择<template v-if="!chosenModel">（当前）</template></button>
-        </div>
-      </van-dialog>
 
       <section v-if="SHOW_RECOMMENDATION_PANEL" class="recommendation-panel">
         <div class="panel-header panel-header--stack">
@@ -3917,6 +3929,71 @@ onMounted(async () => {
 .campus-material h2 {font-size:1.1rem;margin:0 0 8px}
 .campus-material img {max-width:100%;max-height:44vh;object-fit:contain}
 .campus-return {min-width:44px;min-height:44px}
+
+/* 「答疑模型」展开面板：嵌在菜单内，选中项墨点标记 */
+.session-model-picker {
+  display: grid;
+  gap: 2px;
+  margin: 2px 0 4px;
+  padding: 6px;
+  border-radius: 12px;
+  background: #f7f7f7;
+}
+
+.session-model-picker__option {
+  display: grid;
+  gap: 2px;
+  width: 100%;
+  min-height: 44px;
+  padding: 8px 12px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  text-align: left;
+  font-size: 13px;
+  color: #2b2b2b;
+  cursor: pointer;
+  transition: background 0.15s ease;
+}
+
+.session-model-picker__option:hover {
+  background: #ededed;
+}
+
+.session-model-picker__option:active {
+  background: #e5e5e5;
+}
+
+.session-model-picker__option:disabled {
+  color: #b3b3b3;
+  cursor: not-allowed;
+}
+
+.session-model-picker__option small {
+  color: #9a9a9a;
+  font-size: 12px;
+}
+
+.session-model-picker__name {
+  display: flex;
+  align-items: center;
+  font-weight: 500;
+}
+
+/* 选中项：名字前墨点（灰阶、像素语言） */
+.session-model-picker__option[aria-checked="true"] .session-model-picker__name::before {
+  content: "";
+  flex: 0 0 auto;
+  width: 6px;
+  height: 6px;
+  margin-right: 7px;
+  background: #1a1a1a;
+}
+
+.session-model-picker__option[aria-checked="true"] {
+  background: #ededed;
+  font-weight: 600;
+}
 
 /* 弹出菜单浮层（Popover teleport 到 body，须全局覆盖）：
    大圆角 + 悬浮投影，替换 vant 默认轻投影方角 */
