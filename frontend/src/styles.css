@@ -4124,23 +4124,56 @@ summary,
   padding: 16px 18px;
 }
 
-/* 卡片操作钮（归档/置顶/删除）：透明无边框，仅保留文字色彩层级 */
-.history-drawer-content .conversation-card__actions .ghost-button {
-  background: transparent;
-  border: 0;
-  box-shadow: none;
+/* 卡片操作钮（归档/置顶/删除）：右上角一行三个无背景 icon button，
+   绝对定位避开话题文字；卡位相对定位 */
+.history-drawer-content .conversation-card {
+  position: relative;
 }
 
-.history-drawer-content .conversation-card__actions .ghost-button:disabled {
-  background: transparent;
-  border: 0;
-  box-shadow: none;
+.history-drawer-content .conversation-card__actions {
+  position: absolute;
+  top: 10px;
+  right: 10px;
+  width: auto;
+  gap: 2px;
 }
 
-.history-drawer-content .conversation-card__actions .ghost-button--danger {
-  background: transparent;
+.history-drawer-content .conversation-card .card-action-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 30px;
+  height: 30px;
+  padding: 0;
   border: 0;
-  box-shadow: none;
+  border-radius: 8px;
+  background: transparent;
+  color: #1a1a1a;
+  cursor: pointer;
+  transition: transform 120ms var(--ease-out-quart);
+}
+
+.history-drawer-content .conversation-card .card-action-btn svg {
+  display: block;
+  width: 16px;
+  height: 16px;
+}
+
+.history-drawer-content .conversation-card .card-action-btn--active {
+  color: var(--brand);
+}
+
+.history-drawer-content .conversation-card .card-action-btn--danger {
+  color: #b42318;
+}
+
+.history-drawer-content .conversation-card .card-action-btn:active {
+  transform: none;
+}
+
+.history-drawer-content .conversation-card .card-action-btn:focus-visible {
+  outline: 2px solid var(--brand);
+  outline-offset: 2px;
 }
 
 .incentive-summary-card {

@@ -3651,20 +3651,22 @@ onMounted(async () => {
               <span>{{ item.resolved ? '已解决' : '继续思考' }}</span>
             </button>
             <div class="row-actions conversation-card__actions">
-              <button type="button" class="ghost-button" :disabled="sending || archivingConversationIds.has(item.id) || deletingConversationIds.has(item.id)" :aria-label="`${item.is_archived ? '恢复对话' : '归档对话'}：${conversationTopic(item)}`" @click="toggleConversationArchive(item)">
-                {{ archivingConversationIds.has(item.id) ? '保存中...' : (item.is_archived ? '恢复' : '归档') }}
+              <button type="button" class="card-action-btn" :disabled="sending || archivingConversationIds.has(item.id) || deletingConversationIds.has(item.id)" :aria-label="`${item.is_archived ? '恢复对话' : '归档对话'}：${conversationTopic(item)}`" :title="item.is_archived ? '恢复' : '归档'" @click="toggleConversationArchive(item)">
+                <svg v-if="!item.is_archived" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="7" width="20" height="14" rx="2"/><path d="M16 21V5a2 2 0 0 0-2-2h-4a2 2 0 0 0-2 2v16"/></svg>
+                <svg v-else viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 19V5M5 12l7-7 7 7"/></svg>
               </button>
-              <button type="button" class="ghost-button" :disabled="pinningConversationIds.has(item.id)" :aria-pressed="item.is_pinned" @click="toggleConversationPin(item)">
-                {{ item.is_pinned ? '取消置顶' : '置顶' }}
+              <button type="button" class="card-action-btn" :class="{ 'card-action-btn--active': item.is_pinned }" :disabled="pinningConversationIds.has(item.id)" :aria-pressed="item.is_pinned" :aria-label="`${item.is_pinned ? '取消置顶' : '置顶对话'}：${conversationTopic(item)}`" :title="item.is_pinned ? '取消置顶' : '置顶'" @click="toggleConversationPin(item)">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 17v5"/><path d="M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1z"/></svg>
               </button>
               <button
                 type="button"
-                class="ghost-button ghost-button--danger"
+                class="card-action-btn card-action-btn--danger"
                 :disabled="sending || deletingConversationIds.has(item.id)"
                 :aria-label="`${deletingConversationIds.has(item.id) ? '正在删除' : '删除对话'}：${conversationTopic(item)}`"
+                title="删除"
                 @click="deleteConversation(item)"
               >
-                {{ deletingConversationIds.has(item.id) ? '删除中...' : '删除' }}
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 6h18"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6"/><path d="M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/><path d="M10 11v6M14 11v6"/></svg>
               </button>
             </div>
           </article>
