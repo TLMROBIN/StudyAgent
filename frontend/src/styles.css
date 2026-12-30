@@ -3449,7 +3449,7 @@ html[data-android-viewport="true"][data-compact-viewport="true"] {
 .student-study-page .message-row.assistant { max-width: min(88%, 760px); }
 .student-study-page .message-row.user { max-width: min(88%, 760px); }
 .student-study-page .bubble.assistant { background: transparent; border: 0; padding: 10px 0; box-shadow: none; }
-.student-study-page .bubble.user { background: #1a1a1a; color: #ffffff; border: 0; border-radius: 999px; }
+.student-study-page .bubble.user { background: #1a1a1a; color: #ffffff; border: 0; border-radius: 999px; padding-inline: 22px; }
 .app-sidebar .sidebar-body { flex: 1 1 auto; min-height: 0; overflow-y: auto; gap: 12px; align-content: center; }
 .app-sidebar .sidebar-footer { flex: 0 0 auto; }
 .app-sidebar .nav-list > button {
