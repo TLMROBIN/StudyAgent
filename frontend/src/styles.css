@@ -519,7 +519,7 @@ textarea {
   grid-template-rows: auto auto auto minmax(0, 1fr);
   gap: 16px;
   height: 100%;
-  padding: 20px 16px;
+  padding: 24px 20px;
 }
 
 /* 操作/筛选按钮合排一行，竖细分隔线隔开两组 */
@@ -537,6 +537,39 @@ textarea {
 /* 一行四钮 + 分隔线：328px 内容宽内压缩高度/内距/间距防换行 */
 .history-drawer-actions {
   gap: 6px;
+}
+
+/* 刷新 icon button：无背景圆形叉叉钮同族（34px 圆、内嵌 18px 线性图标） */
+.history-drawer-actions .icon-btn-refresh {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: 0 0 auto;
+  width: 34px;
+  height: 34px;
+  padding: 0;
+  margin-inline: 2px;
+  border: none;
+  border-radius: 50%;
+  background: transparent;
+  color: #1a1a1a;
+  cursor: pointer;
+  transition: transform 120ms var(--ease-out-quart);
+}
+
+.history-drawer-actions .icon-btn-refresh:active {
+  transform: none;
+}
+
+.history-drawer-actions .icon-btn-refresh:focus-visible {
+  outline: 2px solid var(--brand);
+  outline-offset: 2px;
+}
+
+.history-drawer-actions .icon-btn-refresh svg {
+  display: block;
+  width: 18px;
+  height: 18px;
 }
 
 .history-drawer-actions .primary-button,
