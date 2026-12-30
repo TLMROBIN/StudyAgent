@@ -3345,7 +3345,9 @@ html[data-android-viewport="true"][data-compact-viewport="true"] {
 }
 .student-study-page .study-session-header {
   /* 头部完全悬浮：不占文档流，聊天流从面板顶部铺到面板底部，
-     消息延伸进标题栏下方，标题栏用自底向上渐强的模糊盖住 */
+     消息延伸进标题栏下方。背景完全透明，模糊由 ::before/::after
+     两层 progressive blur 实现（照参考实现 workspace/playground/index.html
+     的 chat-header v14 方案：大模糊盖顶部 + 小模糊盖底部，底部归零无硬边） */
   position: absolute;
   top: 0;
   left: 0;
@@ -3357,12 +3359,35 @@ html[data-android-viewport="true"][data-compact-viewport="true"] {
   padding-block: 10px 14px;
   padding-inline: 4px;
   border: 0;
-  background: linear-gradient(to top, rgba(255, 255, 255, 0.55), rgba(255, 255, 255, 0.88) 42%, rgba(255, 255, 255, 0.95));
-  -webkit-backdrop-filter: blur(9px);
-  backdrop-filter: blur(9px);
-  -webkit-mask-image: linear-gradient(to bottom, #000 55%, transparent);
-  mask-image: linear-gradient(to bottom, #000 55%, transparent);
+  background: transparent;
   pointer-events: none;
+}
+
+/* progressive blur 层 1：大模糊（16px）盖顶部，70% 处归零 */
+.student-study-page .study-session-header::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  pointer-events: none;
+  -webkit-backdrop-filter: blur(16px) saturate(1.2);
+  backdrop-filter: blur(16px) saturate(1.2);
+  -webkit-mask-image: linear-gradient(to bottom, #000 0%, #000 30%, transparent 70%);
+  mask-image: linear-gradient(to bottom, #000 0%, #000 30%, transparent 70%);
+}
+
+/* progressive blur 层 2：小模糊（4px）盖中下部，30% 淡入、100% 归零——
+   两层在底部均渐零，无硬边 */
+.student-study-page .study-session-header::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  pointer-events: none;
+  -webkit-backdrop-filter: blur(4px) saturate(1.1);
+  backdrop-filter: blur(4px) saturate(1.1);
+  -webkit-mask-image: linear-gradient(to bottom, transparent 30%, #000 60%, transparent 100%);
+  mask-image: linear-gradient(to bottom, transparent 30%, #000 60%, transparent 100%);
 }
 
 /* 头部交互件恢复可点（遮罩层 pointer-events:none 不影响子钮） */
