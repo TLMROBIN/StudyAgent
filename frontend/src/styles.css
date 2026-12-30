@@ -5056,11 +5056,11 @@ html[data-tight-viewport="true"] .login-hero-meta > .login-note--hero {
   mask-image: radial-gradient(circle at 0 0, transparent 0 calc(var(--corner-r) - 0.5px), #000 var(--corner-r));
 }
 
-/* 出现/离场动画：非线性——入场带轻微过冲的 spring 收尾，离场干脆减速 */
+/* 出现/离场动画：非线性——入场强减速收尾（无过冲弹性），离场干脆 */
 .study-history-drawer.van-popup-slide-left-enter-active,
 .notices-popup.van-popup-slide-right-enter-active,
 .subject-picker-popup.van-popup-slide-bottom-enter-active {
-  transition: transform 0.55s cubic-bezier(0.22, 1.28, 0.36, 1) !important;
+  transition: transform 0.5s cubic-bezier(0.16, 1, 0.3, 1) !important;
 }
 
 .study-history-drawer.van-popup-slide-left-leave-active,
