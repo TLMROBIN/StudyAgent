@@ -4972,30 +4972,99 @@ html[data-tight-viewport="true"] .login-hero-meta > .login-note--hero {
   height: 18px;
 }
 
-/* ============ 弹出侧边栏背板：纯白 + 模糊（学习记录/学校通知/学科选择） ============ */
-/* 半透明白底 + backdrop blur：内容从背板后透出成柔和光斑；再垫一层不透明白渐变
-   保证可读性（越靠内容越实，边缘略透）；无纹理无图案 */
+/* ============ 弹出侧边栏：玻璃背板 + 反圆角（学习记录/学校通知/学科选择） ============ */
+/* 透明度加大（0.52）、模糊减小（10px）：背后页面透出但柔化；
+   overflow 放开供反圆角外伸（滚动全部由内层容器负责） */
 .study-history-drawer,
 .notices-popup,
 .subject-picker-popup {
-  background: rgba(255, 255, 255, 0.72) !important;
-  -webkit-backdrop-filter: blur(22px) saturate(1.1);
-  backdrop-filter: blur(22px) saturate(1.1);
+  --panel-fill: rgba(255, 255, 255, 0.52);
+  --panel-blur: blur(10px) saturate(1.05);
+  --corner-r: 28px;
+  background: var(--panel-fill) !important;
+  -webkit-backdrop-filter: var(--panel-blur);
+  backdrop-filter: var(--panel-blur);
+  overflow: visible !important;
 }
 
-/* 内容与背板之间垫一层不透明白渐变：中部几不可察，边缘薄一点透出模糊 */
+/* 反圆角：开侧两角各一枚与面板同材质的圆角片，从面板盒外伸出，
+   凹弧（圆心在面板外那侧）把面板角外的四分之一圆包住——
+   面板边界经凹弧平滑接入屏幕边缘。mask 裁形（backdrop-filter 随 mask 裁剪） */
 .study-history-drawer::before,
+.study-history-drawer::after,
 .notices-popup::before,
-.subject-picker-popup::before {
+.notices-popup::after,
+.subject-picker-popup::before,
+.subject-picker-popup::after {
   content: "";
   position: absolute;
-  inset: 0;
-  z-index: -1;
+  width: var(--corner-r);
+  height: var(--corner-r);
+  background: var(--panel-fill);
+  -webkit-backdrop-filter: var(--panel-blur);
+  backdrop-filter: var(--panel-blur);
   pointer-events: none;
-  border-radius: inherit;
-  background: linear-gradient(to bottom,
-    rgba(255, 255, 255, 0.86) 0%,
-    rgba(255, 255, 255, 0.94) 30%,
-    rgba(255, 255, 255, 0.94) 70%,
-    rgba(255, 255, 255, 0.86) 100%);
+}
+
+/* 学习记录抽屉（左，全高）：开侧右上/右下，外片贴屏幕上下缘 */
+.study-history-drawer::before {
+  top: 0;
+  right: calc(var(--corner-r) * -1);
+  -webkit-mask-image: radial-gradient(circle at 100% 100%, transparent 0 calc(var(--corner-r) - 0.5px), #000 var(--corner-r));
+  mask-image: radial-gradient(circle at 100% 100%, transparent 0 calc(var(--corner-r) - 0.5px), #000 var(--corner-r));
+}
+
+.study-history-drawer::after {
+  bottom: 0;
+  right: calc(var(--corner-r) * -1);
+  -webkit-mask-image: radial-gradient(circle at 100% 0, transparent 0 calc(var(--corner-r) - 0.5px), #000 var(--corner-r));
+  mask-image: radial-gradient(circle at 100% 0, transparent 0 calc(var(--corner-r) - 0.5px), #000 var(--corner-r));
+}
+
+/* 学校通知抽屉（右，全高）：开侧左上/左下 */
+.notices-popup::before {
+  top: 0;
+  left: calc(var(--corner-r) * -1);
+  -webkit-mask-image: radial-gradient(circle at 0 100%, transparent 0 calc(var(--corner-r) - 0.5px), #000 var(--corner-r));
+  mask-image: radial-gradient(circle at 0 100%, transparent 0 calc(var(--corner-r) - 0.5px), #000 var(--corner-r));
+}
+
+.notices-popup::after {
+  bottom: 0;
+  left: calc(var(--corner-r) * -1);
+  -webkit-mask-image: radial-gradient(circle at 0 0, transparent 0 calc(var(--corner-r) - 0.5px), #000 var(--corner-r));
+  mask-image: radial-gradient(circle at 0 0, transparent 0 calc(var(--corner-r) - 0.5px), #000 var(--corner-r));
+}
+
+/* 学科选择（底部全宽）：开侧左上/右上，外片贴屏幕左右缘。
+   自带 round 的 16px 凸角会让外片与面板接缝出豁口，改由反圆角接管角部 */
+.subject-picker-popup {
+  border-radius: 0 !important;
+}
+
+.subject-picker-popup::before {
+  top: calc(var(--corner-r) * -1);
+  left: 0;
+  -webkit-mask-image: radial-gradient(circle at 100% 0, transparent 0 calc(var(--corner-r) - 0.5px), #000 var(--corner-r));
+  mask-image: radial-gradient(circle at 100% 0, transparent 0 calc(var(--corner-r) - 0.5px), #000 var(--corner-r));
+}
+
+.subject-picker-popup::after {
+  top: calc(var(--corner-r) * -1);
+  right: 0;
+  -webkit-mask-image: radial-gradient(circle at 0 0, transparent 0 calc(var(--corner-r) - 0.5px), #000 var(--corner-r));
+  mask-image: radial-gradient(circle at 0 0, transparent 0 calc(var(--corner-r) - 0.5px), #000 var(--corner-r));
+}
+
+/* 出现/离场动画：非线性——入场带轻微过冲的 spring 收尾，离场干脆减速 */
+.study-history-drawer.van-popup-slide-left-enter-active,
+.notices-popup.van-popup-slide-right-enter-active,
+.subject-picker-popup.van-popup-slide-bottom-enter-active {
+  transition: transform 0.55s cubic-bezier(0.22, 1.28, 0.36, 1) !important;
+}
+
+.study-history-drawer.van-popup-slide-left-leave-active,
+.notices-popup.van-popup-slide-right-leave-active,
+.subject-picker-popup.van-popup-slide-bottom-leave-active {
+  transition: transform 0.26s cubic-bezier(0.5, 0, 0.75, 0.4) !important;
 }
