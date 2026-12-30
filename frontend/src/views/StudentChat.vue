@@ -3025,6 +3025,7 @@ onMounted(async () => {
             :show="subjectPickerOpen"
             position="bottom"
             round
+            class="subject-picker-popup"
             teleport="body"
             :style="{ maxHeight: '60%' }"
             @update:show="subjectPickerOpen = $event"
@@ -3033,7 +3034,7 @@ onMounted(async () => {
             <div class="subject-picker">
               <header class="subject-picker__header">
                 <strong>选择学科</strong>
-                <button type="button" class="ghost-button" aria-label="关闭学科选择" @click="subjectPickerOpen = false">关闭</button>
+                <button type="button" class="icon-btn-close" aria-label="关闭学科选择" @click="subjectPickerOpen = false"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg></button>
               </header>
               <div class="subject-picker__options" role="listbox" aria-label="可选学科">
                 <button
@@ -3184,7 +3185,7 @@ onMounted(async () => {
       >
         <header class="notices-popup__header">
           <h2>学校通知</h2>
-          <button type="button" class="ghost-button" aria-label="关闭学校通知" @click="noticesOpen = false">关闭</button>
+          <button type="button" class="icon-btn-close" aria-label="关闭学校通知" @click="noticesOpen = false"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg></button>
         </header>
         <div class="notices-popup__body">
           <article v-for="notice in notifications" :key="notice.id" class="notification-article">
@@ -3614,7 +3615,7 @@ onMounted(async () => {
             <h2>学习记录</h2>
             <p>需要时再回来查看，不打断眼前的思考。</p>
           </div>
-          <button type="button" class="study-tool-button" aria-label="关闭对话历史" @click="historyOpen = false">关闭</button>
+          <button type="button" class="icon-btn-close" aria-label="关闭对话历史" @click="historyOpen = false"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg></button>
         </header>
         <div class="history-drawer-actions">
           <button
@@ -3925,7 +3926,7 @@ onMounted(async () => {
         </div>
         <button v-if="imagePreviewError" class="ghost-button" @click="openMessageAttachment(previewAttachment)">重试加载</button>
       </div>
-      <div class="chat-image-dialog__footer"><button type="button" class="primary-button" @click="imagePreviewVisible = false">关闭题图</button></div>
+      <div class="chat-image-dialog__footer"><button type="button" class="icon-btn-close" aria-label="关闭题图" @click="imagePreviewVisible = false"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg></button></div>
     </van-dialog>
   </section>
 </template>

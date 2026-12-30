@@ -4938,3 +4938,36 @@ html[data-tight-viewport="true"] .login-hero-meta > .login-note--hero {
   flex: 0 0 auto;
   margin-left: 4px;
 }
+
+/* ============ 无背景圆形叉叉关闭 IconButton（弹层/抽屉/对话框通用） ============ */
+.icon-btn-close {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: 0 0 auto;
+  width: 34px;
+  height: 34px;
+  padding: 0;
+  border: none;
+  border-radius: 50%;
+  background: transparent;
+  color: #1a1a1a;
+  cursor: pointer;
+  transition: background 150ms var(--ease-out-quart), transform 120ms var(--ease-out-quart);
+}
+
+.icon-btn-close:active {
+  /* 按压不位移不缩放、无背景（保持无底色叉叉） */
+  transform: none;
+}
+
+.icon-btn-close:focus-visible {
+  outline: 2px solid var(--brand);
+  outline-offset: 2px;
+}
+
+.icon-btn-close svg {
+  display: block;
+  width: 18px;
+  height: 18px;
+}
