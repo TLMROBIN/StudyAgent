@@ -201,6 +201,26 @@ const incentiveSummary = ref<IncentiveSummary>({
   counters: {},
   has_unread_praise: false,
 })
+const growthProgress = computed(() => {
+  const inc = incentiveSummary.value
+  // 积分进度：next_level_points 为「升到下一级所需总积分」，满级时给满环
+  const pointsPct = inc.next_level_points != null && inc.next_level_points > 0
+    ? Math.min(1, Math.max(0, inc.total_points / inc.next_level_points))
+    : 1
+  // 等级进度：按 10 级一个周期的环内进度（封顶 1）
+  const levelPct = Math.min(1, ((inc.level - 1) % 10) / 10 + 0.1)
+  // 连续学习进度：相对个人最长纪录（无历史时满环）
+  const streakPct = inc.longest_streak_days > 0
+    ? Math.min(1, inc.current_streak_days / inc.longest_streak_days)
+    : 1
+  return { points: pointsPct, level: levelPct, streak: streakPct }
+})
+
+function ringDashOffset(pct: number): string {
+  const c = 2 * Math.PI * 19
+  return String(c * (1 - Math.min(1, Math.max(0, pct))))
+}
+
 const currentConversationId = ref<number | null>(null)
 const sending = ref(false)
 const stopping = ref(false)
@@ -3631,9 +3651,45 @@ onMounted(async () => {
           <button type="button" class="ghost-button" :class="{ 'history-filter-active': showArchived }" :aria-pressed="showArchived" @click="showArchived = true">已归档</button>
         </div>
         <RouterLink :to="`${accountPath}/growth`" class="incentive-summary-card" @click="historyOpen = false">
-          <div><span>成长积分</span><strong>{{ incentiveSummary.total_points }}</strong></div>
-          <div><span>等级</span><strong>L{{ incentiveSummary.level }}</strong></div>
-          <div><span>连续学习</span><strong>{{ incentiveSummary.current_streak_days }} 天</strong></div>
+          <div class="incentive-cell">
+            <svg class="incentive-ring" viewBox="0 0 44 44" role="img" :aria-label="`成长积分 ${incentiveSummary.total_points}，升到下一级还差 ${incentiveSummary.next_level_points ?? 0} 分`">
+              <circle class="incentive-ring__track" cx="22" cy="22" r="19"/>
+              <circle
+                class="incentive-ring__value"
+                cx="22" cy="22" r="19"
+                :stroke-dasharray="`${2 * Math.PI * 19}`"
+                :stroke-dashoffset="ringDashOffset(growthProgress.points)"
+              />
+            </svg>
+            <div class="incentive-cell__num">{{ incentiveSummary.total_points }}</div>
+            <div class="incentive-cell__label">成长积分</div>
+          </div>
+          <div class="incentive-cell">
+            <svg class="incentive-ring" viewBox="0 0 44 44" role="img" :aria-label="`等级 L${incentiveSummary.level}`">
+              <circle class="incentive-ring__track" cx="22" cy="22" r="19"/>
+              <circle
+                class="incentive-ring__value"
+                cx="22" cy="22" r="19"
+                :stroke-dasharray="`${2 * Math.PI * 19}`"
+                :stroke-dashoffset="ringDashOffset(growthProgress.level)"
+              />
+            </svg>
+            <div class="incentive-cell__num">L{{ incentiveSummary.level }}</div>
+            <div class="incentive-cell__label">等级</div>
+          </div>
+          <div class="incentive-cell">
+            <svg class="incentive-ring" viewBox="0 0 44 44" role="img" :aria-label="`连续学习 ${incentiveSummary.current_streak_days} 天`">
+              <circle class="incentive-ring__track" cx="22" cy="22" r="19"/>
+              <circle
+                class="incentive-ring__value"
+                cx="22" cy="22" r="19"
+                :stroke-dasharray="`${2 * Math.PI * 19}`"
+                :stroke-dashoffset="ringDashOffset(growthProgress.streak)"
+              />
+            </svg>
+            <div class="incentive-cell__num">{{ incentiveSummary.current_streak_days }} 天</div>
+            <div class="incentive-cell__label">连续学习</div>
+          </div>
         </RouterLink>
         <div v-if="!visibleConversations.length" class="history-empty-state">
           <strong>{{ showArchived ? '还没有归档对话' : '还没有历史对话' }}</strong>

@@ -469,29 +469,62 @@ textarea {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 7px;
-  padding: 11px;
-  border: 1px solid rgba(53, 112, 99, 0.18);
+  padding: 11px 8px;
+  border: 0;
   border-radius: 14px;
-  background: rgba(51, 65, 85, 0.07);
+  background: transparent;
   color: inherit;
   text-decoration: none;
 }
 
+/* 一行三格：环上数字、环下文字 */
 .incentive-summary-card > div {
   display: grid;
+  justify-items: center;
   gap: 3px;
   min-width: 0;
 }
 
-.incentive-summary-card span {
+.incentive-summary-card span,
+.incentive-cell__label {
   color: var(--muted);
   font-size: 0.67rem;
 }
 
-.incentive-summary-card strong {
+.incentive-summary-card strong,
+.incentive-cell__num {
   color: var(--brand);
-  font-size: 0.86rem;
+  font-size: 0.8rem;
   white-space: nowrap;
+}
+
+/* 环形进度条：44px 视窗，track 全环浅灰 + value 弧品牌色 */
+.incentive-ring {
+  width: 44px;
+  height: 44px;
+  transform: rotate(-90deg);
+}
+
+.incentive-ring__track,
+.incentive-ring__value {
+  fill: none;
+  stroke-width: 4;
+}
+
+.incentive-ring__track {
+  stroke: rgba(24, 33, 47, 0.1);
+}
+
+.incentive-ring__value {
+  stroke: var(--brand);
+  stroke-linecap: round;
+  transition: stroke-dashoffset 400ms var(--ease-out-quart);
+}
+
+.incentive-cell__num {
+  margin-top: -33px;
+  line-height: 44px;
+  height: 44px;
 }
 
 .history-drawer-content .conversation-list {
