@@ -3617,7 +3617,7 @@ onMounted(async () => {
           </div>
           <button type="button" class="icon-btn-close" aria-label="关闭对话历史" @click="historyOpen = false"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg></button>
         </header>
-        <div class="history-drawer-actions">
+        <div class="history-drawer-actions" role="group" aria-label="学习记录操作">
           <button
             type="button"
             class="primary-button"
@@ -3626,12 +3626,7 @@ onMounted(async () => {
             @click="startNewConversation()"
           >新建对话</button>
           <button type="button" class="ghost-button" @click="loadConversations">刷新</button>
-        </div>
-        <p class="composer-helper">
-          未归档对话 {{ activeConversationCount }} / {{ MAX_ACTIVE_CONVERSATIONS }}；归档后仍可查看。
-          <template v-if="activeConversationLimitReached">已达上限，请先归档或删除一个旧对话，再新建或恢复。</template>
-        </p>
-        <div class="history-drawer-actions" role="group" aria-label="筛选学习记录">
+          <span class="history-actions-divider" aria-hidden="true"></span>
           <button type="button" class="ghost-button" :class="{ 'history-filter-active': !showArchived }" :aria-pressed="!showArchived" @click="showArchived = false">历史对话</button>
           <button type="button" class="ghost-button" :class="{ 'history-filter-active': showArchived }" :aria-pressed="showArchived" @click="showArchived = true">已归档</button>
         </div>

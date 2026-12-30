@@ -516,10 +516,34 @@ textarea {
 
 .history-drawer-content {
   display: grid;
-  grid-template-rows: auto auto auto auto minmax(0, 1fr);
+  grid-template-rows: auto auto auto minmax(0, 1fr);
   gap: 16px;
   height: 100%;
   padding: 20px 16px;
+}
+
+/* 操作/筛选按钮合排一行，竖细分隔线隔开两组 */
+.history-drawer-actions {
+  flex-wrap: nowrap;
+  align-items: center;
+}
+
+.history-drawer-actions .history-actions-divider {
+  width: 1px;
+  height: 20px;
+  background: var(--line);
+}
+
+/* 一行四钮 + 分隔线：328px 内容宽内压缩高度/内距/间距防换行 */
+.history-drawer-actions {
+  gap: 6px;
+}
+
+.history-drawer-actions .primary-button,
+.history-drawer-actions .ghost-button {
+  min-height: 40px;
+  border-radius: 10px;
+  padding-inline: 12px;
 }
 
 .history-drawer-header {
@@ -527,8 +551,6 @@ textarea {
   align-items: flex-start;
   justify-content: space-between;
   gap: 14px;
-  padding-bottom: 14px;
-  border-bottom: 1px solid var(--study-line);
 }
 
 .history-drawer-header > div {
@@ -4064,8 +4086,9 @@ summary,
 }
 
 .history-drawer-content .conversation-card {
-  border-color: var(--line);
-  background: #ffffff;
+  border: 0;
+  background: transparent;
+  padding: 16px 18px;
 }
 
 .incentive-summary-card {
