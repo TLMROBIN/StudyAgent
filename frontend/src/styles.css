@@ -4971,3 +4971,31 @@ html[data-tight-viewport="true"] .login-hero-meta > .login-note--hero {
   width: 18px;
   height: 18px;
 }
+
+/* ============ 弹出侧边栏背板：纯白 + 模糊（学习记录/学校通知/学科选择） ============ */
+/* 半透明白底 + backdrop blur：内容从背板后透出成柔和光斑；再垫一层不透明白渐变
+   保证可读性（越靠内容越实，边缘略透）；无纹理无图案 */
+.study-history-drawer,
+.notices-popup,
+.subject-picker-popup {
+  background: rgba(255, 255, 255, 0.72) !important;
+  -webkit-backdrop-filter: blur(22px) saturate(1.1);
+  backdrop-filter: blur(22px) saturate(1.1);
+}
+
+/* 内容与背板之间垫一层不透明白渐变：中部几不可察，边缘薄一点透出模糊 */
+.study-history-drawer::before,
+.notices-popup::before,
+.subject-picker-popup::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  pointer-events: none;
+  border-radius: inherit;
+  background: linear-gradient(to bottom,
+    rgba(255, 255, 255, 0.86) 0%,
+    rgba(255, 255, 255, 0.94) 30%,
+    rgba(255, 255, 255, 0.94) 70%,
+    rgba(255, 255, 255, 0.86) 100%);
+}
