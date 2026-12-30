@@ -2951,7 +2951,6 @@ onMounted(async () => {
           v-model:show="modelPickerOpen"
           placement="bottom-start"
           teleport="body"
-          :duration="0.15"
           :close-on-click-outside="true"
         >
           <div class="session-model-picker" role="menu" aria-label="选择答疑模型">
@@ -3062,7 +3061,6 @@ onMounted(async () => {
             v-model:show="sessionMenuOpen"
             placement="bottom-end"
             teleport="body"
-            :duration="0.15"
             :close-on-click-outside="true"
           >
             <div class="session-menu" role="menu" aria-label="更多会话操作">
@@ -4239,5 +4237,54 @@ body > .van-popover.van-popover {
   border: 1px solid var(--line, rgba(0, 0, 0, 0.12));
   border-radius: 8px;
   overflow: hidden;
+}
+
+/* 弹出菜单动画：裁切遮罩展开——菜单内容完全静止，用 clip-path 遮罩
+   从触发钮所在角落向对角逐帧揭开（inset 对角擦除 = 菜单在原地「拓展」）。
+   teleport 到 body，用 body > 前缀覆盖 vant 的 van-popover-zoom 过渡类 */
+body > .van-popover.van-popover-zoom-enter-active,
+body > .van-popover.van-popover-zoom-leave-active {
+  transition: clip-path 0.34s cubic-bezier(0.32, 0.94, 0.36, 1);
+}
+
+body > .van-popover.van-popover-zoom-leave-active {
+  transition-duration: 0.2s;
+}
+
+/* 遮罩起点随 placement：触发钮所在角的全遮 inset 形态（top right bottom left） */
+body > .van-popover[data-popper-placement="bottom-end"],
+body > .van-popover[data-popper-placement="bottom"] { --clip-from: inset(0 100% 100% 0); }
+
+body > .van-popover[data-popper-placement="bottom-start"] { --clip-from: inset(0 0 100% 100%); }
+
+body > .van-popover[data-popper-placement="top-end"],
+body > .van-popover[data-popper-placement="top"] { --clip-from: inset(100% 100% 0 0); }
+
+body > .van-popover[data-popper-placement="top-start"] { --clip-from: inset(100% 0 0 100%); }
+
+body > .van-popover[data-popper-placement="left"] { --clip-from: inset(0 100% 0 0); }
+
+body > .van-popover[data-popper-placement="right"] { --clip-from: inset(0 0 0 100%); }
+
+/* 中和 vant 自带 zoom 的 scale/opacity（否则缩放淡入和遮罩展开叠加打架） */
+body > .van-popover.van-popover-zoom-enter-from,
+body > .van-popover.van-popover-zoom-enter-to,
+body > .van-popover.van-popover-zoom-enter-active,
+body > .van-popover.van-popover-zoom-leave-active,
+body > .van-popover.van-popover-zoom-leave-to {
+  transform: none;
+  opacity: 1;
+}
+
+body > .van-popover.van-popover-zoom-enter-from {
+  clip-path: var(--clip-from, inset(0 100% 100% 0));
+}
+
+body > .van-popover.van-popover-zoom-enter-to {
+  clip-path: inset(0 0 0 0);
+}
+
+body > .van-popover.van-popover-zoom-leave-to {
+  clip-path: var(--clip-from, inset(0 100% 100% 0));
 }
 </style>
