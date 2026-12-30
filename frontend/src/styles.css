@@ -4124,6 +4124,25 @@ summary,
   padding: 16px 18px;
 }
 
+/* 卡片操作钮（归档/置顶/删除）：透明无边框，仅保留文字色彩层级 */
+.history-drawer-content .conversation-card__actions .ghost-button {
+  background: transparent;
+  border: 0;
+  box-shadow: none;
+}
+
+.history-drawer-content .conversation-card__actions .ghost-button:disabled {
+  background: transparent;
+  border: 0;
+  box-shadow: none;
+}
+
+.history-drawer-content .conversation-card__actions .ghost-button--danger {
+  background: transparent;
+  border: 0;
+  box-shadow: none;
+}
+
 .incentive-summary-card {
   border-color: #dae1e7;
   border-radius: 12px;
