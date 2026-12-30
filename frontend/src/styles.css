@@ -3311,9 +3311,11 @@ html[data-android-viewport="true"][data-compact-viewport="true"] {
 }
 .app-root--student-chat .app-main--student-chat {
   /* 面板高 = 视口 − 42px（margin 8×2 + 边框 1×2 + app-main 上下 padding 10+14），
-     白色填满框内；不足会被边框裁掉 */
+     白色填满框内；不足会被边框裁掉。
+     顶部 padding 为 0：面板顶 = app-main 顶，标题栏 progressive blur
+     从视口顶开始，不露面板上方白边（下方 padding 保留作底部呼吸位） */
   --student-panel-height: calc(var(--app-viewport-height) - 42px);
-  padding: 10px 14px 14px;
+  padding: 0 14px 14px;
   background: #ffffff;
 }
 .student-study-page .chat-panel {
@@ -3363,11 +3365,17 @@ html[data-android-viewport="true"][data-compact-viewport="true"] {
   pointer-events: none;
 }
 
-/* progressive blur 层 1：大模糊（16px）盖顶部，70% 处归零 */
+/* progressive blur 层 1：大模糊（16px）盖顶部，70% 处归零。
+   header 定位在面板内，面板上方还有 app-main 的 11px padding 白边——
+   旧白渐变把它盖住，透明化后露成「顶部白条」。模糊层用负 top 外扩
+   盖住这段白边（含面板 1px 边框），高度等量补回 */
 .student-study-page .study-session-header::before {
   content: "";
   position: absolute;
-  inset: 0;
+  top: -11px;
+  right: 0;
+  bottom: 0;
+  left: 0;
   z-index: -1;
   pointer-events: none;
   -webkit-backdrop-filter: blur(16px) saturate(1.2);
@@ -3377,11 +3385,14 @@ html[data-android-viewport="true"][data-compact-viewport="true"] {
 }
 
 /* progressive blur 层 2：小模糊（4px）盖中下部，30% 淡入、100% 归零——
-   两层在底部均渐零，无硬边 */
+   两层在底部均渐零，无硬边。top 外扩同层 1 */
 .student-study-page .study-session-header::after {
   content: "";
   position: absolute;
-  inset: 0;
+  top: -11px;
+  right: 0;
+  bottom: 0;
+  left: 0;
   z-index: -1;
   pointer-events: none;
   -webkit-backdrop-filter: blur(4px) saturate(1.1);
