@@ -479,9 +479,10 @@ textarea {
 
 /* 一行三格：环上数字、环下文字 */
 .incentive-summary-card > div {
-  display: grid;
-  justify-items: center;
-  gap: 3px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
   min-width: 0;
 }
 
@@ -489,6 +490,9 @@ textarea {
 .incentive-cell__label {
   color: var(--muted);
   font-size: 0.67rem;
+  line-height: normal;
+  margin: 0;
+  align-self: center;
 }
 
 .incentive-summary-card strong,
@@ -496,19 +500,23 @@ textarea {
   color: var(--brand);
   font-size: 0.8rem;
   white-space: nowrap;
+  margin: 0;
+  height: auto;
+  line-height: normal;
 }
 
 /* 环形进度条：44px 视窗，track 全环浅灰 + value 弧品牌色 */
 .incentive-ring {
-  width: 44px;
-  height: 44px;
+  width: 24px;
+  height: 24px;
+  flex: 0 0 auto;
   transform: rotate(-90deg);
 }
 
 .incentive-ring__track,
 .incentive-ring__value {
   fill: none;
-  stroke-width: 4;
+  stroke-width: 5;
 }
 
 .incentive-ring__track {
@@ -522,9 +530,9 @@ textarea {
 }
 
 .incentive-cell__num {
-  margin-top: -33px;
-  line-height: 44px;
-  height: 44px;
+  margin-top: 0;
+  line-height: normal;
+  height: auto;
 }
 
 .history-drawer-content .conversation-list {
