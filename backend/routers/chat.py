@@ -75,6 +75,7 @@ from backend.services.agent_role_service import (
 )
 from backend.services.chat_attachment_service import StoredChatAttachment, chat_attachment_service
 from backend.services.chat_image_understanding_service import ImageUnderstandingResult, chat_image_understanding_service
+from backend.services.topic_guard import GuardContext, LINK, MEDICAL, REFUSALS
 from backend.services.topic_decision_audit import (
     bind_topic_message, capture_topic_context, finish_topic_audit, log_topic_decision,
     observe_topic_frame, record_topic_output, start_topic_audit,
@@ -130,7 +131,7 @@ from backend.services.suggested_reply_service import suggested_reply_service
 from backend.services.store_service import BaseStore, store
 from backend.services.subject_availability_service import SUBJECT_DISABLED_MESSAGE, get_enabled_subjects
 from backend.subjects import DIRECT_IMAGE_SUBJECT_GUIDANCE, is_valid_subject
-from backend.time_utils import now_utc
+from backend.time_utils import assume_utc, now_utc
 
 from backend.services.conversation_context import image_context_record, stored_image_context
 
@@ -668,6 +669,47 @@ def _latest_topic_turn(
         and message.delivery_status == "completed"
     ), None)
     return latest_user, assistant
+
+
+def _guard_context(
+    messages: list[Message], *, before_turn: int, current_id: int | None,
+) -> GuardContext:
+    """Only use adjacent, finished turns of the already owner-checked conversation."""
+    prior = (m for m in reversed(messages) if current_id is None or m.id < current_id)
+    blocked = None
+    depth = 0
+    reference_time = now_utc()
+    for reply, user in zip(prior, prior):
+        if not (
+            reply.role == MessageRole.ASSISTANT and user.role == MessageRole.USER
+            and user.turn_index == reply.turn_index and user.conversation_id == reply.conversation_id
+            and user.delivery_status == reply.delivery_status
+        ):
+            break
+        if not blocked and user.delivery_status == "completed" and user.turn_index == before_turn - 1:
+            return GuardContext(previous_question=user.content, previous_answer=reply.content)
+        if (
+            user.delivery_status != BLOCKED_DELIVERY_STATUS or user.turn_index != before_turn
+            or not user.created_at or (blocked and user.conversation_id != blocked.conversation_id)
+        ):
+            break
+        timestamp = assume_utc(user.created_at)
+        if not timedelta(0) <= reference_time - timestamp <= timedelta(minutes=15):
+            break
+        # Rejections reuse a turn index. The latest one supplies the only text;
+        # older consecutive refusals only limit how long short replies are held.
+        blocked = blocked or user
+        if user.failure_reason != MEDICAL:
+            break
+        depth += 1
+        if depth >= 5:
+            break
+        reference_time = timestamp
+    if blocked is None:
+        return GuardContext()
+    return GuardContext(
+        blocked_question=blocked.content, medical_depth=depth, after_link=blocked.failure_reason == LINK,
+    )
 
 
 def _topic_verification_key(message: Message) -> str:
@@ -2258,6 +2300,8 @@ async def recommend_questions(
     _ensure_subject_enabled(db, payload.subject)
     # 话题分类要在事件循环上 await；DB 查询与向量检索是同步阻塞的，放进线程池，避免卡住其他请求。
     recommendation_query = await asyncio.to_thread(_resolve_recommendation_query, db, current_user, payload)
+    if reason := GuardContext().reason(recommendation_query):
+        raise HTTPException(status_code=400, detail=REFUSALS[reason])
     decision = await _check_chat_question(
         recommendation_query,
         payload.subject,
@@ -2746,6 +2790,8 @@ async def stream_teach_back(
     conversation_id: int, payload: TeachBackSend, db: DbSession, current_user: CurrentStudent,
 ):
     ensure_chat_allowed(current_user)
+    if reason := GuardContext().reason(payload.message):
+        raise teach_back.error(422, "teach_back_invalid", REFUSALS[reason])
     admitted = teach_back.admit(db, current_user, conversation_id, payload)
     if not admitted.is_new:
         return await teach_back_stream.replay(current_user.id, payload.request_id, admitted.attempt_id)
@@ -3065,8 +3111,17 @@ async def _stream_chat(
     request.state.chat_user_turn_index = user_turn_index
     if replay_state and replayed_user_message is not None:
         request.state.chat_user_message_id = replayed_user_message.id
+    # Run before vision, cached approvals, practice exceptions and generation.
+    # Account for guard time in the topic audit, excluding the vision call.
+    guard_started = perf_counter()
+    guard = _guard_context(
+        conversation.messages if conversation is not None else [],
+        before_turn=user_turn_index, current_id=getattr(request.state, "chat_user_message_id", None),
+    )
+    veto = guard.reason(payload.message)
+    guard_elapsed = perf_counter() - guard_started
     image_models = None
-    if has_image_turn and image_content and (stored_attachment or attachment_record):
+    if not veto and has_image_turn and image_content and (stored_attachment or attachment_record):
         image_storage_key = stored_attachment.storage_key if stored_attachment else attachment_record.storage_key
         image_mime_type = stored_attachment.mime_type if stored_attachment else attachment_record.mime_type
         task_context = ""
@@ -3111,7 +3166,7 @@ async def _stream_chat(
             db.add(attachment_record)
             db.commit()
 
-    if not has_image_turn and conversation is not None:
+    if not veto and not has_image_turn and conversation is not None:
         previous_user, previous_reply = _latest_topic_turn(conversation.messages, before_turn=user_turn_index)
         previous_attachment = previous_user.attachment if previous_user is not None and previous_reply is not None else None
         if previous_attachment is not None and payload.subject in DIRECT_IMAGE_SUBJECT_GUIDANCE:
@@ -3140,7 +3195,17 @@ async def _stream_chat(
                     logger.warning("Clarification image no longer available for attachment %s", previous_attachment.id)
 
     filter_question = _build_filter_question(payload_message=payload.message, understanding=image_understanding)
-    short_circuit_image = _should_short_circuit_image_turn(
+    if image_understanding is not None and not veto:
+        guard_started = perf_counter()
+        # A summary can omit a request that was visible in the original OCR.
+        for text in dict.fromkeys((
+            filter_question, image_understanding.ocr_raw_text, image_understanding.prompt_summary,
+            image_understanding.question_text,
+        )):
+            if text and (veto := guard.reason(text)):
+                break
+        guard_elapsed += perf_counter() - guard_started
+    short_circuit_image = not veto and _should_short_circuit_image_turn(
         payload_message=payload.message,
         understanding=image_understanding,
     )
@@ -3226,9 +3291,9 @@ async def _stream_chat(
         if contextual_gate and conversation is not None else (None, None)
     )
     request.state.chat_conversation_created_at = conversation.created_at.isoformat() if conversation is not None else None
-    topic_started = perf_counter()
+    topic_started = perf_counter() - guard_elapsed
     with capture_topic_context() as audit_context, trace_first_question(True) as audit_models:
-        decision = await _check_chat_question(
+        decision = FilterDecision(False, veto) if veto else await _check_chat_question(
             filter_question,
             (image_understanding.suggested_subject if clarify_direct_image and image_understanding else None)
             or payload.subject,
@@ -3271,7 +3336,7 @@ async def _stream_chat(
     if not decision.allowed:
         bypassed_role = role_snapshot.bypassed()
         filter_blocked_total.inc()
-        refusal = filter_service.refusal_text
+        refusal = REFUSALS.get(decision.reason, filter_service.refusal_text)
         # 拒绝不是答疑回合：这一问一答对学生历史隐藏（数据库与审计仍保留）。
         if conversation is None:
             log_first_refusal(

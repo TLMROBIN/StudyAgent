@@ -124,6 +124,7 @@ def _pipeline_fingerprint() -> str:
     paths = (
         "backend/routers/chat.py", "backend/services/intent_classify_service.py",
         "backend/services/filter_service.py", "backend/services/topic_model_service.py",
+        "backend/services/topic_guard.py", "backend/services/consultation_guard.py",
     )
     return hashlib.sha256(b"".join((root / path).read_bytes() for path in paths)).hexdigest()
 

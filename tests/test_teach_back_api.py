@@ -965,3 +965,11 @@ def test_completed_replay_and_exit_survive_continuity_loss(lab):
     })
     assert result.status_code == 200 and result.json()["mode"] == "ordinary"
     assert lab.count(Message) == 2 and lab.requests == 1
+
+
+def test_teach_back_does_not_dispatch_medical_consultations(lab):
+    start = lab.start().json()
+    response = lab.send(lab.body(start, message="我头疼，布洛芬一次吃几片？"))
+    assert response.status_code == 422
+    assert "医学咨询" in response.json()["detail"]["message"]
+    assert lab.count(LLMUsageEvent) == 0 and not lab.posts

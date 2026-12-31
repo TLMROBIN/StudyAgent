@@ -45,7 +45,7 @@ def _redacted_question(text: str, student: User, *, max_chars: int = 1200) -> st
     for value in (student.full_name, student.student_no, student.username):
         if value:
             text = text.replace(value, "[已隐去]")
-    text = re.sub(r"(?i)https?://[^\s，。；]+", "[链接]", text)
+    text = re.sub(r"(?i)[a-z][a-z0-9+.-]{0,40}://[^\s，。；]+", "[链接]", text)
     text = re.sub(r"(?i)(密码|口令|验证码|token|api[_ -]?key)\s*[:=：是为]\s*[^\s，。；]+", r"\1：[已隐去]", text)
     text = re.sub(r"(?i)\b(?:bearer\s+[\w.~+/=-]+|sk-[\w-]{8,})", "[已隐去]", text)
     text = re.sub(r"(?:姓名|我叫|学号|考号)\s*[:：]?\s*[\w·-]+", "[已隐去]", text)
