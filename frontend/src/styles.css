@@ -3701,7 +3701,7 @@ html[data-android-viewport="true"][data-compact-viewport="true"] {
 /* 流内容延伸到标题栏下方；顶部留出标题栏安全空间（滚动到最顶时
    第一条消息完整可见），底部安全空间加大到屏幕高度约一半（内容
    沉到屏幕中线以下即开始让位），滚到底时最后一条消息完整可见 */
-.chat-reading-area .chat-stream { width: 100%; padding-top: 72px; padding-bottom: 50vh; }
+.chat-reading-area .chat-stream { width: 100%; padding-top: 72px; padding-bottom: 50vh; padding-inline: 14px; }
 .chat-return-latest {
   position: absolute;
   right: 12px;
