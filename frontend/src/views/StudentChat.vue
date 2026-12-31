@@ -3071,7 +3071,6 @@ onMounted(async () => {
                     <strong>{{ subject.name }}</strong>
                     <span>{{ subjectCapabilityLabel(subject) }}</span>
                   </span>
-                  <span v-if="selectedSubject?.name === subject.name" aria-hidden="true">✓</span>
                 </button>
                 <p v-if="chatSubjectsLoading" class="subject-picker__hint" role="status">学科加载中…</p>
                 <p v-else-if="!chatSubjects.length" class="subject-picker__hint" role="status">暂无可用学科</p>
@@ -4179,7 +4178,21 @@ body > .van-popover.van-popover {
 }
 
 .subject-picker__option[aria-selected='true'] {
-  background: rgba(25, 118, 111, 0.1);
+  position: relative;
+  background: #ffffff;
+  box-shadow: 0 1px 4px rgba(24, 33, 47, 0.08);
+}
+
+/* 左侧短竖线指示选中 */
+.subject-picker__option[aria-selected='true']::before {
+  content: "";
+  position: absolute;
+  left: 0;
+  top: 10px;
+  bottom: 10px;
+  width: 3px;
+  border-radius: 3px;
+  background: var(--ink);
 }
 
 .subject-picker__option:disabled {
