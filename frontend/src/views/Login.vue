@@ -130,7 +130,7 @@ function extractLoginError(error: unknown): string {
 .local-login {
   margin-top: 1.25rem;
   padding-top: 1rem;
-  border-top: 1px solid rgba(128, 128, 128, 0.25);
+  border-top: 2px solid rgba(24, 33, 47, 0.12);
   display: flex;
   flex-direction: column;
   gap: 0.6rem;
@@ -145,12 +145,19 @@ function extractLoginError(error: unknown): string {
 .local-login-input {
   width: 100%;
   padding: 0.55rem 0.75rem;
-  border: 1px solid rgba(128, 128, 128, 0.4);
-  border-radius: 8px;
-  background: transparent;
-  color: inherit;
+  border: 1px solid rgba(24, 33, 47, 0.16);
+  border-radius: 10px;
+  background: #f5f6f7;
+  color: var(--ink, #20242b);
   font: inherit;
   box-sizing: border-box;
+  transition: border-color 150ms var(--ease-out-quart, ease), background 150ms var(--ease-out-quart, ease);
+}
+
+.local-login-input:focus {
+  outline: none;
+  border-color: var(--ink, #20242b);
+  background: #ffffff;
 }
 
 .local-login-error {

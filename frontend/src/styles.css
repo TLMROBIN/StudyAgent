@@ -2320,22 +2320,32 @@ textarea {
   width: min(1280px, 100%);
   margin: 0 auto;
   padding: clamp(24px, 5vw, 56px);
+  background: #f2f2f2;
 }
 
 .login-hero,
 .login-card {
   padding: clamp(28px, 4vw, 40px);
-  border-radius: 32px;
-  border: 1px solid var(--line);
-  box-shadow: var(--shadow);
+  border-radius: 28px;
+  border: 0;
+  box-shadow: 0 16px 40px rgba(24, 33, 47, 0.1);
 }
 
 .login-hero {
   display: grid;
   align-content: center;
   gap: 18px;
-  background: rgba(19, 33, 45, 0.92);
-  color: #fff8ed;
+  background: #20242b;
+  color: #ffffff;
+}
+
+.login-hero > p {
+  margin: 0;
+  color: rgba(255, 255, 255, 0.72);
+}
+
+.login-hero .feature-list {
+  color: rgba(255, 255, 255, 0.78);
 }
 
 .login-card {
@@ -2344,7 +2354,7 @@ textarea {
   gap: 20px;
   width: min(100%, 500px);
   justify-self: end;
-  background: rgba(255, 249, 238, 0.92);
+  background: #ffffff;
 }
 
 .login-card-head {
@@ -2395,8 +2405,8 @@ textarea {
 }
 
 .login-note--hero {
-  background: rgba(255, 255, 255, 0.12);
-  color: #fff8ed;
+  background: rgba(255, 255, 255, 0.1);
+  color: rgba(255, 255, 255, 0.85);
 }
 
 .feature-list {
@@ -4462,11 +4472,11 @@ summary,
 
 .login-hero {
   border: 0;
-  background: #1a1a1a;
+  background: #20242b;
 }
 
 .login-card {
-  border-color: var(--line);
+  border: 0;
   background: #ffffff;
 }
 
@@ -5146,7 +5156,7 @@ summary,
 }
 
 .github-repo-text--dark {
-  color: #b7c8c0;
+  color: rgba(255, 255, 255, 0.66);
 }
 
 .login-hero-meta {
