@@ -113,13 +113,98 @@ export interface ChatMessageRead {
   error?: string
 }
 
+export type AgentRoleKind = 'general' | 'historical' | 'anime_original' | 'anime' | 'teacher_sim'
+export type AgentRolePraiseMode = 'warm_process' | 'balanced' | 'sparse_sharp'
+export type AgentRoleMoment = 'stuck' | 'partial_win' | 'misconception' | 'answer_seeking' | 'aha_moment'
+export type AgentRoleStyleKey =
+  | 'warm_partner_v2'
+  | 'stoic_sharp_v2'
+  | 'feynman_inspired_v2'
+  | 'blazing_senpai_v2'
+
+export const TEACHER_ROLE_DISCLOSURE = 'AI 风格模拟 · 非老师本人回复'
+
+export interface TeacherRoleMeta {
+  teacher_user_id?: number | null
+  target_classroom_ids: number[]
+  consent_confirmed: boolean
+  consent_note?: string | null
+}
+
+export interface AgentRoleStyleConfig {
+  style_key?: AgentRoleStyleKey | null
+  tone: string
+  explanation_pace: string
+  analogy_style: string
+  formality: string
+  sentence_length: string
+  traits: string[]
+  kind?: AgentRoleKind | null
+  tags?: string[] | null
+  sample_utterance?: string | null
+  disclosure?: string | null
+  persona_voice?: string | null
+  knowledge_lens?: string | null
+  catchphrases?: string[] | null
+  rolex_moments?: Partial<Record<AgentRoleMoment, string>> | null
+  praise_mode?: AgentRolePraiseMode | null
+  forbidden_habits?: string | null
+  teacher_meta?: TeacherRoleMeta | null
+}
+
 export interface AgentRoleSnapshot {
-  role_id: number
-  name: string
-  display_name: string
-  revision_id: number
-  revision: number
-  content_hash: string
+  role_id: number | null
+  name: string | null
+  display_name: string | null
+  emoji?: string | null
+  kind?: AgentRoleKind | null
+  disclosure?: string | null
+  revision_id: number | null
+  revision: number | null
+  content_hash: string | null
+  applied?: boolean
+  rewritten?: boolean
+}
+
+export function normalizeAgentRoleSnapshot(raw: unknown): AgentRoleSnapshot | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null
+  const record = raw as Record<string, unknown>
+  const roleId = typeof record.role_id === 'number' && Number.isSafeInteger(record.role_id) && record.role_id > 0
+    ? record.role_id
+    : null
+  const revisionId = typeof record.revision_id === 'number' && Number.isSafeInteger(record.revision_id) && record.revision_id > 0
+    ? record.revision_id
+    : null
+  const revision = typeof record.revision === 'number' && Number.isSafeInteger(record.revision) && record.revision > 0
+    ? record.revision
+    : null
+  const rewritten = record.rewritten === true
+  const applied = typeof record.applied === 'boolean'
+    ? record.applied
+    : Boolean(roleId && !rewritten)
+  const displayName = typeof record.display_name === 'string' && record.display_name.trim()
+    ? record.display_name.trim()
+    : (rewritten ? '导师' : null)
+  if (!applied && !rewritten) return null
+  return {
+    role_id: applied ? roleId : null,
+    name: applied && typeof record.name === 'string' ? record.name : null,
+    display_name: displayName,
+    emoji: applied && typeof record.emoji === 'string' && record.emoji.trim() ? record.emoji.trim() : null,
+    kind: applied && typeof record.kind === 'string' ? (record.kind as AgentRoleKind) : null,
+    disclosure: applied && typeof record.disclosure === 'string' && record.disclosure.trim() ? record.disclosure.trim() : null,
+    revision_id: applied ? revisionId : null,
+    revision: applied ? revision : null,
+    content_hash: applied && typeof record.content_hash === 'string' ? record.content_hash : null,
+    applied,
+    rewritten,
+  }
+}
+
+export function isRoleSnapshotApplied(snapshot: AgentRoleSnapshot | null | undefined): boolean {
+  if (!snapshot || snapshot.rewritten === true) return false
+  if (typeof snapshot.applied === 'boolean') return snapshot.applied
+  return typeof snapshot.role_id === 'number' && snapshot.role_id > 0 && Boolean(snapshot.display_name)
 }
 
 export interface AgentRolePublic {
@@ -129,6 +214,109 @@ export interface AgentRolePublic {
   emoji?: string | null
   description: string
   subjects?: string[] | null
+  kind?: AgentRoleKind | null
+  tags?: string[] | null
+  sample_utterance?: string | null
+  disclosure?: string | null
+}
+
+export interface AgentRoleRevision {
+  id: number
+  revision: number
+  style_config: AgentRoleStyleConfig
+  renderer_version: string
+  content_hash: string
+  created_at: string
+}
+
+export interface AgentRoleAdmin extends AgentRolePublic {
+  current_revision_id: number
+  is_enabled: boolean
+  sort_order: number
+  current_revision: AgentRoleRevision
+  created_at: string
+  updated_at: string
+}
+
+export interface AgentRoleDefaultTemplate {
+  name: string
+  display_name: string
+  emoji?: string | null
+  description: string
+  subjects?: string[] | null
+  sort_order: number
+  style_config: AgentRoleStyleConfig
+}
+
+export interface AgentRolePilotClassroom {
+  id: number
+  grade: number
+  name: string
+}
+
+export interface AgentRolePilotRevision extends AgentRolePublic {
+  revision_id: number
+  revision: number
+  renderer_version: string
+}
+
+export interface AgentRolePilotRead {
+  enabled: boolean
+  subjects: string[]
+  scope: 'all' | 'classrooms'
+  classroom_ids: number[]
+  approved_revision_ids: number[]
+  allow_teacher_roles: boolean
+  revision: number
+  classrooms: AgentRolePilotClassroom[]
+  enabled_revisions: AgentRolePilotRevision[]
+}
+
+export interface AgentRolePilotUpdatePayload {
+  enabled: boolean
+  subjects: string[]
+  scope: 'all' | 'classrooms'
+  classroom_ids: number[]
+  approved_revision_ids: number[]
+  allow_teacher_roles: boolean
+  expected_revision: number
+}
+
+export interface AgentRoleTeacherInterviewPayload {
+  name: string
+  display_name: string
+  emoji?: string
+  subjects?: string[]
+  teacher_user_id?: number | null
+  target_classroom_ids?: number[]
+  opening_catchphrases: string[]
+  praise_phrases: string[]
+  correction_phrases: string[]
+  board_workflow: string
+  forbidden_expressions?: string | null
+  consent_confirmed?: boolean
+  save_as_draft?: boolean
+}
+
+export interface AgentRoleTeacherDistillRead {
+  compiled_style_config: AgentRoleStyleConfig
+  rendered_prompt: string
+  rendered_chars: number
+  previews: Partial<Record<AgentRoleMoment, string>> & {
+    stuck: string
+    misconception: string
+    partial_win: string
+  }
+  draft: AgentRoleAdmin | null
+}
+
+export type ChatRetryRoleStatus = 'available' | 'unavailable' | 'none'
+
+export interface ChatRetryCheckResponse {
+  user_message_id: number
+  original_role_id: number | null
+  original_role_display_name: string | null
+  role_retry_status: ChatRetryRoleStatus
 }
 
 export type TeachBackTarget = 'reason' | 'relation' | 'diagram'
@@ -238,6 +426,7 @@ export interface StreamChatRequest {
   explicit_model?: boolean
   deep_reasoning?: boolean
   role_id?: number | null
+  retry_without_role?: boolean
   image?: File | null
   question_input_origin?: QuestionInputOrigin | null
 }
@@ -682,6 +871,69 @@ export async function fetchChatSubjects(): Promise<ChatSubjectOption[]> {
   return data
 }
 
+export async function fetchEnabledAgentRoles(subject: string): Promise<AgentRolePublic[]> {
+  const { data } = await api.get<AgentRolePublic[]>('/agent-roles/enabled', { params: { subject } })
+  return data
+}
+
+export async function fetchAgentRoles(): Promise<AgentRoleAdmin[]> {
+  const { data } = await api.get<AgentRoleAdmin[]>('/agent-roles/')
+  return data
+}
+
+export async function fetchAgentRoleDefaults(): Promise<AgentRoleDefaultTemplate[]> {
+  const { data } = await api.get<AgentRoleDefaultTemplate[]>('/agent-roles/role-defaults')
+  return data
+}
+
+export async function importAgentRoleDefaults(): Promise<{ created: number; skipped: number }> {
+  const { data } = await api.post<{ created: number; skipped: number }>('/agent-roles/import-defaults')
+  return data
+}
+
+export async function fetchAgentRolePilot(): Promise<AgentRolePilotRead> {
+  const { data } = await api.get<AgentRolePilotRead>('/agent-roles/pilot')
+  return data
+}
+
+export async function updateAgentRolePilot(payload: AgentRolePilotUpdatePayload): Promise<AgentRolePilotRead> {
+  const { data } = await api.put<AgentRolePilotRead>('/agent-roles/pilot', {
+    enabled: Boolean(payload.enabled),
+    subjects: payload.subjects,
+    scope: payload.scope,
+    classroom_ids: payload.classroom_ids,
+    approved_revision_ids: payload.approved_revision_ids,
+    allow_teacher_roles: Boolean(payload.allow_teacher_roles),
+    expected_revision: payload.expected_revision,
+  })
+  return data
+}
+
+export async function distillTeacherAgentRole(
+  payload: AgentRoleTeacherInterviewPayload,
+): Promise<AgentRoleTeacherDistillRead> {
+  const { data } = await api.post<AgentRoleTeacherDistillRead>('/agent-roles/distill-teacher', payload)
+  return data
+}
+
+export async function retryCheckChat(
+  requestId: string,
+  payload: { conversation_id: number; message: string; image_message_id?: number | null },
+): Promise<ChatRetryCheckResponse> {
+  const { data } = await api.post<ChatRetryCheckResponse>(
+    `/chat/requests/${encodeURIComponent(requestId)}/retry-check`,
+    payload,
+  )
+  return {
+    user_message_id: data.user_message_id,
+    original_role_id: typeof data.original_role_id === 'number' ? data.original_role_id : null,
+    original_role_display_name: typeof data.original_role_display_name === 'string' ? data.original_role_display_name : null,
+    role_retry_status: data.role_retry_status === 'available' || data.role_retry_status === 'unavailable'
+      ? data.role_retry_status
+      : 'none',
+  }
+}
+
 export async function fetchActiveNotifications(): Promise<NotificationItem[]> {
   const { data } = await api.get<NotificationItem[]>('/notifications/active')
   return data
@@ -942,6 +1194,9 @@ export class StreamResponseError extends Error {
     message: string, status: number, readonly code?: string,
     readonly retryAllowed = false, readonly resendAllowed = false,
     readonly currentVersion?: number,
+    readonly originalRoleId?: number | null,
+    readonly originalRoleDisplayName?: string | null,
+    readonly roleRetryStatus?: ChatRetryRoleStatus,
   ) {
     super(message)
     this.name = 'StreamResponseError'
@@ -958,9 +1213,31 @@ export class ChatGenerationInProgressError extends StreamResponseError {
 
 function streamResponseError(payload: string, status: number): StreamResponseError {
   const message = extractResponseDetail(payload, status)
-  if (status === 429 || status === 502 || status === 503) {
+  if (status === 409 || status === 429 || status === 502 || status === 503) {
     try {
       const detail = JSON.parse(payload)?.detail
+      if (status === 409 && detail && typeof detail === 'object'
+        && (detail.code === 'chat_retry_role_unavailable' || detail.code === 'chat_retry_role_mismatch')) {
+        const originalRoleId = typeof detail.original_role_id === 'number' ? detail.original_role_id : null
+        const originalRoleDisplayName = typeof detail.original_role_display_name === 'string'
+          ? detail.original_role_display_name
+          : null
+        const roleRetryStatus: ChatRetryRoleStatus = detail.role_retry_status === 'available'
+          || detail.role_retry_status === 'unavailable'
+          ? detail.role_retry_status
+          : 'none'
+        return new StreamResponseError(
+          message,
+          status,
+          detail.code,
+          false,
+          false,
+          undefined,
+          originalRoleId,
+          originalRoleDisplayName,
+          roleRetryStatus,
+        )
+      }
       if (status === 429 && detail?.code === 'chat_generation_in_progress'
         && typeof detail.active_request_id === 'string'
         && detail.active_request_id.length > 0 && detail.active_request_id.length <= 64) {
@@ -1340,7 +1617,35 @@ export async function streamChat(
   }
 }
 
-function buildStreamChatFormData(payload: StreamChatRequest): FormData {
+export function buildStreamChatJsonPayload(payload: StreamChatRequest): Record<string, unknown> {
+  const body: Record<string, unknown> = {
+    subject: payload.subject,
+    message: typeof payload.message === 'string' ? payload.message : '',
+    deep_reasoning: Boolean(payload.deep_reasoning),
+  }
+  if (typeof payload.conversation_id === 'number') body.conversation_id = payload.conversation_id
+  if (typeof payload.edit_message_id === 'number') body.edit_message_id = payload.edit_message_id
+  if (typeof payload.request_id === 'string' && payload.request_id) body.request_id = payload.request_id
+  if (payload.retry_of) body.retry_of = payload.retry_of
+  if (payload.retry_image_message_id) body.retry_image_message_id = payload.retry_image_message_id
+  if (typeof payload.llm_model === 'string' && payload.llm_model) body.llm_model = payload.llm_model
+  if (payload.explicit_model) body.explicit_model = true
+  // Only serialize retry_without_role when explicitly true to preserve legacy request fingerprints.
+  if (payload.retry_without_role === true) {
+    body.retry_without_role = true
+    body.role_id = null
+  } else if (typeof payload.role_id === 'number') {
+    body.role_id = payload.role_id
+  } else if (payload.role_id === null) {
+    body.role_id = null
+  }
+  if (isValidQuestionInputOrigin(payload.question_input_origin)) {
+    body.question_input_origin = payload.question_input_origin
+  }
+  return body
+}
+
+export function buildStreamChatFormData(payload: StreamChatRequest): FormData {
   const formData = new FormData()
   formData.append('subject', payload.subject)
   formData.append('message', typeof payload.message === 'string' ? payload.message : '')
@@ -1364,7 +1669,10 @@ function buildStreamChatFormData(payload: StreamChatRequest): FormData {
   if (payload.explicit_model) formData.append('explicit_model', 'true')
   formData.append('deep_reasoning', String(Boolean(payload.deep_reasoning)))
 
-  if (typeof payload.role_id === 'number') {
+  // Only serialize retry_without_role when explicitly true to preserve legacy request fingerprints.
+  if (payload.retry_without_role === true) {
+    formData.append('retry_without_role', 'true')
+  } else if (typeof payload.role_id === 'number') {
     formData.append('role_id', String(payload.role_id))
   }
 

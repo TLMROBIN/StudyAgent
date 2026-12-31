@@ -50,12 +50,17 @@ import {
   api,
   ChatGenerationInProgressError,
   controlTeachBack,
+  fetchEnabledAgentRoles,
+  isRoleSnapshotApplied,
+  normalizeAgentRoleSnapshot,
+  retryCheckChat,
   retryCheckTeachBack,
   StreamResponseError,
   streamTeachBack,
   type AgentRolePublic,
   type ChatModelOption,
   type ChatModelStatus,
+  type ChatRetryRoleStatus,
   type ChatSubjectOption,
   type ChatConversationRead,
   type ChatMessageAttachment,
@@ -77,6 +82,12 @@ import {
   type QuestionInputOrigin,
   type QuestionRecommendation,
 } from '../utils/api'
+import {
+  clearPreferredRoleSubject,
+  resolveRoleForExistingConversation,
+  resolveRoleForNewSession,
+  setPreferredRole,
+} from '../utils/preferredRole'
 import { isValidQuestionInputOrigin, parsePositiveIntQuery } from '../utils/questionProfile'
 import { forceLoginRedirect } from '../utils/navigation'
 import {
@@ -304,7 +315,6 @@ defineExpose({
   newQuestion: () => { if (!sending.value && !resolveSubmitting.value) startNewConversation() },
   openNotices: () => { noticesOpen.value = true },
 })
-const settingsOpen = ref(false)
 const resolveDialogVisible = ref(false)
 const resolveSubmitting = ref(false)
 const resolveReflection = ref('')
@@ -380,10 +390,47 @@ const chatSubjectsError = ref(false)
 const chatModels = ref<ChatModelOption[]>(DEFAULT_CHAT_MODELS)
 const modelPickerOpen = ref(false)
 const modelPickerTrigger = ref<HTMLButtonElement | null>(null)
+const rolePickerOpen = ref(false)
+const rolePickerTrigger = ref<HTMLButtonElement | null>(null)
 const chosenModel = shallowRef<ChatModelOption | null>(null)
 const modelCatalogLoaded = ref(false)
 let modelCatalogRequest = 0
 const agentRoles = ref<AgentRolePublic[]>([])
+let agentRolesRequestSeq = 0
+const selectedAgentRole = computed(() => (
+  form.roleId === null ? null : (agentRoles.value.find((item) => item.id === form.roleId) ?? null)
+))
+const showRoleTrigger = computed(() => (
+  agentRoles.value.length > 0
+  && !teachBackActive.value
+  && !teachBackPickerOpen.value
+  && !teachBackExitBlocksSend.value
+))
+const showEmptyRoleQuickbar = computed(() => (
+  !messages.value.length
+  && !material.value
+  && !contextUnavailable.value
+  && showRoleTrigger.value
+))
+const conversationUsedPartner = computed(() => (
+  messages.value.some((item) => item.role === 'assistant' && isRoleSnapshotApplied(item.agent_role_snapshot))
+))
+const showRoleTeachBackHint = computed(() => Boolean(
+  !teachBackActive.value
+  && !teachBackPickerOpen.value
+  && !teachBackExitBlocksSend.value
+  && !sending.value
+  && form.subject === '物理'
+  && currentConversationId.value
+  && form.roleId === null
+  && conversationUsedPartner.value
+  && !teachBack.value?.available,
+))
+const roleTriggerAriaLabel = computed(() => (
+  selectedAgentRole.value
+    ? `选择答疑搭档，当前：${selectedAgentRole.value.display_name}`
+    : '选择答疑搭档，当前：标准导师'
+))
 const chatModelStatuses = ref<Record<string, ChatModelStatus>>({})
 const modelStatusLoading = ref(false)
 const screenReaderAnnouncement = ref('')
@@ -1665,12 +1712,20 @@ interface SubmittedDraft {
   conversationId: number | null
   text: string
   imageMessageId: number | null
+  roleId: number | null
+  retryWithoutRole?: boolean
   userMessageId?: number
   resendAllowed?: boolean
   questionInputOrigin?: QuestionInputOrigin | null
 }
+interface RetryRoleCheckState {
+  originalRoleId: number | null
+  originalRoleDisplayName: string | null
+  roleRetryStatus: ChatRetryRoleStatus
+}
 const submittedDraft = shallowRef<SubmittedDraft | null>(null)
 const retryMessageId = ref<number | null>(null)
+const retryRoleCheck = ref<RetryRoleCheckState | null>(null)
 const latestFailedQuestion = computed(() => {
   const last = latestMessage.value
   const question = last?.role === 'assistant' && last.error ? messages.value[messages.value.length - 2] : last
@@ -1867,6 +1922,7 @@ function loadDraftForCurrentContext() {
 
 function restoreDraftSubmission(storageKey: string) {
   retryMessageId.value = null
+  retryRoleCheck.value = null
   let draft: SubmittedDraft | null = null
   try {
     const stored = JSON.parse(readDraftStorageValue(`${storageKey}:submission`) || 'null')
@@ -1875,6 +1931,10 @@ function restoreDraftSubmission(storageKey: string) {
       && (stored.imageMessageId === null || (Number.isInteger(stored.imageMessageId) && stored.imageMessageId >= 0))) {
       draft = {
         ...stored,
+        roleId: typeof stored.roleId === 'number' && Number.isSafeInteger(stored.roleId) && stored.roleId > 0
+          ? stored.roleId
+          : null,
+        retryWithoutRole: false,
         questionInputOrigin: isValidQuestionInputOrigin(stored.questionInputOrigin)
           ? stored.questionInputOrigin
           : null,
@@ -1887,23 +1947,30 @@ function restoreDraftSubmission(storageKey: string) {
       || !draft.conversationId || draft.conversationId !== currentConversationId.value
       || storageKey !== buildDraftStorageKey()) return
     try {
-      const { data } = await api.post<{ user_message_id: number }>(
-        `/chat/requests/${encodeURIComponent(draft.requestId)}/retry-check`,
-        { conversation_id: draft.conversationId, message: draft.text, image_message_id: draft.imageMessageId },
-      )
+      const data = await retryCheckChat(draft.requestId, {
+        conversation_id: draft.conversationId,
+        message: draft.text,
+        image_message_id: draft.imageMessageId,
+      })
       if (submittedDraft.value === draft && storageKey === buildDraftStorageKey()) {
         retryMessageId.value = data.user_message_id
+        retryRoleCheck.value = {
+          originalRoleId: data.original_role_id,
+          originalRoleDisplayName: data.original_role_display_name,
+          roleRetryStatus: data.role_retry_status,
+        }
       }
     } catch { /* Keep the original draft and require an edit for a new question. */ }
   })
 }
 
 function rememberDraftSubmission(storageKey: string, pending: PendingChat, resendAllowed = false) {
-  const draft = {
+  const draft: SubmittedDraft = {
     requestId: pending.requestId,
     conversationId: pending.conversationId,
     text: pending.message,
     imageMessageId: pending.hadImage ? pending.userMessageId ?? 0 : null,
+    roleId: pending.roleId,
     userMessageId: pending.userMessageId,
     resendAllowed,
     questionInputOrigin: isValidQuestionInputOrigin(pending.questionInputOrigin)
@@ -1911,6 +1978,7 @@ function rememberDraftSubmission(storageKey: string, pending: PendingChat, resen
       : null,
   }
   retryMessageId.value = null
+  retryRoleCheck.value = null
   submittedDraft.value = draft
   writeDraftStorageValue(`${storageKey}:submission`, JSON.stringify(draft))
 }
@@ -1989,6 +2057,7 @@ async function restoreLatestDraftContext(): Promise<boolean> {
 function clearSubmittedDraft(storageKey: string) {
   submittedDraft.value = null
   retryMessageId.value = null
+  retryRoleCheck.value = null
   removeDraft(storageKey)
   activeDraftStorageKey.value = buildDraftStorageKey()
   removeDraft(activeDraftStorageKey.value)
@@ -2246,21 +2315,124 @@ function modelQuotaLabel(model?: ChatModelOption): string {
   return '今日额度未知'
 }
 
-async function loadAgentRoles(subject = form.subject) {
+function preferredRoleStorage() {
+  try {
+    return typeof window !== 'undefined' && typeof window.localStorage !== 'undefined'
+      ? window.localStorage
+      : null
+  } catch {
+    return null
+  }
+}
+
+function assistantBubbleAttribution(item: ChatMessageRead): {
+  label: string
+  disclosure: string | null
+  isPartner: boolean
+} {
+  const snapshot = item.agent_role_snapshot
+  if (isRoleSnapshotApplied(snapshot)) {
+    const name = snapshot?.display_name?.trim() || '导师'
+    const emoji = snapshot?.emoji?.trim()
+    return {
+      label: emoji ? `${emoji} ${name}` : name,
+      disclosure: snapshot?.disclosure?.trim() || null,
+      isPartner: true,
+    }
+  }
+  return {
+    label: '导师',
+    disclosure: null,
+    isPartner: false,
+  }
+}
+
+function openRolePicker() {
+  if (sending.value || !showRoleTrigger.value) return
+  rolePickerOpen.value = true
+}
+
+function chooseAgentRole(roleId: number | null, options: { persist?: boolean } = {}) {
+  if (sending.value || teachBackActive.value || teachBackPickerOpen.value || teachBackExitBlocksSend.value) return
+  if (roleId !== null && !agentRoles.value.some((item) => item.id === roleId)) {
+    roleId = null
+  }
+  form.roleId = roleId
+  if (options.persist !== false && form.subject) {
+    setPreferredRole(preferredRoleStorage(), authStore.user?.id, form.subject, roleId)
+  }
+  rolePickerOpen.value = false
+  const chosen = roleId === null ? null : agentRoles.value.find((item) => item.id === roleId)
+  screenReaderAnnouncement.value = chosen
+    ? `已切换答疑搭档为 ${chosen.display_name}`
+    : '已切回标准导师'
+}
+
+function startNewQuestionWithStandardTutor() {
+  if (sending.value || teachBackSending.value || resolveSubmitting.value) return
+  startNewConversation({ subject: form.subject, forceStandardRole: true })
+}
+
+async function loadAgentRoles(
+  subject = form.subject,
+  options: { mode?: 'new_or_refresh' | 'existing_conversation' | 'refresh_only'; forceStandard?: boolean } = {},
+) {
+  const reqSeq = ++agentRolesRequestSeq
+  const mode = options.mode ?? 'new_or_refresh'
   if (!subject) {
     agentRoles.value = []
+    form.roleId = null
     return
   }
   try {
-    const { data } = await api.get<AgentRolePublic[]>('/agent-roles/enabled', { params: { subject } })
+    const data = await fetchEnabledAgentRoles(subject)
+    if (reqSeq !== agentRolesRequestSeq || subject !== form.subject) return
     agentRoles.value = data
-    if (form.roleId !== null && !data.some((item) => item.id === form.roleId)) {
+    if (options.forceStandard) {
       form.roleId = null
+      return
+    }
+    if (mode === 'existing_conversation') {
+      form.roleId = resolveRoleForExistingConversation(messages.value, data)
+      return
+    }
+    if (mode === 'refresh_only') {
+      if (form.roleId !== null && !data.some((item) => item.id === form.roleId)) {
+        clearPreferredRoleSubject(preferredRoleStorage(), authStore.user?.id, subject)
+        form.roleId = null
+      }
+      return
+    }
+    const resolved = resolveRoleForNewSession(
+      preferredRoleStorage(),
+      authStore.user?.id,
+      subject,
+      data,
+      true,
+    )
+    form.roleId = resolved.roleId
+    if (resolved.fallbackReason === 'unavailable') {
+      ElMessage.info('原选答疑搭档当前不可用，本次已切回标准导师。')
     }
   } catch (error) {
     console.error(error)
+    if (reqSeq !== agentRolesRequestSeq || subject !== form.subject) return
     agentRoles.value = []
-    form.roleId = null
+    if (options.forceStandard || mode === 'existing_conversation') {
+      form.roleId = null
+      return
+    }
+    const resolved = resolveRoleForNewSession(
+      preferredRoleStorage(),
+      authStore.user?.id,
+      subject,
+      [],
+      false,
+    )
+    form.roleId = resolved.roleId
+    if (resolved.fallbackReason === 'network') {
+      ElMessage.info('答疑搭档列表暂时加载失败，本轮将使用标准导师。')
+    }
   }
 }
 
@@ -2333,7 +2505,7 @@ async function openConversation(
       attachment: item.attachment || null,
       assets: item.assets || [],
       suggested_replies: normalizeSuggestedReplies(item.suggested_replies),
-      agent_role_snapshot: item.agent_role_snapshot || null,
+      agent_role_snapshot: normalizeAgentRoleSnapshot(item.agent_role_snapshot),
     }))
     showTeachBackSummary(id, data.teach_back ?? null)
     if (data.has_integration_context && data.subject === '物理') await loadMaterial(id)
@@ -2357,7 +2529,7 @@ async function openConversation(
         saveTeachBackPending(authStore.user?.id, null)
       }
     }
-    await loadAgentRoles(data.subject)
+    await loadAgentRoles(data.subject, { mode: 'existing_conversation' })
     if (ticket !== conversationNavigationTicket) return false
     await preloadMessageAttachments(messages.value)
     if (ticket !== conversationNavigationTicket) return false
@@ -2473,7 +2645,7 @@ async function loadIncentiveSummary() {
   }
 }
 
-function startNewConversation(options: { subject?: string } = {}): boolean {
+function startNewConversation(options: { subject?: string; forceStandardRole?: boolean } = {}): boolean {
   if (activeConversationLimitReached.value) {
     ElMessage.warning(`${CONVERSATION_LIMIT_MESSAGE}，再新建。`)
     historyOpen.value = true
@@ -2495,11 +2667,15 @@ function startNewConversation(options: { subject?: string } = {}): boolean {
   guidanceStage.value = 'initial_guidance'
   form.subject = options.subject ?? (selectedSubject.value?.name || chatSubjects.value[0]?.name || '')
   previousSubject.value = form.subject
+  if (options.forceStandardRole) {
+    form.roleId = null
+  }
   resetPendingImage()
   clearLocalAttachmentUrls()
   resetRecommendations()
   historyOpen.value = false
   loadDraftForCurrentContext()
+  void loadAgentRoles(form.subject, options.forceStandardRole ? { forceStandard: true } : { mode: 'new_or_refresh' })
   queueScrollToBottom()
   return true
 }
@@ -2513,10 +2689,6 @@ function applyStarterPrompt(prompt: string) {
 }
 
 function handleSessionMenuCommand(command: string) {
-  if (command === 'settings') {
-    settingsOpen.value = !settingsOpen.value
-    return
-  }
   if (command === 'guide') {
     openQuickGuide?.()
     return
@@ -2624,7 +2796,7 @@ async function handleSubjectChange(nextSubject: string) {
   if (!currentConversationId.value || messages.value.length === 0) {
     previousSubject.value = nextSubject
     form.roleId = null
-    await loadAgentRoles(nextSubject)
+    await loadAgentRoles(nextSubject, { mode: 'new_or_refresh' })
     loadDraftForCurrentContext()
     return
   }
@@ -2641,15 +2813,14 @@ async function handleSubjectChange(nextSubject: string) {
     )
     if (!startNewConversation({ subject: nextSubject })) {
       form.subject = oldSubject
-      await loadAgentRoles(oldSubject)
+      await loadAgentRoles(oldSubject, { mode: 'existing_conversation' })
       loadDraftForCurrentContext()
       return
     }
-    form.roleId = null
-    await loadAgentRoles(nextSubject)
+    await loadAgentRoles(nextSubject, { mode: 'new_or_refresh' })
   } catch {
     form.subject = oldSubject
-    await loadAgentRoles(oldSubject)
+    await loadAgentRoles(oldSubject, { mode: 'existing_conversation' })
     loadDraftForCurrentContext()
   }
 }
@@ -2661,6 +2832,7 @@ interface PendingChat {
   conversationId: number | null
   historyLength: number
   deepReasoning: boolean
+  roleId: number | null
   modelKey?: string | null
   editMessageId?: number | null
   hadImage?: boolean
@@ -2720,6 +2892,12 @@ async function restorePendingChat(): Promise<boolean> {
   try { pending = JSON.parse(window.localStorage.getItem(pendingChatKey()) || 'null') } catch { /* No saved request. */ }
   if (!pending || typeof pending.requestId !== 'string' || typeof pending.message !== 'string'
     || typeof pending.subject !== 'string' || !Number.isInteger(pending.historyLength) || pending.historyLength < 0) return false
+  pending = {
+    ...pending,
+    roleId: typeof pending.roleId === 'number' && Number.isSafeInteger(pending.roleId) && pending.roleId > 0
+      ? pending.roleId
+      : null,
+  }
   let recoveredAttachment: ChatMessageAttachment | null = null
   if (pending.conversationId) {
     if (!await openConversation(pending.conversationId)) return false
@@ -3712,12 +3890,49 @@ async function sendMessage() {
   await runMessage()
 }
 
-async function retryFailedQuestion() {
+async function confirmRetryWithoutRole(displayName?: string | null): Promise<boolean> {
+  const roleLabel = displayName ? `「${displayName}」` : '原答疑搭档'
+  try {
+    await ElMessageBox.confirm(
+      `${roleLabel}已停用或变更，是否改用「标准导师」继续重试？`,
+      '原答疑搭档不可用',
+      {
+        confirmButtonText: '改用标准导师重试',
+        cancelButtonText: '取消',
+        type: 'warning',
+      },
+    )
+    return true
+  } catch {
+    return false
+  }
+}
+
+async function retryFailedQuestion(options: { forceWithoutRole?: boolean } = {}) {
   const draft = submittedDraft.value
   const question = latestFailedQuestion.value
   if (!draft || !question || !canRetryQuestion.value) return
+
+  let retryWithoutRole = options.forceWithoutRole === true
+  let frozenRoleId: number | null = retryWithoutRole ? null : draft.roleId
+  if (!retryWithoutRole && retryRoleCheck.value) {
+    if (retryRoleCheck.value.roleRetryStatus === 'unavailable') {
+      const confirmed = await confirmRetryWithoutRole(retryRoleCheck.value.originalRoleDisplayName)
+      if (!confirmed) return
+      retryWithoutRole = true
+      frozenRoleId = null
+    } else {
+      frozenRoleId = retryRoleCheck.value.originalRoleId
+    }
+  }
+
   messages.value.splice(messages.value.indexOf(question))
-  await runMessage(undefined, question.attachment ?? null, undefined, { ...draft, userMessageId: retryMessageId.value ?? undefined })
+  await runMessage(undefined, question.attachment ?? null, undefined, {
+    ...draft,
+    roleId: frozenRoleId,
+    retryWithoutRole,
+    userMessageId: retryMessageId.value ?? undefined,
+  })
 }
 
 function closeActiveReplyPreview() {
@@ -3815,6 +4030,9 @@ async function runMessage(
         : isValidQuestionInputOrigin(retry?.questionInputOrigin)
           ? retry.questionInputOrigin
           : null)
+  const frozenRoleId: number | null = retry
+    ? (retry.retryWithoutRole === true ? null : retry.roleId)
+    : (recovery ? recovery.roleId : form.roleId)
   const pending: PendingChat = recovery ?? {
     requestId: typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function' ? crypto.randomUUID() : `chat-${Date.now()}-${Math.random().toString(16).slice(2)}`,
     subject: form.subject,
@@ -3822,6 +4040,7 @@ async function runMessage(
     conversationId: currentConversationId.value,
     historyLength: messages.value.length,
     deepReasoning: form.deepReasoning && canUseDeepReasoning.value,
+    roleId: frozenRoleId,
     modelKey: chosenModel.value?.key ?? null,
     editMessageId: revision?.messageId,
     hadImage: Boolean(attachment),
@@ -3869,7 +4088,8 @@ async function runMessage(
         llm_model: pending.modelKey,
         explicit_model: Boolean(pending.modelKey),
         deep_reasoning: pending.deepReasoning,
-        role_id: form.roleId,
+        role_id: pending.roleId,
+        ...(retry?.retryWithoutRole === true ? { retry_without_role: true } : {}),
         contextETag: contextETag.value,
         request_id: pending.requestId,
         retry_of: retry?.requestId,
@@ -3908,17 +4128,23 @@ async function runMessage(
           if (typeof data.guidance_stage === 'string') {
             guidanceStage.value = data.guidance_stage
           }
+          if (bubbleActive && 'agent_role_snapshot' in data) {
+            assistantBubble.agent_role_snapshot = normalizeAgentRoleSnapshot(data.agent_role_snapshot)
+          }
           const roleStatus = typeof data.role_status === 'string' ? data.role_status : 'none'
           if (
-            form.roleId !== null
-            && ['disabled', 'not_found', 'subject_mismatch', 'misconfigured'].includes(roleStatus)
+            pending.roleId !== null
+            && ['unavailable', 'disabled', 'not_found', 'subject_mismatch', 'misconfigured'].includes(roleStatus)
           ) {
-            form.roleId = null
+            if (form.roleId === pending.roleId) {
+              form.roleId = null
+              clearPreferredRoleSubject(preferredRoleStorage(), authStore.user?.id, form.subject)
+            }
             if (!roleFallbackNotified) {
               roleFallbackNotified = true
-              ElMessage.warning('所选教学角色当前不可用，已改用默认教学风格')
+              ElMessage.warning('所选答疑搭档当前不可用，已改用标准导师')
             }
-            void loadAgentRoles()
+            void loadAgentRoles(form.subject, { mode: 'refresh_only' })
           }
         }
         if (event === 'model_route' && data.fallback === true) {
@@ -3927,6 +4153,7 @@ async function runMessage(
         }
         if (event === 'restart' && bubbleActive) {
           assistantBubble.content = ''
+          assistantBubble.agent_role_snapshot = null
           assistantBubble.suggested_replies = []
           assistantBubble.reasoning_progress = ''
           assistantBubble.reasoning_elapsed = 0
@@ -3954,6 +4181,9 @@ async function runMessage(
               void preloadAssets(last.assets)
             }
             last.content = data.content
+            if ('agent_role_snapshot' in data) {
+              last.agent_role_snapshot = normalizeAgentRoleSnapshot(data.agent_role_snapshot)
+            }
             if (typeof data.message_id === 'number') last.id = data.message_id
             if (typeof data.hint_id === 'string') last.hint_id = data.hint_id
             last.physics_resources = data.physics_resources === true
@@ -4066,6 +4296,65 @@ async function runMessage(
     const failureMessage = chatFailureMessage(error)
     if (requestErrorMessage(error) === '该学科已停用，请选择其他已启用学科。') {
       void loadChatSubjects()
+    }
+    const retryRoleConflict = Boolean(
+      retry
+      && error instanceof StreamResponseError
+      && error.status === 409
+      && (error.code === 'chat_retry_role_unavailable' || error.code === 'chat_retry_role_mismatch'),
+    )
+    if (retryRoleConflict && retry && error instanceof StreamResponseError) {
+      restoreSubmittedDraft(
+        submissionDraftKey,
+        draftText || retry.text,
+        Boolean(pending.hadImage || image || recoveredAttachment),
+        retry.userMessageId ?? pending.userMessageId,
+      )
+      rememberDraftSubmission(
+        buildDraftStorageKey(),
+        {
+          ...pending,
+          requestId: retry.requestId,
+          roleId: error.originalRoleId ?? null,
+          userMessageId: retry.userMessageId ?? pending.userMessageId,
+        },
+        false,
+      )
+      if (!pendingImageFile.value && (pending.hadImage || recoveredAttachment)) {
+        void restoreDraftImage(buildDraftStorageKey())
+      }
+      const conflictUserId = retry.userMessageId ?? pending.userMessageId ?? null
+      const failedUser = messages.value[pending.historyLength]
+      if (failedUser?.role === 'user') {
+        failedUser.id = conflictUserId ?? undefined
+        failedUser.delivery_status = 'failed'
+        failedUser.failure_reason = failureMessage
+      }
+      if (last?.role === 'assistant') {
+        last.error = failureMessage
+        last.suggested_replies = []
+      }
+      retryMessageId.value = conflictUserId
+      retryRoleCheck.value = {
+        originalRoleId: error.originalRoleId ?? null,
+        originalRoleDisplayName: error.originalRoleDisplayName ?? null,
+        roleRetryStatus: error.roleRetryStatus ?? (error.code === 'chat_retry_role_unavailable' ? 'unavailable' : 'none'),
+      }
+      sending.value = false
+      if (streamAbortController === controller) {
+        streamAbortController = null
+        activeChatImage = null
+      }
+      if (error.code === 'chat_retry_role_unavailable' || error.roleRetryStatus === 'unavailable') {
+        void loadAgentRoles(form.subject, { mode: 'refresh_only' })
+        const confirmed = await confirmRetryWithoutRole(error.originalRoleDisplayName)
+        if (confirmed) {
+          await retryFailedQuestion({ forceWithoutRole: true })
+        }
+      } else {
+        ElMessage.warning(failureMessage || '重试需要使用原答疑搭档，已恢复原设置，请再次点击重试。')
+      }
+      return
     }
     const generationConflict = error instanceof ChatGenerationInProgressError
     if (!revision || (!generationConflict && !form.message.trim())) {
@@ -4274,7 +4563,12 @@ onMounted(async () => {
   if (!restoredDraft) {
     loadDraftForCurrentContext()
   }
-  await loadAgentRoles(form.subject)
+  await loadAgentRoles(
+    form.subject,
+    currentConversationId.value && messages.value.length > 0
+      ? { mode: 'existing_conversation' }
+      : { mode: 'new_or_refresh' },
+  )
   void refreshChatModelStatuses()
   modelStatusTimer = window.setInterval(() => {
     void refreshChatModelStatuses()
@@ -4345,9 +4639,6 @@ onMounted(async () => {
             </button>
             <template #dropdown>
               <el-dropdown-menu>
-                <el-dropdown-item v-if="agentRoles.length" command="settings">
-                  {{ settingsOpen ? '收起引导设置' : '引导设置' }}
-                </el-dropdown-item>
                 <el-dropdown-item command="guide">
                   使用指南
                 </el-dropdown-item>
@@ -4362,38 +4653,6 @@ onMounted(async () => {
           </el-dropdown>
         </div>
       </header>
-
-      <section
-        v-if="settingsOpen"
-        v-show="agentRoles.length > 0"
-        id="study-session-settings"
-        class="study-session-settings"
-        aria-label="答疑引导设置"
-      >
-        <label class="study-setting-field">
-          <span>引导方式（可选）</span>
-          <el-select
-            v-model="form.roleId"
-            class="chat-role-select"
-            :disabled="sending"
-            clearable
-            placeholder="使用默认引导方式"
-            aria-label="选择引导方式"
-          >
-            <el-option
-              v-for="role in agentRoles"
-              :key="role.id"
-              :value="role.id"
-              :label="`${role.emoji || ''}${role.emoji ? ' ' : ''}${role.display_name}`"
-            >
-              <div class="chat-role-option">
-                <strong>{{ role.emoji }} {{ role.display_name }}</strong>
-                <span>{{ role.description }}</span>
-              </div>
-            </el-option>
-          </el-select>
-        </label>
-      </section>
 
       <el-drawer v-model="noticesOpen" title="学校通知" size="min(520px, 100%)" append-to-body>
         <article v-for="notice in notifications" :key="notice.id" class="notification-article">
@@ -4437,6 +4696,34 @@ onMounted(async () => {
             <h2 id="chat-empty-title">从你已经想到的地方开始</h2>
             <p>可以发题目，也可以先说说你试过什么、具体卡在哪里。我不会直接给最终答案。</p>
           </div>
+          <div v-if="showEmptyRoleQuickbar" class="chat-role-quickbar" aria-label="快捷选择答疑搭档">
+            <span class="chat-role-quickbar__label">
+              答疑搭档
+              <span class="chat-role-pilot-badge">试行版</span>
+            </span>
+            <div class="chat-role-quickbar__items">
+              <button
+                type="button"
+                class="chat-role-chip"
+                :class="{ 'chat-role-chip--active': form.roleId === null }"
+                :aria-pressed="form.roleId === null"
+                @click="chooseAgentRole(null)"
+              >
+                🤖 标准导师
+              </button>
+              <button
+                v-for="role in agentRoles"
+                :key="role.id"
+                type="button"
+                class="chat-role-chip"
+                :class="{ 'chat-role-chip--active': form.roleId === role.id }"
+                :aria-pressed="form.roleId === role.id"
+                @click="chooseAgentRole(role.id)"
+              >
+                {{ role.emoji ? `${role.emoji} ` : '' }}{{ role.display_name }}
+              </button>
+            </div>
+          </div>
           <div class="starter-prompts" aria-label="起步示例">
             <button
               v-for="prompt in STARTER_PROMPTS"
@@ -4452,9 +4739,15 @@ onMounted(async () => {
         <div v-for="(item, index) in messages" :key="index" :class="['message-row', item.role]">
           <article
             :class="['bubble', item.role]"
-            :aria-label="item.role === 'user' ? '你的消息' : '学习助手回复'"
+            :aria-label="item.role === 'user' ? '你的消息' : `${assistantBubbleAttribution(item).label}回复`"
           >
-            <span class="bubble-role">{{ item.role === 'user' ? '学生' : '导师' }}</span>
+            <div class="bubble-header">
+              <span class="bubble-role">{{ item.role === 'user' ? '学生' : assistantBubbleAttribution(item).label }}</span>
+              <span
+                v-if="item.role === 'assistant' && assistantBubbleAttribution(item).disclosure"
+                class="bubble-role-disclosure"
+              >{{ assistantBubbleAttribution(item).disclosure }}</span>
+            </div>
             <details v-if="item.role === 'assistant' && item.deep_reasoning" class="reasoning-progress">
               <summary>{{ item.reasoning_finished ? '深度推理已完成' : '深度推理进行中' }} · {{ item.reasoning_elapsed || 0 }} 秒</summary>
               <div class="reasoning-progress__body">
@@ -4814,7 +5107,17 @@ onMounted(async () => {
           <button type="button" class="ghost-button" :disabled="composerLocked" @click="removePendingImage">移除原题图</button>
         </div>
         <p v-else-if="composerLockMessage" class="stream-hint" role="status">{{ composerLockMessage }}</p>
-        <div class="chat-composer-footer">
+        <div v-if="showRoleTeachBackHint" class="chat-role-teachback-hint" role="status">
+          <span>本题前文已使用答疑搭档；如需体验「换我来讲」，请用标准导师开启一道新题</span>
+          <button
+            type="button"
+            class="ghost-button chat-role-teachback-hint__btn"
+            @click="startNewQuestionWithStandardTutor"
+          >
+            用标准导师开新题
+          </button>
+        </div>
+        <div class="chat-composer-footer" :class="{ 'chat-composer-footer--with-role': showRoleTrigger }">
           <div class="chat-secondary-actions">
             <div v-if="pendingImagePreviewUrl" class="composer-attachment-preview">
               <button
@@ -4862,6 +5165,39 @@ onMounted(async () => {
             >回看题图</button>
             <span class="composer-helper">先检查题图完整，再发送（一次 1 张）</span>
           </div>
+          <div v-if="showRoleTrigger" class="chat-role-trigger-group">
+            <button
+              ref="rolePickerTrigger"
+              type="button"
+              class="ghost-button chat-role-trigger"
+              :class="{ 'chat-role-trigger--active': Boolean(selectedAgentRole) }"
+              aria-haspopup="dialog"
+              :aria-expanded="rolePickerOpen"
+              :aria-label="roleTriggerAriaLabel"
+              :disabled="sending || composerLocked"
+              :title="selectedAgentRole ? `${selectedAgentRole.display_name}（点击切换答疑搭档）` : '答疑搭档（当前：标准导师）'"
+              @click="openRolePicker"
+            >
+              <span class="chat-role-trigger__full">
+                {{ selectedAgentRole ? `${selectedAgentRole.emoji || '💬'} ${selectedAgentRole.display_name}` : '💬 标准导师' }}
+              </span>
+              <span class="chat-role-trigger__short" aria-hidden="true">
+                {{ selectedAgentRole ? `${selectedAgentRole.emoji || '💬'} ${selectedAgentRole.display_name}` : '💬 搭档' }}
+              </span>
+              <span class="chat-model-caret" aria-hidden="true">⌄</span>
+            </button>
+            <button
+              v-if="selectedAgentRole"
+              type="button"
+              class="ghost-button chat-role-clear"
+              aria-label="切回标准导师"
+              title="切回标准导师"
+              :disabled="sending || composerLocked"
+              @click="chooseAgentRole(null)"
+            >
+              ×
+            </button>
+          </div>
           <button
             ref="modelPickerTrigger"
             type="button"
@@ -4890,7 +5226,7 @@ onMounted(async () => {
           </label>
           <div class="chat-primary-actions">
             <button v-if="sending" type="button" class="ghost-button" :disabled="stopping" @click="stopStreaming">停止生成</button>
-            <button v-else-if="canRetryQuestion" type="button" class="primary-button send-question-button" @click="retryFailedQuestion">
+            <button v-else-if="canRetryQuestion" type="button" class="primary-button send-question-button" @click="retryFailedQuestion()">
               重试本次答疑
             </button>
             <button
@@ -4918,6 +5254,61 @@ onMounted(async () => {
         </span>
         <GitHubRepoText tone="light" />
       </footer>
+
+      <el-dialog
+        v-model="rolePickerOpen"
+        title="选择答疑搭档"
+        class="chat-role-picker-dialog"
+        width="min(540px, calc(100vw - 32px))"
+        top="5vh"
+        append-to-body
+        @closed="rolePickerTrigger?.focus()"
+      >
+        <p class="chat-role-picker-notice" role="note">
+          试行版 · 搭档仅调整说话语气与鼓励方式（AI 风格模拟 · 非本人回复），不会直接给答案。用搭档开启的题目暂不支持「换我来讲」，想自己讲题请用标准导师开新题。
+        </p>
+        <div class="chat-role-options">
+          <button
+            type="button"
+            class="chat-role-card"
+            :aria-current="form.roleId === null ? 'true' : undefined"
+            @click="chooseAgentRole(null)"
+          >
+            <div class="chat-role-card__head">
+              <strong>🤖 标准导师（默认）</strong>
+            </div>
+            <p class="chat-role-card__desc">保持原有苏格拉底引导风格，支持「换我来讲」等全部功能。</p>
+          </button>
+          <button
+            v-for="role in agentRoles"
+            :key="role.id"
+            type="button"
+            class="chat-role-card"
+            :aria-current="form.roleId === role.id ? 'true' : undefined"
+            @click="chooseAgentRole(role.id)"
+          >
+            <div class="chat-role-card__head">
+              <strong>{{ role.emoji ? `${role.emoji} ` : '' }}{{ role.display_name }}</strong>
+              <span v-if="role.tags?.length" class="chat-role-card__tags">
+                <span v-for="tag in role.tags.slice(0, 2)" :key="tag" class="chat-role-tag">{{ tag }}</span>
+              </span>
+            </div>
+            <span v-if="role.disclosure" class="chat-role-card__disclosure">{{ role.disclosure }}</span>
+            <p class="chat-role-card__desc">{{ role.description }}</p>
+            <p v-if="role.sample_utterance" class="chat-role-card__sample">试听：“{{ role.sample_utterance }}”</p>
+          </button>
+        </div>
+        <template #footer>
+          <button
+            type="button"
+            class="ghost-button"
+            :aria-current="form.roleId === null ? 'true' : undefined"
+            @click="chooseAgentRole(null)"
+          >
+            一键切回标准导师<template v-if="form.roleId === null">（当前）</template>
+          </button>
+        </template>
+      </el-dialog>
 
       <el-dialog
         v-model="modelPickerOpen"

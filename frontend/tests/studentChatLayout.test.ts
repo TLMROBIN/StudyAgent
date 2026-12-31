@@ -83,8 +83,13 @@ assert.match(studentChatSource, /subject:\s*'物理'/, 'the first session should
 assert.doesNotMatch(studentChatSource, /class="chat-model-select"/, 'model selection should not be exposed in the primary student flow')
 assert.match(
   studentChatSource,
-  /v-if="settingsOpen"[\s\S]*?id="study-session-settings"/,
-  'optional guidance settings should use progressive disclosure',
+  /class="ghost-button chat-role-trigger"[\s\S]*?v-model="rolePickerOpen"/,
+  'partner selection should stay accessible from a compact composer trigger and modal dialog',
+)
+assert.doesNotMatch(
+  styles,
+  /\.study-session-settings\s*\{\s*display:\s*none/,
+  'compact viewports must not hide the partner selector',
 )
 assert.match(studentChatSource, /return replies\.slice\(0, 3\)/, 'suggested replies should stay within the working-memory limit')
 assert.match(studentChatSource, /class="chat-empty-state"/, 'first use should provide a meaningful empty state')

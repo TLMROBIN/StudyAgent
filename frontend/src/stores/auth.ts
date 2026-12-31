@@ -15,6 +15,7 @@ import {
   resetSessionExpiredState,
 } from '../utils/authSession'
 import { clearGrowthReturnState } from '../utils/questionProfile'
+import { clearPreferredRoleMemory } from '../utils/preferredRole'
 
 export interface UserInfo {
   id: number
@@ -48,6 +49,7 @@ export const useAuthStore = defineStore('auth', {
       this.user = null
       this.initialized = true
       clearGrowthReturnState()
+      clearPreferredRoleMemory()
       clearStoredAuthTokens()
     },
     async ensureSessionReady() {
