@@ -5317,7 +5317,7 @@ html[data-tight-viewport="true"] .login-hero-meta > .login-note--hero {
 .study-history-drawer,
 .notices-popup,
 .subject-picker-popup {
-  --panel-fill: rgba(255, 255, 255, 0.52);
+  --panel-fill: rgba(255, 255, 255, 0.78);
   --panel-blur: blur(10px) saturate(1.05);
   --corner-r: 28px;
   background: var(--panel-fill) !important;
