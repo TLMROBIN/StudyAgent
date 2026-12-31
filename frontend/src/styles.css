@@ -3457,6 +3457,18 @@ textarea {
 }
 
 /* 我的成长页：透明卡片语言（徽章/表扬行/指标块），与学习记录抽屉一致 */
+/* 意见反馈页：panel 去框线、记录行透明化（与我的成长页同语言） */
+.student-feedback-page .panel { border: 0; }
+
+.student-feedback-page .table-row {
+  border: 0;
+  background: transparent;
+  padding: 14px 16px;
+  border-radius: 14px;
+}
+
+.student-feedback-page .table-row strong { color: var(--ink); }
+
 .growth-page .table-row {
   border: 0;
   background: transparent;
@@ -5212,6 +5224,40 @@ html[data-tight-viewport="true"] .login-hero-meta > .login-note--hero {
 }
 
 /* ============ 无背景圆形叉叉关闭 IconButton（弹层/抽屉/对话框通用） ============ */
+.icon-btn-refresh {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: 0 0 auto;
+  width: 34px;
+  height: 34px;
+  padding: 0;
+  border: none;
+  border-radius: 50%;
+  background: transparent;
+  color: #1a1a1a;
+  cursor: pointer;
+  transition: transform 120ms var(--ease-out-quart);
+}
+
+.icon-btn-refresh:active { transform: none; }
+
+.icon-btn-refresh:focus-visible {
+  outline: 2px solid var(--brand);
+  outline-offset: 2px;
+}
+
+.icon-btn-refresh svg {
+  display: block;
+  width: 18px;
+  height: 18px;
+}
+
+.icon-btn-refresh:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
 .icon-btn-close {
   display: inline-flex;
   align-items: center;
