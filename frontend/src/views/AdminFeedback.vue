@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, onMounted, reactive, ref } from 'vue'
-import { ElMessage, ElMessageBox } from 'element-plus'
+import { confirmDialog, promptDialog, toastError, toastSuccess } from '../utils/notify'
 
 import {
   archiveAdminFeedback,
@@ -62,7 +62,7 @@ async function loadFeedback() {
     }
   } catch (error) {
     console.error(error)
-    ElMessage.error('反馈列表加载失败')
+    toastError('反馈列表加载失败')
   } finally {
     loading.value = false
   }
@@ -79,7 +79,7 @@ async function loadReleaseNotes() {
     releaseNotes.value = await fetchAdminReleaseNotes()
   } catch (error) {
     console.error(error)
-    ElMessage.error('更新日志加载失败')
+    toastError('更新日志加载失败')
   } finally {
     releaseNotesLoading.value = false
   }
@@ -103,7 +103,7 @@ async function submitReleaseNote() {
   const title = releaseNoteForm.title.trim()
   const content = releaseNoteForm.content.trim()
   if (!title || !content) {
-    ElMessage.info('请填写更新日志标题和内容')
+    toast('请填写更新日志标题和内容', 'info')
     return
   }
   releaseNoteSaving.value = true
@@ -114,20 +114,20 @@ async function submitReleaseNote() {
         content,
         is_published: releaseNoteForm.is_published,
       })
-      ElMessage.success('更新日志已保存')
+      toastSuccess('更新日志已保存')
     } else {
       await createAdminReleaseNote({
         title,
         content,
         is_published: releaseNoteForm.is_published,
       })
-      ElMessage.success(releaseNoteForm.is_published ? '更新日志已发布' : '更新日志草稿已保存')
+      toastSuccess(releaseNoteForm.is_published ? '更新日志已发布' : '更新日志草稿已保存')
     }
     resetReleaseNoteForm()
     await loadReleaseNotes()
   } catch (error) {
     console.error(error)
-    ElMessage.error(responseDetail(error, '更新日志保存失败'))
+    toastError(responseDetail(error, '更新日志保存失败'))
   } finally {
     releaseNoteSaving.value = false
   }
@@ -136,7 +136,7 @@ async function submitReleaseNote() {
 async function saveReply(item: AdminFeedbackItem) {
   const reply = (replyDrafts[item.id] || '').trim()
   if (!reply) {
-    ElMessage.info('请填写回复内容')
+    toast('请填写回复内容', 'info')
     return
   }
   savingId.value = item.id
@@ -145,11 +145,11 @@ async function saveReply(item: AdminFeedbackItem) {
     const updated = await replyAdminFeedback(item.id, { reply_content: reply })
     Object.assign(item, updated)
     replyDrafts[item.id] = updated.reply_content || reply
-    ElMessage.success('回复已保存')
+    toastSuccess('回复已保存')
     saved = true
   } catch (error) {
     console.error(error)
-    ElMessage.error(responseDetail(error, '回复保存失败'))
+    toastError(responseDetail(error, '回复保存失败'))
   } finally {
     savingId.value = null
   }
@@ -160,31 +160,28 @@ async function saveReply(item: AdminFeedbackItem) {
     await loadFeedback()
   } catch (error) {
     console.error(error)
-    ElMessage.warning('回复已保存，但反馈列表刷新失败')
+    toast('回复已保存，但反馈列表刷新失败', 'warning')
   }
 }
 
 async function banFeedback(item: AdminFeedbackItem) {
-  const reason = await ElMessageBox.prompt(
-    `暂停 ${item.student_name} 的反馈权限，可填写原因。`,
-    '暂停反馈权限',
-    {
-      confirmButtonText: '暂停',
-      cancelButtonText: '取消',
-      inputPlaceholder: '原因（可选）',
-    },
-  ).then((result) => result.value).catch(() => null)
+  const reason = await promptDialog({
+    title: '暂停反馈权限',
+    message: `暂停 ${item.student_name} 的反馈权限，可填写原因。`,
+    confirmText: '暂停',
+    placeholder: '原因（可选）',
+  })
   if (reason === null) {
     return
   }
   savingId.value = item.id
   try {
     await banStudentFeedback(item.student_id, { reason: reason.trim() || null })
-    ElMessage.success('已暂停该用户的反馈权限')
+    toastSuccess('已暂停该用户的反馈权限')
     await loadFeedback()
   } catch (error) {
     console.error(error)
-    ElMessage.error(responseDetail(error, '反馈权限暂停失败'))
+    toastError(responseDetail(error, '反馈权限暂停失败'))
   } finally {
     savingId.value = null
   }
@@ -194,11 +191,11 @@ async function unbanFeedback(item: AdminFeedbackItem) {
   savingId.value = item.id
   try {
     await unbanStudentFeedback(item.student_id)
-    ElMessage.success('已恢复该用户的反馈权限')
+    toastSuccess('已恢复该用户的反馈权限')
     await loadFeedback()
   } catch (error) {
     console.error(error)
-    ElMessage.error(responseDetail(error, '反馈权限恢复失败'))
+    toastError(responseDetail(error, '反馈权限恢复失败'))
   } finally {
     savingId.value = null
   }
@@ -208,11 +205,11 @@ async function archiveFeedback(item: AdminFeedbackItem) {
   savingId.value = item.id
   try {
     await archiveAdminFeedback(item.id)
-    ElMessage.success('反馈已归档')
+    toastSuccess('反馈已归档')
     await loadFeedback()
   } catch (error) {
     console.error(error)
-    ElMessage.error(responseDetail(error, '反馈归档失败'))
+    toastError(responseDetail(error, '反馈归档失败'))
   } finally {
     savingId.value = null
   }
@@ -222,11 +219,11 @@ async function restoreFeedback(item: AdminFeedbackItem) {
   savingId.value = item.id
   try {
     await restoreAdminFeedback(item.id)
-    ElMessage.success('反馈已恢复到待处理列表')
+    toastSuccess('反馈已恢复到待处理列表')
     await loadFeedback()
   } catch (error) {
     console.error(error)
-    ElMessage.error(responseDetail(error, '反馈恢复失败'))
+    toastError(responseDetail(error, '反馈恢复失败'))
   } finally {
     savingId.value = null
   }
@@ -256,7 +253,7 @@ onMounted(() => {
       </div>
     </div>
 
-    <section v-loading="loading" class="panel feedback-admin-list">
+    <section v-if="!loading" class="panel feedback-admin-list">
       <article
         v-for="item in items"
         :key="item.id"
@@ -355,10 +352,13 @@ onMounted(() => {
         </button>
       </div>
       <form class="feedback-admin-reply release-note-form" @submit.prevent="submitReleaseNote">
-        <el-input
+        <input
           v-model="releaseNoteForm.title"
+          class="feedback-input"
+          type="text"
           maxlength="120"
           placeholder="更新日志标题"
+          aria-label="更新日志标题"
           :disabled="releaseNoteSaving"
         />
         <textarea
@@ -382,7 +382,7 @@ onMounted(() => {
       </form>
     </section>
 
-    <section v-loading="releaseNotesLoading" class="panel feedback-admin-list">
+    <section v-if="!releaseNotesLoading" class="panel feedback-admin-list">
       <div class="panel-header">
         <div>
           <p class="eyebrow">Release History</p>
@@ -470,5 +470,21 @@ onMounted(() => {
   .feedback-admin-head {
     grid-template-columns: 1fr;
   }
+}
+
+.feedback-input {
+  width: 100%;
+  min-height: 40px;
+  padding: 7px 10px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: #fff;
+  color: var(--ink);
+  font: inherit;
+  box-sizing: border-box;
+}
+
+.feedback-input:disabled {
+  opacity: 0.6;
 }
 </style>

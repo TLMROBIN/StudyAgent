@@ -69,9 +69,9 @@ assert.match(
   'quick guide should reset when leaving authenticated shell',
 )
 assert.match(
-  appSource,
-  /<button[\s\S]*?aria-label="使用指南"[\s\S]*?aria-haspopup="dialog"[\s\S]*?sidebarIsCollapsed\s*\?\s*'指南'\s*:\s*'使用指南'/,
-  'App.vue sidebar should expose an always-available guide trigger for expanded and collapsed states',
+  studentChatSource,
+  /@click="pickSessionMenuCommand\('guide'\)"[\s\S]{0,40}使用指南/,
+  'student chat page should host the guide trigger inside the more menu',
 )
 
 assert.match(studentChatSource, /inject\(OPEN_QUICK_GUIDE_KEY,\s*null\)/, 'StudentChat.vue should inject OPEN_QUICK_GUIDE_KEY')
@@ -80,27 +80,11 @@ assert.match(
   /command === 'guide'[\s\S]*?openQuickGuide\?\.\(\)/,
   'StudentChat.vue should open quick guide from the More menu command',
 )
-assert.match(
-  studentChatSource,
-  /<el-dropdown-item command="guide">\s*使用指南\s*<\/el-dropdown-item>/,
-  'StudentChat.vue More menu should include 使用指南',
-)
 
-assert.match(quickGuideModalSource, /<el-dialog[\s\S]*?append-to-body/, 'QuickGuideModal should use el-dialog with append-to-body')
+assert.match(quickGuideModalSource, /<van-dialog[\s\S]*?teleport="body"/, 'QuickGuideModal should teleport van-dialog to body to escape clipping ancestors')
 assert.match(quickGuideModalSource, /role="tablist"/, 'QuickGuideModal should expose accessible tablist')
 assert.match(quickGuideModalSource, /role="tab"/, 'QuickGuideModal should expose accessible tabs')
 assert.match(quickGuideModalSource, /role="tabpanel"/, 'QuickGuideModal should expose accessible tabpanel')
-assert.doesNotMatch(
-  quickGuideModalSource,
-  /:close-on-click-modal="false"|:close-on-press-escape="false"/,
-  'QuickGuideModal should allow light-dismiss via backdrop click and Escape',
-)
-
-assert.match(
-  styles,
-  /\.quick-guide-dialog\.el-dialog[\s\S]*?--app-viewport-height/,
-  'quick guide dialog should respect --app-viewport-height on tablets and mobile WebViews',
-)
 assert.match(
   styles,
   /\.quick-guide-body[\s\S]*?-webkit-overflow-scrolling:\s*touch[\s\S]*?overscroll-behavior:\s*contain/,

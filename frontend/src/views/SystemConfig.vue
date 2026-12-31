@@ -1,8 +1,7 @@
 <script setup lang="ts">
 import { onMounted, reactive, ref } from 'vue'
-import { ElMessage } from 'element-plus'
-
 import { fetchSystemConfig, updateSystemConfig, type SystemConfigItem } from '../utils/api'
+import { toastError, toastSuccess } from '../utils/notify'
 
 const items = ref<SystemConfigItem[]>([])
 const loading = ref(false)
@@ -46,10 +45,10 @@ async function save() {
   try {
     const changed = await updateSystemConfig(payload)
     const keys = Object.keys(changed)
-    ElMessage.success(keys.length ? `已保存 ${keys.length} 项配置，即时生效` : '没有需要保存的变更')
+    toastSuccess(keys.length ? `已保存 ${keys.length} 项配置，即时生效` : '没有需要保存的变更')
     await load()
   } catch (error: any) {
-    ElMessage.error(error?.message || '保存失败')
+    toastError(error?.message || '保存失败')
   } finally {
     saving.value = false
   }
@@ -76,7 +75,7 @@ onMounted(load)
         </div>
       </div>
 
-      <el-skeleton v-if="loading" :rows="6" animated />
+      <p v-if="loading" class="panel-subcopy" role="status">配置加载中…</p>
       <template v-else>
         <div v-for="item in items" :key="item.key" class="config-item">
           <div class="config-item-head">
@@ -89,34 +88,32 @@ onMounted(load)
             <p class="config-desc">{{ item.description }}</p>
           </div>
 
-          <el-select
+          <select
             v-if="item.type === 'enum'"
             v-model="form[item.key]"
-            class="config-input"
+            class="config-input config-input--control"
+            :aria-label="item.key"
           >
-            <el-option
-              v-for="choice in item.choices || []"
-              :key="choice"
-              :label="choice"
-              :value="choice"
-            />
-          </el-select>
+            <option v-for="choice in item.choices || []" :key="choice" :value="choice">{{ choice }}</option>
+          </select>
 
-          <el-input
+          <input
             v-else-if="item.type === 'int'"
             v-model="form[item.key]"
-            class="config-input"
+            class="config-input config-input--control"
             type="number"
             :placeholder="`默认值：${item.default}`"
+            :aria-label="item.key"
           />
 
           <div v-else-if="item.secret" class="config-secret">
-            <el-input
+            <input
               v-model="form[item.key]"
-              class="config-input"
+              class="config-input config-input--control"
               type="password"
-              show-password
+              autocomplete="new-password"
               :placeholder="item.has_value ? `当前已配置：${item.value}（留空则不修改）` : '未配置，请输入密钥'"
+              :aria-label="item.key"
             />
             <button
               v-if="form[item.key]"
@@ -128,11 +125,12 @@ onMounted(load)
             </button>
           </div>
 
-          <el-input
+          <input
             v-else
             v-model="form[item.key]"
-            class="config-input"
+            class="config-input config-input--control"
             :placeholder="item.default ? `默认值：${item.default}` : '未配置'"
+            :aria-label="item.key"
           />
         </div>
 
@@ -168,18 +166,29 @@ onMounted(load)
 .config-source {
   margin-left: 10px;
   font-size: 12px;
-  color: var(--el-text-color-secondary, #909399);
+  color: var(--muted, #909399);
 }
 .config-source--db {
-  color: var(--el-color-success, #3a7d5d);
+  color: var(--accent, #3a7d5d);
 }
 .config-desc {
   margin: 0;
   font-size: 12px;
-  color: var(--el-text-color-regular, #606266);
+  color: var(--muted, #606266);
 }
 .config-input {
   max-width: 520px;
+}
+.config-input--control {
+  width: 100%;
+  min-height: 40px;
+  padding: 6px 10px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: #fff;
+  color: var(--ink);
+  font: inherit;
+  box-sizing: border-box;
 }
 .config-secret {
   display: flex;

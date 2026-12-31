@@ -1,0 +1,29 @@
+# 本机（无 GPU）精简依赖：在 backend/requirements.txt 基础上
+# 去掉 sentence-transformers(torch)、paddlepaddle、paddleocr 三个大件。
+# 代码对这三者均有 ImportError 降级路径：
+#   embed_service -> hash-fallback（EMBEDDING_BACKEND=hash-fallback）
+#   chat_image_understanding_service -> OCR 走 LLM（CHAT_IMAGE_OCR_BACKEND=llm）
+# 如需在容器内跑 MinerU/GPU 套件，请用原始 backend/Dockerfile 构建。
+fastapi==0.116.1
+uvicorn[standard]==0.35.0
+sqlalchemy==2.0.43
+alembic==1.16.5
+pydantic-settings==2.10.1
+python-jose[cryptography]==3.5.0
+passlib[bcrypt]==1.7.4
+httpx==0.28.1
+python-multipart==0.0.20
+pypinyin==0.55.0
+redis==6.4.0
+celery==5.5.3
+chromadb==1.0.20
+jsonschema==4.26.0
+prometheus-client==0.22.1
+pypdf==6.0.0
+Pillow==11.3.0
+PyMuPDF==1.26.4
+pdfplumber==0.11.7
+python-docx==1.2.0
+openpyxl==3.1.5
+pytest==8.4.2
+locust==2.37.14

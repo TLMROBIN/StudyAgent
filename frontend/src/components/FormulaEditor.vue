@@ -66,6 +66,8 @@ function openEditor() {
   selection.value = props.getComposerSelection() ?? { selectionStart: end, selectionEnd: end, selectionDirection: 'none' }
   editorOpen.value = true
 }
+
+defineExpose({ openEditor })
 async function focusEditor() {
   await nextTick()
   if (!editorOpen.value || helpOpen.value || mobileTab.value !== 'edit') return
@@ -97,10 +99,23 @@ function endComposition() {
 
 <template>
   <div class="formula-editor-actions">
-    <button type="button" class="ghost-button" :disabled="disabled || composerComposing" @mousedown.prevent @click="openEditor">公式编辑</button>
+    <slot name="trigger">
+      <button type="button" class="ghost-button" :disabled="disabled || composerComposing" @mousedown.prevent @click="openEditor">公式编辑</button>
+    </slot>
     <button type="button" class="ghost-button" :disabled="composerComposing" @mousedown.prevent @click="helpOpen = true">语法说明</button>
   </div>
-  <el-dialog v-model="editorOpen" title="Markdown 公式编辑" width="min(1100px, 96vw)" class="formula-editor-dialog" append-to-body :close-on-click-modal="false" :close-on-press-escape="!composing" :show-close="!composing" @opened="!structure && focusEditor()" @close-auto-focus="closeEditor">
+  <van-dialog
+    :show="editorOpen"
+    title="Markdown 公式编辑"
+    class="formula-editor-dialog"
+    :show-confirm-button="false"
+    :show-cancel-button="false"
+    :close-on-click-overlay="true"
+    teleport="body"
+    @update:show="editorOpen = $event"
+    @opened="!structure && focusEditor()"
+    @close="closeEditor"
+  >
     <div class="formula-editor-toolbar" aria-label="常用公式模板">
       <button v-for="item in formulaTemplates" :key="item.label" type="button" class="ghost-button" :disabled="disabled || composing" @mousedown.prevent @click="insert(item)">{{ item.label }}</button>
       <button type="button" class="ghost-button" :disabled="composing" @mousedown.prevent @click="rememberSelection(); helpOpen = true">语法说明</button>
@@ -139,12 +154,20 @@ function endComposition() {
         <p v-else class="formula-editor-empty">在编辑区输入文字或插入公式，这里会显示渲染效果。</p>
       </section>
     </div>
-    <template #footer>
+    <div class="formula-editor-dialog__footer">
       <span class="formula-editor-note">修改自动保留在当前草稿中，完成后可在输入框发送。</span>
       <button type="button" class="primary-button" :disabled="composing" @click="editorOpen = false">完成编辑</button>
-    </template>
-  </el-dialog>
-  <el-dialog v-model="helpOpen" title="Markdown 与公式语法说明" width="min(900px, 96vw)" class="formula-help-dialog" append-to-body @closed="editorOpen && focusEditor()">
+    </div>
+  </van-dialog>
+  <van-dialog
+    :show="helpOpen"
+    title="Markdown 与公式语法说明"
+    class="formula-help-dialog"
+    :show-confirm-button="false"
+    :show-cancel-button="false"
+    teleport="body"
+    @closed="editorOpen && focusEditor()"
+  >
     <p>文字使用 Markdown，公式内部使用 LaTeX 语法。用 <code>$…$</code> 写行内公式，用 <code>$$…$$</code> 写独立公式；也支持 <code>\(…\)</code> 和 <code>\[…\]</code>。</p>
     <p>在已有公式内插入模板时只插入 LaTeX 内容，不重复添加定界符。嵌套分式时，可选中根号中的 x 再点“分式”，得到 <code>$\sqrt{\frac{a}{b}}$</code>。</p>
     <p>可以用「填写上下标」输入带编号又带平方的物理量。粘贴含等号或不等号的算式后，可选中算式，点「整理所选公式」，再检查预览。复制时丢失的上下标需要手动补填。</p>
@@ -156,11 +179,39 @@ function endComposition() {
         <div class="message-body" v-html="renderRichText(item.source)"></div>
       </article>
     </div>
-    <template #footer><button type="button" class="primary-button" @click="helpOpen = false">知道了</button></template>
-  </el-dialog>
+    <div class="formula-help-dialog__footer"><button type="button" class="primary-button" @click="helpOpen = false">知道了</button></div>
+  </van-dialog>
 </template>
 
 <style scoped>
+.formula-editor-dialog {
+  width: min(1100px, 96vw);
+}
+
+.formula-editor-dialog :deep(.van-dialog__content),
+.formula-help-dialog :deep(.van-dialog__content) {
+  max-height: 74vh;
+  overflow-y: auto;
+}
+
+.formula-editor-dialog__footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 16px;
+}
+
+.formula-help-dialog {
+  width: min(900px, 96vw);
+}
+
+.formula-help-dialog__footer {
+  display: flex;
+  justify-content: flex-end;
+  padding: 10px 16px;
+}
+
 .formula-structure-form {
   display: flex;
   align-items: end;

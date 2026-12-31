@@ -12,6 +12,7 @@ from sqlalchemy.exc import SQLAlchemyError
 
 from backend.dependencies import CurrentUser, DbSession
 from backend.models.schemas import (
+    LocalLoginResponse,
     LogoutRequest,
     PasswordChangeRequest,
     RefreshTokenRequest,
@@ -54,10 +55,41 @@ def staff_login(payload: StaffLoginRequest, request: Request, db: DbSession) -> 
     raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=PASSWORD_LOGIN_DISABLED_MESSAGE)
 
 
+@router.post("/local/login", response_model=LocalLoginResponse)
+def local_login(payload: StaffLoginRequest, request: Request, db: DbSession) -> TokenResponse:
+    """本机临时登录（无 Keycloak 时用）：由 LOCAL_PASSWORD_LOGIN_ENABLED 显式开启。
+
+    不复用/不改动 /student/login 与 /staff/login 的停用语义；生产环境开关默认关闭，
+    本端点同样返回 403，行为与历史版本一致。密码校验复用 auth_service 的
+    bcrypt 校验 + 10 次/分钟限速 + 5 次锁定 15 分钟逻辑。
+    """
+    if not get_settings().local_password_login_enabled:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=PASSWORD_LOGIN_DISABLED_MESSAGE)
+    user = auth_service.authenticate_staff(db, payload.username, payload.password, _client_ip(request))
+    if user is None:
+        # 学生账号走学生校验通道（角色与学号约束一致），失败信息不区分账号存在性
+        user = auth_service.authenticate_student(db, payload.username, payload.password, _client_ip(request))
+    if user is None:
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="用户名或密码错误")
+    tokens = auth_service.issue_token_pair(user, **login_claims("oidc", user.student_no or user.username))
+    audit_service.log(
+        db,
+        actor=user,
+        action="local_login",
+        target_type="user",
+        target_id=str(user.id),
+        result="success",
+        ip_address=_client_ip(request),
+        detail={"username": user.username, "role": user.role.value},
+    )
+    return LocalLoginResponse(**tokens, role=user.role.value)
+
+
 @router.get("/oidc/config")
 def oidc_config() -> dict[str, bool | str]:
     return {
         "enabled": get_settings().oidc_enabled,
+        "local_login_enabled": get_settings().local_password_login_enabled,
         "message": "" if get_settings().oidc_enabled else OIDC_DISABLED_MESSAGE,
     }
 

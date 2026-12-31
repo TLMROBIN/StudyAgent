@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { onMounted, reactive, ref } from 'vue'
-import { ElMessage } from 'element-plus'
+import { toastError, toastSuccess } from '../utils/notify'
 
 import { api } from '../utils/api'
 
@@ -86,15 +86,15 @@ async function fillSubjectDefault(subject: string) {
   const defaults = await ensureDefaultsLoaded()
   const template = (defaults[subject] ?? '').trim()
   if (!template) {
-    ElMessage.warning(`暂无 ${subject} 的推荐模板`)
+    toast(`暂无 ${subject} 的推荐模板`, 'warning')
     return
   }
   if ((subjectPrompts[subject] ?? '').trim()) {
-    ElMessage.warning(`${subject} 已有内容，请先清空后再填充`)
+    toast(`${subject} 已有内容，请先清空后再填充`, 'warning')
     return
   }
   subjectPrompts[subject] = template
-  ElMessage.success(`已填充 ${subject} 推荐模板`)
+  toastSuccess(`已填充 ${subject} 推荐模板`)
 }
 
 async function fillAllSubjectDefaults() {
@@ -107,7 +107,7 @@ async function fillAllSubjectDefaults() {
       filled += 1
     }
   }
-  ElMessage.success(filled > 0 ? `已为 ${filled} 个学科填充推荐模板（已有内容的学科未覆盖）` : '所有学科均已有内容，未做填充')
+  toastSuccess(filled > 0 ? `已为 ${filled} 个学科填充推荐模板（已有内容的学科未覆盖）` : '所有学科均已有内容，未做填充')
 }
 
 async function createConfig() {
@@ -179,13 +179,13 @@ async function createConfig() {
     subject_prompts: promptsPayload,
     filter_rules: active?.filter_rules || {},
   })
-  ElMessage.success('已创建新版本')
+  toastSuccess('已创建新版本')
   await loadConfigs()
 }
 
 async function activateConfig(id: number) {
   await api.post(`/agent-config/${id}/activate`)
-  ElMessage.success('已切换生效版本')
+  toastSuccess('已切换生效版本')
   await loadConfigs()
 }
 
@@ -203,21 +203,21 @@ onMounted(async () => {
           <h2>智能体配置</h2>
         </div>
       </div>
-      <el-input
+      <textarea
         v-model="form.system_prompt"
-        type="textarea"
-        :rows="8"
-        resize="none"
+        class="agent-textarea"
+        rows="8"
         placeholder="输入新版系统提示词（全局）"
-      />
+        aria-label="新版系统提示词"
+      ></textarea>
       <div class="param-row">
         <label>
           每轮最多引导问题数
-          <el-input-number v-model="form.max_questions_per_turn" :min="1" :max="3" />
+          <input v-model.number="form.max_questions_per_turn" class="agent-number" type="number" min="1" max="3" />
         </label>
         <label>
           兜底分步阶段轮次
-          <el-input-number v-model="form.fallback_after_turns" :min="1" :max="6" />
+          <input v-model.number="form.fallback_after_turns" class="agent-number" type="number" min="1" max="6" />
         </label>
       </div>
       <section class="incentive-config">
@@ -227,56 +227,62 @@ onMounted(async () => {
             <h3>学生成长激励</h3>
             <p class="panel-subcopy">默认关闭。完成部署与回归验证后，再通过新配置版本显式开启。</p>
           </div>
-          <el-switch v-model="form.incentive_enabled" active-text="启用" inactive-text="关闭" />
+                    <label class="checkbox-label-inline" for="incentive-enabled-toggle">
+            <input id="incentive-enabled-toggle" v-model="form.incentive_enabled" type="checkbox" />
+            {{ form.incentive_enabled ? '启用' : '关闭' }}
+          </label>
         </div>
         <div class="param-row">
-          <label>每日总积分上限<el-input-number v-model="form.incentive_daily_cap" :min="0" :max="500" /></label>
-          <label>跟随引导<el-input-number v-model="form.incentive_followup_points" :min="0" :max="50" /></label>
-          <label>兜底前解决<el-input-number v-model="form.incentive_early_resolved_points" :min="0" :max="100" /></label>
-          <label>兜底后解决<el-input-number v-model="form.incentive_fallback_resolved_points" :min="0" :max="100" /></label>
-          <label>练习通过<el-input-number v-model="form.incentive_practice_points" :min="0" :max="100" /></label>
-          <label>提交反思<el-input-number v-model="form.incentive_reflection_points" :min="0" :max="100" /></label>
+          <label>每日总积分上限<input v-model.number="form.incentive_daily_cap" class="agent-number" type="number" min="0" max="500" /></label>
+          <label>跟随引导<input v-model.number="form.incentive_followup_points" class="agent-number" type="number" min="0" max="50" /></label>
+          <label>兜底前解决<input v-model.number="form.incentive_early_resolved_points" class="agent-number" type="number" min="0" max="100" /></label>
+          <label>兜底后解决<input v-model.number="form.incentive_fallback_resolved_points" class="agent-number" type="number" min="0" max="100" /></label>
+          <label>练习通过<input v-model.number="form.incentive_practice_points" class="agent-number" type="number" min="0" max="100" /></label>
+          <label>提交反思<input v-model.number="form.incentive_reflection_points" class="agent-number" type="number" min="0" max="100" /></label>
         </div>
       </section>
-      <el-collapse class="subject-collapse">
-        <el-collapse-item
+      <div class="subject-collapse">
+        <details
           v-for="subject in SUBJECTS"
           :key="subject"
-          :title="`${subject} 专项配置`"
-          :name="subject"
+          class="subject-collapse__item"
         >
-          <el-input
+          <summary>{{ subject }} 专项配置</summary>
+          <textarea
             v-model="subjectPrompts[subject]"
-            type="textarea"
-            :rows="4"
-            resize="none"
+            class="agent-textarea"
+            rows="4"
             :placeholder="`${subject} 追加提示词（可选，留空则不追加）`"
-          />
+            :aria-label="`${subject} 追加提示词`"
+          ></textarea>
           <button class="ghost-button fill-default-button" @click="fillSubjectDefault(subject)">
             填充推荐模板
           </button>
           <label class="subject-param">
             该科每轮引导问题数（留空继承全局）
-            <el-input-number
-              v-model="subjectMaxQuestions[subject]"
-              :min="1"
-              :max="3"
-              controls-position="right"
+            <input
+              v-model.number="subjectMaxQuestions[subject]"
+              class="agent-number"
+              type="number"
+              min="1"
+              max="3"
+              :aria-label="`${subject} 每轮引导问题数`"
             />
           </label>
           <label class="subject-param">
             该科 LLM temperature（留空继承默认 0.3；理科推荐 0.15，写作类推荐 0.5-0.6）
-            <el-input-number
-              v-model="subjectTemperature[subject]"
-              :min="0"
-              :max="1.5"
-              :step="0.05"
-              :precision="2"
-              controls-position="right"
+            <input
+              v-model.number="subjectTemperature[subject]"
+              class="agent-number"
+              type="number"
+              min="0"
+              max="1.5"
+              step="0.05"
+              :aria-label="`${subject} LLM temperature`"
             />
           </label>
-        </el-collapse-item>
-      </el-collapse>
+        </details>
+      </div>
       <div class="action-row">
         <button class="ghost-button" @click="fillAllSubjectDefaults">一键填充全部推荐模板</button>
         <button class="primary-button" @click="createConfig">创建新版本</button>
@@ -305,6 +311,60 @@ onMounted(async () => {
 </template>
 
 <style scoped>
+.agent-textarea {
+  width: 100%;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: #fff;
+  color: var(--ink);
+  font: inherit;
+  line-height: 1.55;
+  resize: vertical;
+  box-sizing: border-box;
+}
+
+.agent-textarea:focus {
+  border-color: rgba(51, 65, 85, 0.62);
+  outline: none;
+  box-shadow: var(--focus-ring);
+}
+
+.agent-number {
+  min-height: 36px;
+  width: 110px;
+  padding: 5px 8px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: #fff;
+  color: var(--ink);
+  font: inherit;
+}
+
+.subject-collapse {
+  display: grid;
+  gap: 8px;
+}
+
+.subject-collapse__item {
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  padding: 8px 12px;
+  background: #fff;
+}
+
+.subject-collapse__item summary {
+  cursor: pointer;
+  font-weight: 600;
+  min-height: 36px;
+  display: flex;
+  align-items: center;
+}
+
+.subject-collapse__item[open] summary {
+  margin-bottom: 8px;
+}
+
 .param-row {
   display: flex;
   gap: 24px;

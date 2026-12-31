@@ -17,6 +17,54 @@
 
 ---
 
+## 运行环境约束（Docker 优先，最高优先级）
+
+> 本节约束来自云电脑环境说明 `/workspace/ENV_NOTES_FOR_AGENTS.md`（完整排障历史见该文件及 `云电脑公网应用部署指南.md` 第八节起；**该指南第一至七节是旧草稿，含旧组件与旧密码，勿照抄**）。与环境相关的问题以本节为准。
+
+### 两条硬性约定
+
+1. **环境只能用 Docker，尽量少操作真机**。新任务一律优先容器化，**禁止**往宿主机 `apt install` / `npm install -g` 等安装依赖；确需宿主机操作时保持最小化、只读优先。
+2. **不改动已有环境配置（冻结基线，只读参考）**。以下内容不得修改、重启、停止或重新部署：
+   `/workspace/.cloudstudio`、`start.sh`、`gateway.js`、`rammerhead/config.js`、`webter/`、`sites/`，`/root/gw_password`、`/root/gw_public_host`、`/root/dufs_pwd_hash`，以及现有进程和端口（3000 / 3010 / 3020 / 3100 / 4096 / 8080）。
+   原因：这套配置经多轮公网链路排障才稳定，改动易重新 404/502。
+   **有新需求时**：在自己的独立目录（如 `/workspace/playground/<任务>/`）用容器起服务，走网关已预留的 `/8000/`~`/10000/` 动态路由，不往 `gateway.js` 加路由、不抢冻结端口；交付时说明新增内容、端口与停止方式。
+
+### 宿主机环境速查
+
+- **运行时**：默认 Node `v22.22.3`（DSH 必须用 nvm 的 `v24.22.3`）；Python `3.11.1`（含 Playwright，浏览器缓存在 `/root/.cache/ms-playwright`）；dufs `0.47.0`、pnpm `12.16.1`、bun `1.5.0`、Git `2.43.0`、fish `/usr/bin/fish`。
+- **Docker（实测可用，新任务首选）**：Engine `27.5.1` + Compose `v2.33.0`，无需 sudo；拉镜像、`-p` 映射、`--network host`、`--add-host=host.docker.internal:host-gateway` 均通过。存储驱动为 `vfs`（非 overlay2，优先 `alpine`/`slim` 镜像，`/var/lib/docker` 约 9.3 GB，注意磁盘）。
+
+  ```bash
+  docker run --rm -v /workspace/playground/myproj:/app -w /app node:24-alpine npm run build
+  # 多服务：在任务目录写 docker-compose.yml，docker compose up -d / down
+  ```
+
+- **容器接入网关要点**：端口**只绑 `127.0.0.1`** 且选 8000~10000 未占用端口，经 `/<port>/` 暴露（自动继承密码门）；**不占冻结端口、不 `-p 0.0.0.0` 绕开密码门、不挂 `/root/gw_password` 进容器**；访问宿主用 `--network host` 或 `host-gateway`；任务结束清理容器与自拉的大镜像，避免 `--privileged`。
+
+### 平台侧的坑（最关键）
+
+- **单域名单端口**：一个 runtime 只有一个公网域名，重新发布会覆盖旧服务；隧道只转发 3000，并把 `Host` 改写为 `127.0.0.1`，由网关按路径分发。会话间隔离，发布即公开（靠 `gw_auth` cookie 密码门）。
+- **WAF 拦截**：`/etc/*` 等路径 403；公网 `PUT`/`PATCH`/`MKCOL`/`DELETE`/`MOVE`/`CHECKAUTH` 被拦（502）。不要绕过 WAF；dufs 写操作用「浏览器 `POST + X-Method-Override`，网关转回真方法给内网」的合规做法。
+- **边缘注入内部头**：`x-ags-internal-port: 3000`、`x-wb-*`、`x-cube-*`、`x-agentwall-*`、`x-stgw-*`、`authorization: Bearer sit_...` 等，可能把上游请求打回本机登录页；`gateway.js` 已做剥离，**保留 `x-forwarded-proto`**（否则公网 https 判断出错触发 `ERR_SSL_PROTOCOL_ERROR`）。
+- **边缘把路径里的 `!`→`%21`、`*`→`%2A`**：依赖字面 `!`/`*` 的路径会正则失配导致网关 `404 Not Found`（`text/plain`）。**新增路由避免依赖 `!`/`*` 等特殊字符**。
+- **query 可能丢失**：鉴权与关键参数不要只依赖 query。
+- **本地验证 ≠ 公网验证**：改动后必须用公网入口 + 真实浏览器（Python Playwright 已装）做端到端验证，确认 4xx/5xx 与页面实际内容。
+
+### 安全与验证
+
+- 这是**公网可访问的 root shell + 文件服务**，拿到链接与密码即有 root 权限，勿外传；**不部署开放式正向/socks5 代理**；不绕过 WAF；不改密码（如确需改动须同步 `/root/gw_password` 与 `/root/dufs_pwd_hash`）。
+- **敏感配置在 `/root`（不在 `/workspace`，后者是 dufs 公网服务根目录）**：`/root/gw_password` 统一密码、`/root/gw_public_host` 公网域名、`/root/dufs_pwd_hash` dufs 哈希。需要密码时读取 `/root/gw_password`，**禁止写进代码/文档/日志**。
+- 验证顺序：本地 `curl 127.0.0.1:3000/healthz` → 200；拿 cookie 取 `Set-Cookie` 中 `gw_auth` 那行（别误取 `__wb_rsc`）；回归 `/mainport`、`/rh/`、`/term/`、`/files/`、`/oc/`、`/`；`/rh/` 端到端测必应首页与搜索。
+- 404 判断：`404 Not Found` + `text/plain` 多为网关路由未命中；HTML 404 多为上游返回或头污染回路由。
+- 文件系统：`/root/uploads` 只读、`.codebuddy` 不删、过程文件放 `/root/.codebuddy/artifact/` 并在交付前清理，`/workspace` 只留交付物。
+
+### 与本项目（StudyAgent）的衔接
+
+- 本项目的启动、测试、容器编排（`docker compose`）均应在**容器内/独立任务目录**进行，遵循上面两条硬性约定；不要把 StudyAgent 服务直接常驻宿主机端口或改动冻结基线。
+- 需要 Web 访问 StudyAgent 时，用 8000~10000 的空闲端口绑 `127.0.0.1`，经网关 `/<port>/` 路径暴露，不占用 Compose 之外的宿主机端口。
+
+---
+
 ## 工作风格
 
 - 优先**最小可逆 diff**，不在任务范围外主动扩大改动
@@ -196,7 +244,121 @@ frontend/src/
 
 ---
 
-## 本地开发启动
+## 本地开发启动（宿主机直跑：0 容器 0 镜像，抗沙箱重置首选）
+
+> 沙箱每 ~30 分钟重置并清空 `/var/lib/docker`，Docker 路径每次都要重拉镜像+重建（重负载、易再触发重置）。
+> 此方案全部落在 `/workspace` 磁盘（重置不丢），**无 Docker 配额问题**；Docker 方案保留作备选（见下节）。
+
+```bash
+bash scripts/host_dev.sh setup        # 首次：装 .venv（幂等；pip 缓存在 /workspace，重置后重装很快）
+bash scripts/host_dev.sh backend      # 后端 http://127.0.0.1:8001/health（另一终端或 nohup）
+bash scripts/host_dev.sh frontend-gw  # 前端（网关子路径模式，见下）http://127.0.0.1:8098/
+bash scripts/host_dev.sh accounts     # 测试账户令牌（admin/student，见下文）
+```
+
+**网关子路径模式（frontend-gw，本机对外访问必用）**：网关按 `/<端口>/` 分发时会剥前缀，
+vite 默认根绝对路径的资源引用会绕过前缀导致 404 空白页。frontend-gw 以 `VITE_PUBLIC_BASE=/8098/`
+构建 dist（产物 URL 全带 `/8098/` 前缀，浏览器→网关剥前缀→按裸路径响应，闭环），
+用 `scripts/host_frontend_gw.mjs`（零依赖 node 静态服务器）托管 dist + 代理 `/api` → 8001（SSE 流式直通）。
+公网访问 `https://<域名>/8098/`。改前端后重建：`REBUILD_FRONT=1 bash scripts/host_dev.sh frontend-gw`。
+本机纯 localhost 调试仍可用 `bash scripts/host_dev.sh frontend`（vite dev，5173 代理能力同）。
+
+**页面登录（无需 DevTools）**：`host_dev.sh backend` 已设 `LOCAL_PASSWORD_LOGIN_ENABLED=1`，
+登录页出现「临时登录」表单，直接用 `admin / TestAdmin-2026!` 或 `student / TestStudent-2026!` 登录
+（端点 `/api/auth/local/login`，仅在开关开启时可用；默认/远端一律 403，原行为不变）。
+无开关环境仍用令牌注入：`bash scripts/host_dev.sh accounts` 取令牌 → localStorage 三件套。
+
+零容器原理（已在 `scripts/host_dev.sh` 内以进程级环境变量实现，不改 `.env`、不影响 Docker 用法）：
+SQLite 路径覆盖为仓库 `data/`（`.env` 的 `DATABASE_URL` 是容器路径 `/app/data`，宿主机不可用）；
+`CHROMADB_MODE=persistent` 内嵌 ChromaDB；Redis 用不可达地址 → `store_service` 回退 MemoryStore；
+vite dev 自带 `/api` 代理顶替 nginx。沙箱重置后恢复 = 重跑 backend/frontend 两条命令 + accounts 脚本。
+
+坑：前端端口用 `FRONT_PORT` 变量（不要用 `PORT`，平台环境已导出 `PORT=3000` 会误占冻结网关端口）。
+
+## 本地开发启动（云电脑 Docker 本机预装版，首选）
+
+> 本机已准备好「依赖预装进镜像」的启动方案，日常**裸敲 `docker compose` 即可**（`.env` 已固化 `COMPOSE_FILE=docker-compose.yml:docker-compose.local.yml`）。
+
+```bash
+# 启动全部服务（镜像已构建好，秒级；首次构建约 10 分钟走 backend/Dockerfile.local）
+# 注意：Docker 配额 9.8G（独立于 115G 数据盘），且 vfs 驱动下容器启动会深拷镜像 rootfs，
+# 全家桶必爆配额。本机默认不起 postgres（backend 用 SQLite）/prometheus/grafana：
+docker compose up -d backend redis chromadb nginx
+# 文档导入 worker（多占 ~0.9G，配额富余时）：docker compose up -d worker
+# 监控（多占 ~0.7G，配额富余时）：docker compose up -d prometheus
+
+# 创建测试账户并打印登录令牌（幂等，重复执行换新令牌并吊销旧的）
+docker compose exec backend python scripts/ensure_test_accounts.py
+
+# 前端入口： http://127.0.0.1:8098/studyagent/login
+# 健康检查： curl -fsS http://127.0.0.1:8098/health
+
+# 停止 / 清数据卷
+docker compose down          # 数据保留在 ./data/
+docker compose down -v       # 连卷一起清
+
+# 改代码后：
+#   backend 热更（--reload）：
+docker compose -f docker-compose.yml -f docker-compose.local.yml -f docker-compose.dev.yml up -d backend worker
+#   前端静态页（nginx 模式需重建）：
+docker compose build nginx && docker compose up -d nginx
+#   依赖变更（requirements*.txt 改动才需要）：
+docker compose build backend worker && docker compose up -d
+```
+
+本机启动方案要点（改动这些文件前先读懂）：
+
+| 文件 | 作用 |
+|---|---|
+| `.env` | 本机配置：JWT 密钥、SQLite、`PDF_PARSER_BACKEND=legacy`（无 GPU）、`EMBEDDING_BACKEND=hash-fallback`、`COMPOSE_FILE` 固化。已被 `.gitignore` 排除 |
+| `docker-compose.local.yml` | 本机适配层：去 GPU（`gpus: []`）、端口 `!override`（前端 **8098**、Prometheus 9091、Grafana 9101；8080/3000/9090 被冻结基线占用）、精简挂载 |
+| `backend/Dockerfile.local` + `backend/requirements.local.txt` | 无 GPU 精简依赖（去掉 torch/paddle/sentence-transformers/MinerU，构建 10 分钟、镜像 818MB）。代码对三者均有 ImportError 降级路径 |
+| `scripts/ensure_test_accounts.py` | 测试账户 `admin` / `student` + OIDC 通道签发令牌（见下） |
+
+已知降级（本机无 GPU，链路完整但召回质量下降）：PDF 解析走 legacy（pypdf/PyMuPDF/pdfplumber）、Embedding 走 hash-fallback、拍照 OCR 走 LLM（`CHAT_IMAGE_OCR_BACKEND=llm`）。LLM API Key 在 `.env` 留空位，填上 MiniMax/Qwen Key 答疑才可用。
+
+### 本机 Docker 已知坑（2026-12-28 实测）
+
+| 坑 | 现象 | 对策 |
+|---|---|---|
+| **沙箱重置清空 Docker** | `uptime` 变短；`docker images` 全空、`/var/lib/docker` 只剩 ~3M。磁盘文件（代码/`.env`/脚本）不受影响 | 每次新会话跑 `bash scripts/docker_restore.sh`（幂等、可断点续跑；`backend`/`nginx` 参数可单独重建某个镜像） |
+| **构建负载触发沙箱回收** | 构建进行中（尤其 pip install / 前端 npm build）整个环境被平台重建，表现为「构建被强杀」 | 用恢复脚本小步快跑，不要一次 `docker compose build` 全部；中断后直接重跑，已完成的步骤自动跳过 |
+| **vfs 驱动：镜像 -init 快照 + 容器深拷 rootfs（最关键）** | 镜像 nominal 4.5G 时起容器爆 `no space left`：vfs 下镜像本身有 `-init` 快照（≈2×nominal），**每个容器启动再把 rootfs 深拷一份**。实测 backend(818M)+worker+chromadb(569M) 全家桶=9.7G≈配额上限 | 9.8G 装不下全家桶。恢复脚本已裁剪：默认不拉 postgres、不起 worker（文档导入走 BackgroundTasks 回退）/prometheus/grafana；构建完删基础镜像腾 ~1G。预算公式：Σ(镜像 nominal ×2) + Σ(每容器 rootfs 拷贝) |
+| **配额爆满连 rmi 都失败** | `df -h /var/lib/docker` 100%，`docker rmi` 报 `no space left`（删镜像也要写元数据） | `docker builder prune --all --force` 先清构建缓存；不行再 `docker rmi` 大镜像（backend/worker/chromadb） |
+| **镜像别名占双份** | `docker.m.daocloud.io/xxx` pull 后 tag 回原名，两个名字各占一份 vfs | 拉完立即 `docker rmi docker.m.daocloud.io/<镜像>` 释放别名（恢复脚本已内置） |
+
+**公网 Authorization 头污染坑（2026-12-28 实测，最隐蔽）**：平台边缘会改写/替换
+`Authorization` 头（`Bearer sit_...`），浏览器真实 JWT 到不了后端。表现为：公网访问时
+`POST /auth/local/login`、`/auth/refresh`（token 在 body）正常，但一切**靠 Authorization 头鉴权**
+的请求（`GET /auth/me`）恒 401，连刚轮换的新令牌也 401；本机直访同令牌 200。
+对策（已内置）：frontend-gw 模式以 `VITE_TOKEN_COOKIE=1` 构建，前端把令牌同步写
+`studyagent-token` cookie，`scripts/host_frontend_gw.mjs` 代理时把 cookie 令牌提升回
+`Authorization` 头再转后端（cookie 不被边缘碰）。远端/生产构建不开此开关，行为不变。
+另：测试账户登录会吊销同账户旧令牌家族——多端/多人用同一账户会互相顶下线，属安全机制非 bug。
+
+排查顺序：环境「卡死/消失」时先看 `uptime`（是否刚重置）→ `df -h /var/lib/docker`（是否配额爆满）→ `docker system df`（层数据在哪），再决定是重跑恢复脚本还是清缓存。
+
+### 本机测试账户（本地密码登录已被代码禁用，用令牌）
+
+- 账户：`admin`（admin，管理端全部页面）/ `student`（student，高二1班，学号 20990001）
+- 密码：`TestAdmin-2026!` / `TestStudent-2026!`。**页面登录仅在本机开关开启时可用**
+  （`host_dev.sh backend` 已设 `LOCAL_PASSWORD_LOGIN_ENABLED=1`，登录页有「临时登录」表单）；
+  Docker/远端该开关默认关闭，`/api/auth/student|staff|local/login` 一律 403，账户体系仍走 OIDC/令牌注入
+- 登录方式：脚本打印真实令牌，浏览器 Console 注入：
+
+  ```js
+  localStorage.setItem('studyagent-access-token',  '<access_token>');
+  localStorage.setItem('studyagent-refresh-token', '<refresh_token>');
+  localStorage.setItem('studyagent-login-generation', 'manual');
+  location.href = '/student';   // 学生端；管理端 '/admin'
+  ```
+
+- 令牌有效期 access 30 分钟 / refresh 7 天；过期重跑脚本换新（旧 token family 自动吊销）
+- 镜像源注意：Docker Hub 直连常 TLS 超时，用 `docker pull docker.m.daocloud.io/<镜像>` 后 `docker tag` 回原名
+
+---
+
+## 本地开发启动（旧版参考：宿主机直跑）
 
 ```bash
 # 后端（宿主机直接运行）
@@ -217,7 +379,9 @@ docker compose -f docker-compose.yml -f docker-compose.dev.yml up -d backend wor
 
 ---
 
-## Docker / 部署
+## Docker / 部署（远端 159.63 生产环境）
+
+> 本机（云电脑）启动方式见上文「本地开发启动（云电脑 Docker 本机预装版）」；本节是远端生产部署口径。
 
 ```bash
 # 完整构建（发布验证 / 联调验收）
