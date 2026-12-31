@@ -581,10 +581,56 @@ textarea {
 
 .history-drawer-content {
   display: grid;
-  grid-template-rows: auto auto auto minmax(0, 1fr);
+  grid-template-rows: auto auto auto auto minmax(0, 1fr);
   gap: 16px;
   height: 100%;
   padding: 24px 20px;
+}
+
+/* 学习记录筛选 tab 栏：胶囊底槽 + 滑动墨块指示 */
+.history-tabs {
+  position: relative;
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  padding: 3px;
+  border-radius: 10px;
+  background: rgba(24, 33, 47, 0.06);
+}
+
+.history-tab {
+  position: relative;
+  z-index: 1;
+  min-height: 36px;
+  padding: 0 10px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--muted);
+  font-size: 0.86rem;
+  font-weight: 600;
+  cursor: pointer;
+  transition: color 150ms var(--ease-out-quart);
+}
+
+.history-tab--active {
+  color: var(--ink);
+}
+
+.history-tab__ink {
+  position: absolute;
+  top: 3px;
+  bottom: 3px;
+  left: 3px;
+  width: calc(50% - 3px);
+  border-radius: 8px;
+  background: #ffffff;
+  box-shadow: 0 1px 3px rgba(24, 33, 47, 0.12);
+  transform: translateX(0);
+  transition: transform 240ms var(--ease-out-quart);
+}
+
+.history-tabs:has(.history-tab:nth-child(2).history-tab--active) .history-tab__ink {
+  transform: translateX(100%);
 }
 
 /* 操作/筛选按钮合排一行，竖细分隔线隔开两组 */
