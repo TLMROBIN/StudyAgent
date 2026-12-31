@@ -3573,6 +3573,100 @@ def test_safety_rewrite_closes_provider_before_done(monkeypatch):
         session.close()
 
 
+_EXPLANATION_SAMPLE = (
+    "先从段落开头寻找说明这个词的具体例子。"
+    "再检查转折词两侧的描述有没有明显变化。"
+    "最后用同一段中的其他句子验证自己的判断。"
+)
+
+
+@pytest.mark.parametrize("chunk_size", [1, 7, 4096])
+@pytest.mark.parametrize(
+    ("subject", "question", "fault", "blocked_text", "reason"),
+    [
+        ("物理", "圆周运动的合力方向如何判断",
+         "Hmm, this problem itself may be unclear.\n\nNeed likely ask about a condition.",
+         ("Hmm", "Need likely"), "unmarked_reply_draft"),
+        ("物理", "圆周运动的合力方向如何判断",
+         "Need likely explain the direction. 先选研究对象，再核对受力。",
+         ("Need likely",), "unmarked_reply_draft"),
+        ("英语", "英语阅读中如何从上下文推断单词的意思",
+         ", ".join(["blueprint"] * 30), ("blueprint",), "repeated_reply_word"),
+        ("英语", "英语阅读中如何从上下文推断单词的意思",
+         " ".join(["map"] * 60), ("map",), "repeated_reply_word"),
+        ("英语", "英语阅读中如何从上下文推断单词的意思",
+         _EXPLANATION_SAMPLE * 4, (_EXPLANATION_SAMPLE * 2,), "repeated_reply_explanation"),
+        ("英语", "英语阅读中如何从上下文推断单词的意思",
+         "例句中的 “we need to explain” 可以分成两部分。把 read, read, read 连起来读一次，然后想想它们各自的读音。",
+         (), None),
+    ],
+)
+def test_chat_stream_stops_abnormal_reply_before_output_and_storage(
+    monkeypatch, subject, question, fault, blocked_text, reason, chunk_size,
+):
+    factory = _build_session_factory()
+    student = _create_student(factory)
+    prefix = (
+        "先把题目中的两个条件分别圈出来，再比较它们是否描述了同一个对象。"
+        "如果前后两处说的是不同情形，可以把已知条件分开记录，看看哪些信息能够帮助你缩小判断范围。"
+        "读到一个暂时无法确认的细节时，可以先把它标出来，回看前后是否有更明确的线索。"
+        "最后核对一下当前的问题要你判断什么，把你最有把握的一步写出来。"
+        "这个小步骤做完后，有没有哪一条线索还需要你进一步核对？"
+        "如果两个判断都说得通，先写下各自依赖的条件，再找能区分它们的那一条。"
+    )
+    closed = []
+    cached = []
+
+    async def abnormal_stream(messages, fallback_text, **kwargs):
+        try:
+            yield prefix + "\n"
+            for start in range(0, len(fault), chunk_size):
+                yield fault[start:start + chunk_size]
+        finally:
+            closed.append(True)
+
+    async def classify(**kwargs):
+        return "academic"
+
+    async def no_suggestions(**kwargs):
+        return []
+
+    monkeypatch.setattr(chat_router.llm_service, "stream_response", abnormal_stream)
+    monkeypatch.setattr(chat_router.intent_classify_service, "classify_topic", classify)
+    monkeypatch.setattr(chat_router.rag_service, "retrieve", lambda *args, **kwargs: RetrievalResult(context="", chunks=[]))
+    monkeypatch.setattr(chat_router.question_cache_service, "is_cacheable", lambda **kwargs: True)
+    monkeypatch.setattr(chat_router.question_cache_service, "lookup", lambda **kwargs: chat_router.QuestionCacheLookup(
+        cache_key="reply-quality-test", answer=fault if reason else None,
+    ))
+    monkeypatch.setattr(chat_router.question_cache_service, "store_answer", lambda key, answer: cached.append(answer))
+    monkeypatch.setattr(chat_router, "_generate_suggested_replies", no_suggestions)
+
+    with factory() as db:
+        async def run():
+            response = await chat_router.stream_chat(
+                ChatRequest(subject=subject, message=question), db, student, FakeRequest(),
+            )
+            return _parse_sse(await _read_streaming_response(response))
+
+        events = asyncio.run(run())
+        visible = "".join(data["content"] for name, data in events if name == "chunk")
+        completed = next(data["content"] for name, data in events if name == "done")
+        saved = db.scalar(select(Message).where(Message.role == MessageRole.ASSISTANT))
+        assert visible.startswith(prefix)
+        assert completed == visible.strip() == saved.content
+        assert closed == [True]
+        if reason is None:
+            assert completed == prefix + "\n" + fault
+            assert cached == [completed]
+        else:
+            assert all(text not in completed for text in blocked_text)
+            assert completed != prefix
+            assert cached == []
+            if subject == "英语":
+                assert "词性" in completed[len(prefix):]
+            assert REGISTRY.get_sample_value("chat_stream_safety_rewrite_total", {"reason": reason}) >= 1
+
+
 def test_pins_are_owned_persistent_and_activity_is_independent():
     from datetime import UTC, datetime, timedelta
     factory = _build_session_factory()

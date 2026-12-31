@@ -85,6 +85,7 @@ from backend.services.filter_service import AMBIGUOUS_NUMERIC_RULES, FilterDecis
 from backend.services.llm_quota_service import QuotaDenied, QuotaReservation, QuotaSettlementError, llm_quota_service
 from backend.services.chat_routing_service import read_chat_assignments
 from backend.services.llm_service import LLMCallError, MATH_FOLLOWUP_REPAIR_CODE, MODEL_CALL_FAILED_MESSAGE, LeadingModeTagParser, LLMService, LLMStreamEvent, LLMUsage, chat_model_menu_query, closing_llm_stream, llm_service
+from backend.services.reply_quality import REPLY_QUALITY_ISSUES, reply_quality_issue, split_pending_reply_tail
 from backend.services.metrics_service import (
     chat_background_ready_wait_seconds,
     chat_body_completed_seconds,
@@ -460,12 +461,11 @@ def _split_stream_buffer(buffer: str, *, force: bool = False) -> tuple[list[str]
 def _compose_safe_rewrite(existing_text: str, rewrite_text: str) -> str:
     cleaned_existing = existing_text.rstrip()
     cleaned_rewrite = rewrite_text.strip()
-    if not cleaned_existing:
-        return cleaned_rewrite
-    if not cleaned_rewrite:
-        return cleaned_existing
-    separator = "" if cleaned_existing.endswith(("。", "！", "？", "!", "?", "\n")) else "\n\n"
-    return f"{cleaned_existing}{separator}{cleaned_rewrite}"
+    if not cleaned_existing or not cleaned_rewrite:
+        return existing_text + cleaned_rewrite
+    separator = "" if cleaned_existing.endswith(("。", "！", "？", "!", "?")) or existing_text.endswith("\n\n") else "\n\n"
+    # SSE has already exposed existing_text verbatim, including trailing whitespace.
+    return f"{existing_text}{separator}{cleaned_rewrite}"
 
 
 class LearningSummaryParser:
@@ -553,6 +553,8 @@ async def _validate_stream_answer(
 ):
     started = perf_counter()
     try:
+        if issue := reply_quality_issue(text):
+            return OutputValidation(False, [issue])
         validation = filter_service.validate_answer(text, skip_direct_answer=skip_direct_answer, subject=subject, question=question)
         if math_context and validation.issues == ["direct_answer_detected"] and validation.rule_id in AMBIGUOUS_NUMERIC_RULES:
             # Check every other rule on the original text before spending a review call.
@@ -4057,6 +4059,15 @@ async def _stream_chat(
         understanding=image_understanding if has_image_turn else None,
     )
     safe_rewrite = prompt.fallback_text if history_pairs and not has_image_turn else None
+
+    def rewrite_output(visible: str, *, quality_issue: bool) -> str:
+        continuation = prompt.fallback_text if quality_issue else safe_rewrite
+        if not continuation:
+            continuation = socratic_service.safe_guided_rewrite(
+                prompt_question, subject, prompt.stage, image_related=has_image_turn,
+            )
+        return _compose_safe_rewrite(visible, continuation)
+
     if imported:
         socratic_service.attach_integration(prompt, imported)
     cache_lookup = QuestionCacheLookup(cache_key=None, answer=None)
@@ -4077,7 +4088,7 @@ async def _stream_chat(
             role_revision_hash=role_snapshot.content_hash if role_snapshot.applied else None,
             student_grade=current_user.grade,
         )
-        if cache_lookup.answer:
+        if cache_lookup.answer and not reply_quality_issue(cache_lookup.answer):
             response_text = cache_lookup.answer
             suggested_replies: list[str] = []
             grant: dict[str, Any] | None = None
@@ -4230,6 +4241,7 @@ async def _stream_chat(
         hint_id = None
         stop_streaming = False
         profile_safety_rewrite = False
+        reply_quality_rewrite = False
         provider_stream_started = False
         actual_model_key = None
         actual_provider_model = None
@@ -4398,6 +4410,7 @@ async def _stream_chat(
                     if (
                         not imported and summary
                         and not re.search(r"(?:答案|结果|选项)(?:就)?[是为:：]", re.sub(r"\s+", "", summary))
+                        and not reply_quality_issue(summary)
                         and filter_service.validate_answer(summary, subject=subject).allowed
                         and filter_service.validate_answer(re.sub(r"\s+", "", summary), subject=subject).allowed
                     ):
@@ -4418,9 +4431,13 @@ async def _stream_chat(
                     # Judge the completed sentence before replacing the tutor's response.
                     hold_for_validation = True
                     continue
-                immediate_safety_failure = not early_validation.allowed
+                immediate_safety_failure = not early_validation.allowed or bool(reply_quality_issue(pending_buffer))
                 if emitted_visible or len(pending_buffer) >= 180 or immediate_safety_failure:
-                    segments, pending_buffer = _split_stream_buffer(pending_buffer, force=immediate_safety_failure)
+                    ready, held = (
+                        (pending_buffer, "") if immediate_safety_failure else split_pending_reply_tail(pending_buffer)
+                    )
+                    segments, pending_buffer = _split_stream_buffer(ready, force=immediate_safety_failure)
+                    pending_buffer += held
                 for segment_index, segment in enumerate(segments):
                     initial_topic_check = not emitted_visible
                     if initial_topic_check:
@@ -4451,12 +4468,10 @@ async def _stream_chat(
                         break
                     if not validation.allowed:
                         profile_safety_rewrite = True
+                        reply_quality_rewrite = bool(REPLY_QUALITY_ISSUES.intersection(validation.issues))
                         _record_stream_safety_rewrite(validation, subject=subject)
                         record_topic_output(request.state.topic_audit, issues=validation.issues, rule_id=validation.rule_id)
-                        rewritten_text = _compose_safe_rewrite(
-                            emitted_text,
-                            safe_rewrite or socratic_service.safe_guided_rewrite(prompt_question, subject, prompt.stage, image_related=has_image_turn),
-                        )
+                        rewritten_text = rewrite_output(emitted_text, quality_issue=reply_quality_rewrite)
                         delta = rewritten_text[len(emitted_text) :]
                         emitted_text = rewritten_text
                         pending_buffer = ""
@@ -4494,6 +4509,11 @@ async def _stream_chat(
             if imported and not disconnected and pending_buffer:
                 try:
                     await link.checked_context(db, current_user.id, conversation.id, generation=imported["nav_id"], asking=True)
+                    if issue := reply_quality_issue(pending_buffer):
+                        profile_safety_rewrite = True
+                        _record_stream_safety_rewrite(OutputValidation(False, [issue]), subject=subject)
+                        record_topic_output(request.state.topic_audit, issues=[issue], rule_id=None)
+                        pending_buffer = ""
                     checked = socratic_service.integration_response(pending_buffer, imported, prompt.stage, prompt_question, history_pairs)
                     hint_id = integration_receipts.allocate(db, imported)
                 except IntegrationFault:
@@ -4538,6 +4558,7 @@ async def _stream_chat(
                         next_topic_check_at = max(len(candidate_text), 180) + 240
                     if not validation.allowed:
                         profile_safety_rewrite = True
+                        reply_quality_rewrite = bool(REPLY_QUALITY_ISSUES.intersection(validation.issues))
                         _record_stream_safety_rewrite(validation, subject=subject)
                         record_topic_output(request.state.topic_audit, issues=validation.issues, rule_id=validation.rule_id)
                         if math_followup and validation.issues == ["direct_answer_detected"]:
@@ -4547,10 +4568,7 @@ async def _stream_chat(
                                 strict_model=payload.explicit_model,
                             )
                         else:
-                            rewritten_text = _compose_safe_rewrite(
-                                emitted_text,
-                                safe_rewrite or socratic_service.safe_guided_rewrite(prompt_question, subject, prompt.stage, image_related=has_image_turn),
-                            )
+                            rewritten_text = rewrite_output(emitted_text, quality_issue=reply_quality_rewrite)
                         delta = rewritten_text[len(emitted_text) :]
                         emitted_text = rewritten_text
                         if delta:
@@ -4808,7 +4826,7 @@ async def _stream_chat(
                 if not settlement_unconfirmed:
                     settle_usage()
                 if emitted_text and (should_send_done or turn_persisted or disconnected) and not settlement_unconfirmed:
-                    if should_send_done and cache_lookup.cache_key and not has_image_turn:
+                    if should_send_done and cache_lookup.cache_key and not has_image_turn and not reply_quality_rewrite:
                         question_cache_service.store_answer(cache_lookup.cache_key, emitted_text)
                     if payload.request_id:
                         request_replay_service.mark_completed(
