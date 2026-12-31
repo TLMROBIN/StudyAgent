@@ -1,8 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
-
-import QuestionProfileCard from '../components/QuestionProfileCard.vue'
-import { useAuthStore } from '../stores/auth'
+import { computed, onMounted, ref } from 'vue'
 import {
   fetchIncentivePraises,
   fetchIncentiveReport,
@@ -12,11 +9,7 @@ import {
   type IncentiveReport,
   type IncentiveSummary,
 } from '../utils/api'
-import { AUTH_BOUNDARY_EVENT, SESSION_EXPIRED_EVENT } from '../utils/authSession'
 import { toastError } from '../utils/notify'
-
-const auth = useAuthStore()
-const isStudent = computed(() => auth.user?.role === 'student')
 
 const LEVEL_TITLES = ['好奇新芽', '提问学徒', '追问行者', '思路编织者', '推导能手', '独立解题人', '举一反三者', '思辨达人', '融会贯通者', '思维大师']
 const period = ref<'week' | 'month'>('week')
@@ -80,43 +73,7 @@ function printReport() {
   window.print()
 }
 
-function resetGrowthState() {
-  summary.value = {
-    total_points: 0,
-    level: 1,
-    next_level_points: null,
-    current_streak_days: 0,
-    longest_streak_days: 0,
-    badges: [],
-    counters: {},
-    has_unread_praise: false,
-  }
-  report.value = null
-  praises.value = []
-}
-
-watch(
-  () => [auth.user?.id, auth.user?.role] as const,
-  ([userId, role], [prevId, prevRole]) => {
-    if (userId !== prevId || role !== prevRole) {
-      resetGrowthState()
-      if (userId) {
-        void load()
-      }
-    }
-  },
-)
-
-onMounted(() => {
-  window.addEventListener(AUTH_BOUNDARY_EVENT, resetGrowthState)
-  window.addEventListener(SESSION_EXPIRED_EVENT, resetGrowthState)
-  void load()
-})
-
-onBeforeUnmount(() => {
-  window.removeEventListener(AUTH_BOUNDARY_EVENT, resetGrowthState)
-  window.removeEventListener(SESSION_EXPIRED_EVENT, resetGrowthState)
-})
+onMounted(load)
 </script>
 
 <template>
@@ -138,8 +95,6 @@ onBeforeUnmount(() => {
         <span class="detail-chip">下一等级 {{ summary.next_level_points ?? '已达最高级' }}</span>
       </div>
     </section>
-
-    <QuestionProfileCard v-if="isStudent" />
 
     <section class="panel">
       <div class="panel-header">

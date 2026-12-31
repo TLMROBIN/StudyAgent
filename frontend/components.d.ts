@@ -11,6 +11,7 @@ export {}
 /* prettier-ignore */
 declare module 'vue' {
   export interface GlobalComponents {
+    CampusTrialNotice: typeof import('./src/components/CampusTrialNotice.vue')['default']
     FeedbackImages: typeof import('./src/components/FeedbackImages.vue')['default']
     FormulaEditor: typeof import('./src/components/FormulaEditor.vue')['default']
     GitHubRepoText: typeof import('./src/components/GitHubRepoText.vue')['default']

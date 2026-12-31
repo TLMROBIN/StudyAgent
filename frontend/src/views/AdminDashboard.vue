@@ -5,7 +5,6 @@ import { confirmDialog, infoDialog, promptDialog, toastError, toastSuccess } fro
 import { renderRichText } from '../utils/richText'
 import { useAuthStore } from '../stores/auth'
 import SubjectAvailabilityPanel from '../components/SubjectAvailabilityPanel.vue'
-import AdminQuestionProfilePilotCard from '../components/AdminQuestionProfilePilotCard.vue'
 import MetricTile from '../components/MetricTile.vue'
 import { buildSubjectPieModel } from '../utils/subjectPieChart'
 import {
@@ -449,7 +448,6 @@ onMounted(() => {
       </div>
     </div>
     <SubjectAvailabilityPanel v-if="isAdmin" />
-    <AdminQuestionProfilePilotCard v-if="isAdmin" />
     <section v-if="isAdmin" class="panel notification-admin-panel">
       <div class="panel-header panel-header--wrap">
         <div>

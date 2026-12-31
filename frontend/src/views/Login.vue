@@ -2,10 +2,8 @@
 import { onMounted, ref } from 'vue'
 
 import GitHubRepoText from '../components/GitHubRepoText.vue'
-import { fetchOidcLoginEnabled } from '../utils/oidc'
 import { shouldShowLocalLogin, shouldShowOidcLogin, type OidcLoginConfig } from '../utils/oidcConfig'
-import { CAMPUS_REOPEN, needsCampusReopen, newGeneration, storeAuthTokens } from '../utils/authSession'
-import { historyOpenRecoveryCode } from '../utils/historyOpenTrace'
+import { newGeneration, storeAuthTokens } from '../utils/authSession'
 import { api } from '../utils/api'
 
 const oidcLoginEnabled = ref(false)
@@ -14,8 +12,6 @@ const localUsername = ref('')
 const localPassword = ref('')
 const localLoginError = ref('')
 const localLoginBusy = ref(false)
-const campusReopen = needsCampusReopen()
-const historyTrace = historyOpenRecoveryCode()
 
 onMounted(async () => {
   let config: OidcLoginConfig | null = null
@@ -25,9 +21,7 @@ onMounted(async () => {
   } catch {
     config = null
   }
-  if (!campusReopen) {
-    oidcLoginEnabled.value = await fetchOidcLoginEnabled()
-  }
+  oidcLoginEnabled.value = shouldShowOidcLogin(config)
   localLoginEnabled.value = shouldShowLocalLogin(config)
 })
 
@@ -83,22 +77,18 @@ function extractLoginError(error: unknown): string {
     <div class="login-card">
       <div class="login-card-head">
         <p class="eyebrow">Secure Access</p>
-        <h2>{{ campusReopen ? CAMPUS_REOPEN : '统一认证登录' }}</h2>
-        <p v-if="campusReopen" role="status">
-          从学校智能体广场进入的同学，只能回到广场重新打开 StudyAgent。
-        </p>
-        <p v-else>从学校智能体广场进入的同学，只能回到广场重新打开 StudyAgent。直接访问本页的同学可使用学校统一账号登录。</p>
+        <h2>统一认证登录</h2>
+        <p>请使用学校统一账号登录，登录后可继续使用答疑、知识库与管理功能。</p>
       </div>
-      <p v-if="historyTrace" class="login-note">诊断编号 {{ historyTrace }}</p>
       <button
-        v-if="!campusReopen && oidcLoginEnabled"
+        v-if="oidcLoginEnabled"
         class="primary-button login-submit"
         type="button"
         @click="loginWithSso"
       >
         使用统一平台登录
       </button>
-      <p v-else-if="!campusReopen" class="login-note">统一平台登录暂未启用，请联系管理员。</p>
+      <p v-else class="login-note">统一平台登录暂未启用，请联系管理员。</p>
       <form
         v-if="localLoginEnabled"
         class="local-login"
@@ -132,7 +122,6 @@ function extractLoginError(error: unknown): string {
           {{ localLoginBusy ? '登录中…' : '临时登录' }}
         </button>
       </form>
->>>>>>> main
     </div>
   </section>
 </template>
