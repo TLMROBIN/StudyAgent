@@ -3448,6 +3448,14 @@ textarea {
 .chat-image-preview { overflow: auto; max-height: 65vh; margin-top: 12px; }
 .chat-image-preview img { display: block; height: auto; }
 
+/* 居中轻提示（删除/归档等操作反馈）：黑底白字。
+   vant 打包 CSS 里 .van-popup 白底规则排在 .van-toast 之后同优先级，
+   会把 toast 默认黑底盖成白底（白底白字不可读），此处显式压回。 */
+.van-toast {
+  background: rgba(28, 32, 39, 0.95);
+  color: #ffffff;
+}
+
 /* Long notices stay readable without displacing the chat composer. */
 .student-notice__contents,
 .notification-body {
