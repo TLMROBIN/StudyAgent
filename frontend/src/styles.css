@@ -3411,6 +3411,33 @@ textarea {
 .student-notice__contents { padding: 0 16px 16px; }
 .student-notice__contents .notification-body { max-height: none; overflow: visible; }
 .notification-article + .notification-article { border-top: 1px solid #ddd; margin-top: 16px; }
+
+/* 学校通知抽屉内条目：透明无边框卡片，靠间距分组（对齐学习记录抽屉语言） */
+.notices-popup .notification-article {
+  padding: 14px 16px;
+  border: 0;
+  border-radius: 14px;
+  background: transparent;
+}
+
+.notices-popup .notification-article + .notification-article {
+  border-top: 0;
+  margin-top: 0;
+}
+
+.notices-popup .notification-article h3 {
+  margin: 0 0 8px;
+  font-size: 0.95rem;
+  line-height: 1.45;
+}
+
+.notices-popup .notification-article .notification-body {
+  max-height: none;
+  overflow: visible;
+  color: var(--ink);
+  font-size: 0.86rem;
+  line-height: 1.6;
+}
 .notification-preview { min-width: 0; }
 
 /* Keep the conversation inside the visible viewport, including older Android WebViews. */

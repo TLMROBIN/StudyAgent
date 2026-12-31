@@ -3204,7 +3204,10 @@ onMounted(async () => {
         @update:show="noticesOpen = $event"
       >
         <header class="notices-popup__header">
-          <h2>学校通知</h2>
+          <div>
+            <h2>学校通知</h2>
+            <p>只发重要的事，不打断眼前的思考。</p>
+          </div>
           <button type="button" class="icon-btn-close" aria-label="关闭学校通知" @click="noticesOpen = false"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg></button>
         </header>
         <div class="notices-popup__body">
@@ -4196,21 +4199,38 @@ body > .van-popover.van-popover {
 
 .notices-popup__header {
   display: flex;
-  align-items: center;
+  align-items: flex-start;
   justify-content: space-between;
-  padding: 14px 16px;
+  gap: 14px;
+  padding: 24px 20px 0;
+}
+
+.notices-popup__header > div {
+  display: grid;
+  gap: 6px;
 }
 
 .notices-popup__header h2 {
   margin: 0;
-  font-size: 1.05rem;
+  color: var(--ink);
+  font-size: 22px;
+}
+
+.notices-popup__header p {
+  margin: 0;
+  color: var(--muted);
+  line-height: 1.5;
+  font-size: 0.86rem;
 }
 
 .notices-popup__body {
-  height: calc(100% - 56px);
+  height: calc(100% - 92px);
   overflow-y: auto;
-  padding: 0 16px 16px;
+  padding: 20px 20px 24px;
   box-sizing: border-box;
+  display: grid;
+  gap: 14px;
+  align-content: start;
 }
 
 .chat-model-dialog,
