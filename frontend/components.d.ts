@@ -21,7 +21,6 @@ declare module 'vue' {
     RouterView: typeof import('vue-router')['RouterView']
     SubjectAvailabilityPanel: typeof import('./src/components/SubjectAvailabilityPanel.vue')['default']
     UserNoticeModal: typeof import('./src/components/UserNoticeModal.vue')['default']
-    VanActionSheet: typeof import('vant/es')['ActionSheet']
     VanCheckbox: typeof import('vant/es')['Checkbox']
     VanCheckboxGroup: typeof import('vant/es')['CheckboxGroup']
     VanDialog: typeof import('vant/es')['Dialog']

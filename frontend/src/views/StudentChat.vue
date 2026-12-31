@@ -1577,7 +1577,6 @@ async function stopStreaming() {
 function messageDeliveryLabel(item: ChatMessageRead): string {
   if (item.role === 'assistant' && item.delivery_status === 'unsettled') return '回答已保存，额度结算未确认。'
   if (item.role !== 'user') return ''
-  if (item.delivery_status === 'failed') return '本次答疑未完成'
   if (item.delivery_status === 'cancelled') return '已停止'
   if (item.delivery_status === 'pending') return '发送中…'
   return ''
