@@ -2184,8 +2184,8 @@ textarea {
 }
 
 .detail-chip--success {
-  border-color: rgba(69, 140, 92, 0.35);
-  background: rgba(215, 239, 220, 0.72);
+  border-color: rgba(255, 255, 255, 0.16);
+  background: rgba(52, 68, 60, 0.96);
 }
 
 .knowledge-meta-grid {
@@ -2469,14 +2469,14 @@ textarea {
 .detail-chip {
   padding: 6px 10px;
   border-radius: 999px;
-  background: rgba(51, 65, 85, 0.08);
-  color: var(--ink);
+  background: rgba(52, 58, 68, 0.92);
+  color: #ffffff;
   font-size: 13px;
 }
 
 .detail-chip--muted {
-  background: rgba(71, 85, 105, 0.1);
-  color: var(--muted);
+  background: rgba(52, 58, 68, 0.55);
+  color: rgba(255, 255, 255, 0.82);
 }
 
 .panel-subcopy {
@@ -4091,18 +4091,19 @@ summary,
 }
 
 .detail-chip {
-  padding: 5px 9px;
-  border: 1px solid #dfe6e2;
-  background: #f3f6f4;
-  color: #42514b;
+  padding: 5px 10px;
+  border: 0;
+  border-radius: 999px;
+  background: rgba(52, 58, 68, 0.92);
+  color: #ffffff;
   font-size: 12px;
   line-height: 1.45;
   font-variant-numeric: tabular-nums;
 }
 
 .detail-chip--success {
-  border-color: #c9dfd2;
-  background: #eaf4ed;
+  border-color: rgba(255, 255, 255, 0.16);
+  background: rgba(44, 66, 54, 0.96);
 }
 
 .meta-text-group {
