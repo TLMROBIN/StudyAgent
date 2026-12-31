@@ -83,7 +83,6 @@ onMounted(load)
       <div>
         <p class="eyebrow">Personal Growth</p>
         <h2>{{ levelTitle }} · L{{ summary.level }}</h2>
-        <p class="panel-subcopy">只和昨天的自己比较。每一次认真回应、推导和反思，都会留下成长记录。</p>
       </div>
       <div class="growth-score">
         <strong>{{ summary.total_points }}</strong>
@@ -112,10 +111,10 @@ onMounted(load)
         <div><p class="eyebrow">Growth Report</p><h2>成长报告</h2></div>
         <div class="growth-report-actions">
           <button type="button" class="ghost-button" @click="printReport">打印报告</button>
-          <span class="growth-period-switch" role="group" aria-label="统计周期">
-            <button type="button" :class="period === 'week' ? 'primary-button' : 'ghost-button'" :aria-pressed="period === 'week'" @click="changePeriod('week')">本周</button>
-            <button type="button" :class="period === 'month' ? 'primary-button' : 'ghost-button'" :aria-pressed="period === 'month'" @click="changePeriod('month')">本月</button>
-          </span>
+          <div class="history-tabs growth-period-tabs" role="tablist" aria-label="统计周期">
+            <button type="button" role="tab" class="history-tab" :class="{ 'history-tab--active': period === 'week' }" :aria-selected="period === 'week'" @click="changePeriod('week')">本周</button>
+            <button type="button" role="tab" class="history-tab" :class="{ 'history-tab--active': period === 'month' }" :aria-selected="period === 'month'" @click="changePeriod('month')">本月</button>
+          </div>
         </div>
       </div>
       <p class="growth-narrative">{{ report?.narrative || '本期还没有足够的学习记录。' }}</p>
@@ -148,24 +147,42 @@ onMounted(load)
 
 <style scoped>
 .growth-page { max-width: 1120px; margin: 0 auto; }
-.growth-progress { width: 100%; height: 12px; appearance: none; border: 0; border-radius: 999px; overflow: hidden; background: rgba(50, 109, 96, .14); }
-.growth-progress::-webkit-progress-bar { border-radius: 999px; background: rgba(50, 109, 96, .14); }
-.growth-progress::-webkit-progress-value { border-radius: 999px; background: linear-gradient(90deg, #969696, #262626); }
-.growth-progress::-moz-progress-bar { border-radius: 999px; background: linear-gradient(90deg, #969696, #262626); }
-.growth-period-switch { display: inline-flex; gap: 8px; }
-.growth-hero { display: grid; gap: 18px; }
+
+/* 进度条：细轨 + 墨色圆头填充（灰阶，与激励摘要环同语言） */
+.growth-progress { width: 100%; height: 6px; appearance: none; border: 0; border-radius: 999px; overflow: hidden; background: rgba(24, 33, 47, 0.08); }
+.growth-progress::-webkit-progress-bar { border-radius: 999px; background: rgba(24, 33, 47, 0.08); }
+.growth-progress::-webkit-progress-value { border-radius: 999px; background: var(--brand); transition: width 400ms var(--ease-out-quart); }
+.growth-progress::-moz-progress-bar { border-radius: 999px; background: var(--brand); }
+
 .growth-score { display: flex; align-items: baseline; gap: 10px; }
-.growth-score strong { font-size: clamp(2.6rem, 7vw, 5rem); line-height: 1; color: var(--accent); }
-.badge-wall { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 12px; }
-.badge-card { display: flex; align-items: center; gap: 10px; padding: 16px; border: 1px solid var(--line); border-radius: 16px; background: rgba(255,255,255,.62); }
-.badge-card span { color: #c7831f; font-size: 1.35rem; }
-.growth-narrative { padding: 16px 18px; border-radius: 14px; background: rgba(53, 112, 99, .08); line-height: 1.75; }
+.growth-score strong { font-size: clamp(2.6rem, 7vw, 5rem); line-height: 1; color: var(--ink); font-variant-numeric: tabular-nums; }
+.growth-score span { color: var(--muted); font-size: 0.9rem; }
+
+/* 徽章墙：透明无边框卡片，靠间距分组 */
+.badge-wall { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 10px; }
+.badge-card { display: flex; align-items: center; gap: 10px; padding: 14px 16px; border: 0; border-radius: 14px; background: transparent; }
+.badge-card span { color: var(--brand-2); font-size: 1.2rem; }
+.badge-card strong { color: var(--ink); font-weight: 600; }
+
+/* 报告叙述卡：偏蓝灰底（与激励摘要卡同底色语言），非旧绿 */
+.growth-narrative { margin: 0; padding: 16px 18px; border-radius: 14px; background: rgba(96, 116, 148, 0.1); line-height: 1.75; color: var(--ink); }
+
+/* 周期切换：M3 下划线 tab（history-tabs 全局样式）在面板头右侧，压窄 */
+.growth-period-tabs { min-width: 200px; }
+.growth-period-tabs .history-tab { min-height: 32px; }
+
 .growth-metrics { margin: 18px 0; }
 .growth-chart { min-height: 170px; display: flex; align-items: flex-end; gap: 12px; overflow-x: auto; padding: 18px 6px 0; }
-.growth-report-actions { display: flex; align-items: center; gap: 10px; }
 .growth-bar-item { min-width: 42px; display: grid; justify-items: center; gap: 5px; }
-.growth-bar { width: 24px; border-radius: 8px 8px 3px 3px; background: linear-gradient(180deg, #969696, #262626); }
-@media (max-width: 700px) { .growth-chart { gap: 8px; } }
+.growth-bar-item strong { color: var(--ink); font-size: 0.8rem; }
+.growth-bar-item small { color: var(--muted); font-size: 0.7rem; }
+.growth-bar { width: 24px; border-radius: 8px 8px 3px 3px; background: linear-gradient(180deg, rgba(32, 36, 43, 0.45), var(--ink)); }
+.growth-report-actions { display: flex; align-items: center; gap: 12px; }
+
+@media (max-width: 700px) {
+  .growth-chart { gap: 8px; }
+  .growth-report-actions { flex-wrap: wrap; }
+}
 @media print {
   .growth-report-actions, :global(.app-sidebar), :global(.app-header) { display: none !important; }
   .growth-page { max-width: none; }

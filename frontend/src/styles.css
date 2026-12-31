@@ -3456,6 +3456,22 @@ textarea {
   color: #ffffff;
 }
 
+/* 我的成长页：透明卡片语言（徽章/表扬行/指标块），与学习记录抽屉一致 */
+.growth-page .table-row {
+  border: 0;
+  background: transparent;
+  padding: 14px 16px;
+  border-radius: 14px;
+}
+
+.growth-page .table-row strong { color: var(--ink); }
+
+.growth-page .metric-tile {
+  border: 0;
+  background: rgba(96, 116, 148, 0.1);
+  border-radius: 14px;
+}
+
 /* Long notices stay readable without displacing the chat composer. */
 .student-notice__contents,
 .notification-body {
