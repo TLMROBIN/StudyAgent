@@ -3387,18 +3387,42 @@ onMounted(async () => {
             <button type="button" class="ghost-button" :disabled="composerLocked" @click="removePendingImage">移除原题图</button>
           </div>
           <div class="input-shell">
-            <button
-              type="button"
-              class="input-plus"
-              :disabled="sending || composerLocked"
-              aria-label="添加题图"
-              title="添加题图"
-              aria-haspopup="menu"
-              :aria-expanded="attachmentSheetOpen"
-              @click="attachmentSheetOpen = true"
+            <van-popover
+              v-model:show="attachmentSheetOpen"
+              placement="top-start"
+              teleport="body"
+              :close-on-click-outside="true"
             >
-              <svg viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 5v14M5 12h14" /></svg>
-            </button>
+              <div class="session-menu attachment-menu" role="menu" aria-label="添加题图">
+                <button
+                  v-for="action in attachmentActions"
+                  :key="action.key"
+                  type="button"
+                  role="menuitem"
+                  class="session-menu__item attachment-menu__item"
+                  @click="pickAttachmentAction(action)"
+                >
+                  <svg v-if="action.key === 'camera'" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 8.5h3l1.5-2h6L16 8.5h4v11H4z" /><circle cx="12" cy="13.5" r="3.2" /></svg>
+                  <svg v-else-if="action.key === 'file'" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 3h8l4 4v14H6z" /><path d="M14 3v4h4" /></svg>
+                  <svg v-else-if="action.key === 'gallery'" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3.5" y="5" width="17" height="14" rx="2" /><circle cx="9" cy="10" r="1.6" /><path d="M4 17l5-5 4 4 3-3 4 4" /></svg>
+                  <svg v-else viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M7 3v7a3 3 0 0 0 3 3h7" /><path d="M14 10l3 3-3 3" /><circle cx="7" cy="18" r="2.4" /></svg>
+                  {{ action.name }}
+                </button>
+              </div>
+              <template #reference>
+                <button
+                  type="button"
+                  class="input-plus"
+                  :disabled="sending || composerLocked"
+                  aria-label="添加题图"
+                  title="添加题图"
+                  aria-haspopup="menu"
+                  :aria-expanded="attachmentSheetOpen"
+                >
+                  <svg viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 5v14M5 12h14" /></svg>
+                </button>
+              </template>
+            </van-popover>
             <div class="input-body">
               <textarea
                 ref="messageInputRef"
@@ -3448,16 +3472,6 @@ onMounted(async () => {
               <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9.5 2.8a3 3 0 0 0-3 3 3 3 0 0 0-1.6 5.3A3 3 0 0 0 6.6 16a3 3 0 0 0 2.9 2.7V2.8z" /><path d="M14.5 2.8a3 3 0 0 1 3 3 3 3 0 0 1 1.6 5.3A3 3 0 0 1 17.4 16a3 3 0 0 1-2.9 2.7V2.8z" /><path d="M9.5 8.6c-1.1 0-1.9.9-1.9 2M14.5 8.6c1.1 0 1.9.9 1.9 2" /><path d="M12 5.4v11.8" /></svg>
               <span class="reason-toggle__text">深度推理</span>
             </button>
-            <van-action-sheet
-              :show="attachmentSheetOpen"
-              :actions="attachmentActions"
-              cancel-text="取消"
-              :close-on-click-overlay="true"
-              teleport="body"
-              @update:show="attachmentSheetOpen = $event"
-              @select="pickAttachmentAction"
-              @cancel="attachmentSheetOpen = false"
-            />
             <button v-if="sending" type="button" class="hero-send hero-send--stop" :disabled="stopping" aria-label="停止生成" title="停止生成" @click="stopStreaming">
               <svg viewBox="0 0 24 24" width="20" height="20" fill="none" aria-hidden="true"><rect x="6" y="6" width="12" height="12" rx="1" fill="currentColor" /></svg>
             </button>
@@ -4089,6 +4103,22 @@ body > .van-popover.van-popover {
   color: #2b2b2b;
   cursor: pointer;
   transition: background 0.15s ease;
+}
+
+/* 添加题图弹出菜单：条目图标横排（图标 16px 墨灰，文字同 session-menu） */
+.attachment-menu {
+  min-width: 168px;
+}
+
+.attachment-menu__item {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.attachment-menu__item svg {
+  flex: 0 0 auto;
+  color: #565656;
 }
 
 .session-menu__item:hover {
