@@ -4,9 +4,11 @@ import { onMounted, ref } from 'vue'
 import GitHubRepoText from '../components/GitHubRepoText.vue'
 import { fetchOidcLoginEnabled } from '../utils/oidc'
 import { CAMPUS_REOPEN, needsCampusReopen } from '../utils/authSession'
+import { historyOpenRecoveryCode } from '../utils/historyOpenTrace'
 
 const oidcLoginEnabled = ref(false)
 const campusReopen = needsCampusReopen()
+const historyTrace = historyOpenRecoveryCode()
 
 onMounted(async () => {
   if (!campusReopen) {
@@ -46,6 +48,7 @@ function loginWithSso() {
         </p>
         <p v-else>从学校智能体广场进入的同学，只能回到广场重新打开 StudyAgent。直接访问本页的同学可使用学校统一账号登录。</p>
       </div>
+      <p v-if="historyTrace" class="login-note">诊断编号 {{ historyTrace }}</p>
       <button
         v-if="!campusReopen && oidcLoginEnabled"
         class="primary-button login-submit"

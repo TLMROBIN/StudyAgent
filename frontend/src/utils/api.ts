@@ -10,6 +10,7 @@ import {
   generation,
   requireGeneration,
 } from './authSession'
+import { HISTORY_OPEN_TRACE_HEADER, activeHistoryOpenTrace, historyOpenTraceForUrl, type HistoryOpenTrace } from './historyOpenTrace'
 import {
   isValidQuestionInputOrigin,
   normalizeFeedbackRating,
@@ -50,6 +51,7 @@ declare module 'axios' {
   interface AxiosRequestConfig<D = any> {
     _retryAuthRefresh?: boolean
     _generation?: string
+    _historyOpenTrace?: HistoryOpenTrace
     skipAuthRedirect?: boolean
   }
 
@@ -563,17 +565,19 @@ function isAuthBypassRequest(requestUrl: string): boolean {
     || requestUrl.endsWith('/auth/logout')
 }
 
-async function refreshAccessToken(skipAuthRedirect = false): Promise<string> {
+async function refreshAccessToken(skipAuthRedirect = false, historyTrace?: HistoryOpenTrace): Promise<string> {
   const gen = generation()
   try {
     const refreshToken = getStoredRefreshToken()
     if (!refreshToken) throw createSessionExpiredError()
 
     if (!refreshPromise) {
+      const url = `${apiBase}/auth/refresh`
+      const trace = historyTrace && historyOpenTraceForUrl(url, historyTrace)
       refreshPromise = axios.post<TokenRefreshResponse>(
-        `${apiBase}/auth/refresh`,
+        url,
         { refresh_token: refreshToken },
-        { skipAuthRedirect: true },
+        { skipAuthRedirect: true, ...(trace && { headers: { [HISTORY_OPEN_TRACE_HEADER]: trace.nextRequest() } }) },
       ).then(({ data }) => {
         requireGeneration(gen)
         storeAuthTokens(data.access_token, data.refresh_token)
@@ -587,18 +591,26 @@ async function refreshAccessToken(skipAuthRedirect = false): Promise<string> {
   } catch (error) {
     requireGeneration(gen)
     if (axios.isAxiosError(error) && isCampusSessionInvalidated(error.response?.data)) {
-      notifySessionExpired(CAMPUS_REOPEN)
+      notifySessionExpired(CAMPUS_REOPEN, historyTrace?.id)
       throw createSessionExpiredError()
     }
     // A background resource can share token refresh without signing the user out.
     if (skipAuthRedirect) throw error
-    notifySessionExpired()
+    notifySessionExpired(undefined, historyTrace?.id)
     throw createSessionExpiredError()
   }
 }
 
 api.interceptors.request.use((config) => {
   config._generation = generation()
+  const trace = config._historyOpenTrace ?? activeHistoryOpenTrace()
+  const historyTrace = trace && historyOpenTraceForUrl(api.getUri({
+    baseURL: config.baseURL, url: config.url, allowAbsoluteUrls: config.allowAbsoluteUrls,
+  }), trace)
+  if (historyTrace) {
+    config._historyOpenTrace = historyTrace
+    config.headers.set(HISTORY_OPEN_TRACE_HEADER, historyTrace.nextRequest())
+  }
   const token = getStoredAccessToken()
   if (token) {
     config.headers.Authorization = `Bearer ${token}`
@@ -614,13 +626,14 @@ api.interceptors.response.use(
   async (error) => {
     if (error.config) requireGeneration(error.config._generation || '')
     if (axios.isAxiosError(error) && error.response?.status === 401) {
+      const historyTrace = error.config?._historyOpenTrace
       let detail = error.response.data
       if (detail instanceof Blob && detail.size <= 8192 && detail.type.includes('json')) {
         detail = await detail.text().then(JSON.parse).catch(() => null)
         if (error.config) requireGeneration(error.config._generation || '')
       }
       if (isCampusSessionInvalidated(detail)) {
-        notifySessionExpired(CAMPUS_REOPEN)
+        notifySessionExpired(CAMPUS_REOPEN, historyTrace?.id)
         return Promise.reject(error)
       }
       const requestConfig = error.config
@@ -629,7 +642,7 @@ api.interceptors.response.use(
 
       if (requestConfig && !requestConfig._retryAuthRefresh && !isAuthBypassRequest(requestUrl)) {
         try {
-          const nextAccessToken = await refreshAccessToken(skipAuthRedirect)
+          const nextAccessToken = await refreshAccessToken(skipAuthRedirect, historyTrace)
           requestConfig._retryAuthRefresh = true
           requestConfig.headers = requestConfig.headers ?? {}
           requestConfig.headers.Authorization = `Bearer ${nextAccessToken}`
@@ -640,7 +653,7 @@ api.interceptors.response.use(
       }
 
       if (!skipAuthRedirect) {
-        notifySessionExpired()
+        notifySessionExpired(undefined, historyTrace?.id)
       }
     }
     return Promise.reject(error)
@@ -1018,6 +1031,7 @@ export async function streamTeachBack(
   options: StreamChatOptions = {},
 ): Promise<void> {
   const gen = generation()
+  const opening = activeHistoryOpenTrace()
   const requestId = payload.request_id
   const maxAttempts = Math.max(0, options.retryAttempts ?? 2)
   let attempt = 0
@@ -1045,15 +1059,18 @@ export async function streamTeachBack(
       if (options.signal?.aborted) throw new DOMException('Aborted', 'AbortError')
       const resumeRequestId = resumeOnly || attempt > 0 ? options.resumeRequestId || requestId : undefined
       requireGeneration(gen)
+      const path = resumeRequestId
+        ? `${apiBase}/chat/stream/${encodeURIComponent(resumeRequestId)}`
+        : `${apiBase}/chat/stream/teach-back/${encodeURIComponent(String(conversationId))}`
+      const historyTrace = resumeRequestId && opening ? historyOpenTraceForUrl(path, opening) : undefined
       const response = await fetch(
-        resumeRequestId
-          ? `${apiBase}/chat/stream/${encodeURIComponent(resumeRequestId)}`
-          : `${apiBase}/chat/stream/teach-back/${encodeURIComponent(String(conversationId))}`,
+        path,
         {
           method: resumeRequestId ? 'GET' : 'POST',
           signal: options.signal,
           headers: {
             Authorization: `Bearer ${getStoredAccessToken()}`,
+            ...(historyTrace ? { [HISTORY_OPEN_TRACE_HEADER]: historyTrace.nextRequest() } : {}),
             ...(resumeRequestId ? {} : { 'Content-Type': 'application/json' }),
           },
           body: resumeRequestId ? undefined : JSON.stringify(bodyPayload),
@@ -1067,7 +1084,7 @@ export async function streamTeachBack(
           refreshed = true
           resumeOnly = true
           try {
-            await refreshAccessToken()
+            await refreshAccessToken(false, historyTrace)
             continue
           } catch {
             throw createSessionExpiredError()
@@ -1173,6 +1190,7 @@ export async function streamChat(
   options: StreamChatOptions = {},
 ): Promise<void> {
   const gen = generation()
+  const opening = activeHistoryOpenTrace()
   const requestId = typeof payload.request_id === 'string' && payload.request_id
     ? payload.request_id
     : (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
@@ -1194,13 +1212,16 @@ export async function streamChat(
       if (options.signal?.aborted) throw new DOMException('Aborted', 'AbortError')
       const resumeRequestId = options.resumeRequestId || (attempt > 0 ? requestId : undefined)
       requireGeneration(gen)
-      const response = await fetch(resumeRequestId
+      const path = resumeRequestId
         ? `${apiBase}/chat/stream/${encodeURIComponent(resumeRequestId)}`
-        : `${apiBase}/chat/stream${nextPayload.retry_of ? '/retry' : ''}`, {
+        : `${apiBase}/chat/stream${nextPayload.retry_of ? '/retry' : ''}`
+      const historyTrace = resumeRequestId && opening ? historyOpenTraceForUrl(path, opening) : undefined
+      const response = await fetch(path, {
         method: resumeRequestId ? 'GET' : 'POST',
         signal: options.signal,
         headers: {
           Authorization: `Bearer ${getStoredAccessToken()}`,
+          ...(historyTrace ? { [HISTORY_OPEN_TRACE_HEADER]: historyTrace.nextRequest() } : {}),
           ...(payload.contextETag ? { 'If-Match': payload.contextETag } : {}),
         },
         body: resumeRequestId ? undefined : buildStreamChatFormData(nextPayload),
@@ -1212,11 +1233,11 @@ export async function streamChat(
           const error = await response.json().catch(() => null)
           requireGeneration(gen)
           if (isCampusSessionInvalidated(error)) {
-            notifySessionExpired(CAMPUS_REOPEN)
+            notifySessionExpired(CAMPUS_REOPEN, historyTrace?.id)
             throw createSessionExpiredError()
           }
           try {
-            await refreshAccessToken()
+            await refreshAccessToken(false, historyTrace)
             continue
           } catch {
             throw createSessionExpiredError()

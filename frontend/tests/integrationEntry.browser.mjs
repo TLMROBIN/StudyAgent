@@ -31,6 +31,7 @@ let rejectSession = false
 let rejectProof = ''
 let logoutCalls = 0
 let checkReceiptReplay = true
+const historyTraceRequests = new Map()
 await ctx.addInitScript(() => {
   if (!new URL(location.href).searchParams.has('handoff_id')) return
   localStorage.setItem('studyagent-access-token', 'stale')
@@ -40,12 +41,14 @@ await ctx.addInitScript(() => {
 await ctx.route('**/*', async (r) => {
   const u = new URL(r.request().url())
   if (u.origin !== origin) return r.abort()
-  if (!u.pathname.startsWith('/studyagent/api/')) {
+  if (!u.pathname.startsWith('/studyagent/api/') && !u.pathname.startsWith('/api/chat/attachments/')) {
     if (u.pathname === '/physics/app') return r.fulfill({ body: '返回成功' })
     return r.continue()
   }
   const p = u.pathname.split('/api/')[1]
   calls.push(p)
+  const historyTrace = r.request().headers()['x-studyagent-history-trace']
+  if (historyTrace) historyTraceRequests.set(p, historyTrace)
   if (r.request().method() === 'POST') assert.equal(r.request().headers().origin, origin)
   let json = []
   const headers = {}
@@ -78,6 +81,8 @@ await ctx.route('**/*', async (r) => {
     assert.equal(r.request().headers().authorization, undefined)
     assert.equal(r.request().postDataJSON().refresh_token, '')
     json = { status: 'ok' }
+  } else if (p === 'auth/refresh') {
+    return r.fulfill({ status: 401, json: { detail: { error: 'campus_session_invalidated' } } })
   } else if (p.includes('navigation/')) json = { return_to: source, expires_at: Date.now() + 720000 }
   else if (p.endsWith('/context')) {
     json = { context: {
@@ -111,6 +116,21 @@ await ctx.route('**/*', async (r) => {
         },
       ],
     }
+  else if (p === 'chat/history/2')
+    json = {
+      id: 2,
+      subject: '物理',
+      has_integration_context: false,
+      guidance_stage: 'initial_guidance',
+      messages: [{
+        role: 'user',
+        id: 8,
+        content: '请看上一张题图。',
+        attachment: { attachment_id: '42', url: '/api/chat/attachments/42', content_type: 'image/png', filename: '题图.png' },
+      }],
+    }
+  else if (p === 'chat/attachments/42')
+    return r.fulfill({ status: 401, json: { detail: 'Invalid token' } })
   else if (p === 'chat/subjects') json = [{ name: '物理' }]
   else if (p === 'chat/models') json = [{ key: 'test', name: '示例', description: '测试' }]
   else if (p === 'chat/hints/clock') json = fixtures[43][1]
@@ -126,7 +146,10 @@ await ctx.route('**/*', async (r) => {
     json = { event_id: r.request().postDataJSON().event_id, status: 'confirmed', revision: 1 }
   } else if (p.endsWith('/config')) json = fixtures[7][1]
   else if (p.endsWith('/recommendations')) json = fixtures[13][1]
-  else if (p === 'chat/history') json = [{ id: 1, subject: '物理', topic: '参考系' }]
+  else if (p === 'chat/history') json = [
+    { id: 1, subject: '物理', topic: '参考系', is_archived: false },
+    { id: 2, subject: '物理', topic: '题图里的受力', guidance_stage: 'initial_guidance', is_archived: false },
+  ]
   return r.fulfill({ json, headers })
 })
 try {
@@ -221,9 +244,27 @@ try {
   await page.locator('.campus-stop')
     .getByText('请先从学校中控打开一次目标应用完成首次确认，之后即可免登互通').waitFor()
   assert(!calls.some(p => p === 'auth/oidc/login' || p === 'integration/v1/resume'))
+
+  rejectProof = ''
+  await page.goto(start)
+  await page.getByText('合成题面', { exact: true }).first().waitFor()
+  await page.getByRole('button', { name: '对话历史', exact: true }).click()
+  await page.locator('.conversation-card__open').filter({ hasText: '题图里的受力' }).click()
+  await page.getByText(/^诊断编号 /).waitFor()
+  assert.equal(page.url(), origin + '/studyagent/login')
+  const paths = ['chat/history/2', 'chat/attachments/42', 'auth/refresh']
+  const tags = paths.map(p => historyTraceRequests.get(p))
+  assert(tags.every(tag => /^[0-9a-f]{32}\.[1-9]\d*$/.test(tag ?? '')))
+  const [traceId] = tags[0].split('.')
+  assert(tags.every(tag => tag.startsWith(traceId + '.')))
+  const steps = tags.map(tag => Number(tag.split('.')[1]))
+  assert(steps[0] < steps[1] && steps[1] < steps[2])
+  await page.getByText('诊断编号 ' + traceId, { exact: true }).waitFor()
+  await page.reload()
+  await page.getByText('诊断编号 ' + traceId, { exact: true }).waitFor()
   assert.deepEqual(errors, [])
   console.log(
-    'PASS masked entry, account switch, foreground invalidation, logout without tokens, expired proof, context, touch targets, receipt, return and duplicate key rejection',
+    'PASS masked entry, account switch, foreground invalidation, logout without tokens, expired proof, context, touch targets, receipt, return, duplicate key rejection and old-chat recovery trace',
   )
 } finally {
   await browser.close()

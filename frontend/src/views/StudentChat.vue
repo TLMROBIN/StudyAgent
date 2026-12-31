@@ -10,6 +10,7 @@ import CampusTrialNotice from '../components/CampusTrialNotice.vue'
 import { shouldShowCampusInteropNotice } from '../utils/campusTrialNotice'
 import TeachBackPanel, { type TeachBackCarryOverPreview } from '../components/TeachBackPanel.vue'
 import { link, contextETag, leaveEntry, initialChat, restorePosition, returnLink } from '../utils/integration'
+import { activeHistoryOpenTrace, beginHistoryOpenTrace } from '../utils/historyOpenTrace'
 import { observeHints } from '../utils/hintVisibility'
 import FormulaEditor from '../components/FormulaEditor.vue'
 import GitHubRepoText from '../components/GitHubRepoText.vue'
@@ -210,16 +211,17 @@ function resetMaterial() {
 
 async function loadMaterial(id: number) {
   const turn = reading
+  const opening = activeHistoryOpenTrace()
   contextUnavailable.value = true
   try {
     const prefix = 'conversations/' + id
-    const {data, headers} = await link(prefix + '/context')
+    const {data, headers} = await link(prefix + '/context', undefined, undefined, opening)
     if (turn !== reading) return
     const etag = headers.get('ETag')
     if (!etag) return
     contextETag.value = etag
     for (const asset of data.context.images || []) {
-      const result = await link(prefix + '/images/' + asset.asset_id)
+      const result = await link(prefix + '/images/' + asset.asset_id, undefined, undefined, opening)
       if (turn !== reading) return
       if (result.headers.get("ETag") !== etag) throw new Error("题图已更新")
       pictures.value.push(URL.createObjectURL(result.data))
@@ -2289,6 +2291,7 @@ async function openConversation(
   const openSeq = ++openConversationSeq
   const gen = generation()
   const userId = authStore.user?.id
+  const endHistoryTrace = beginHistoryOpenTrace()
   try {
     const { data } = await api.get<ChatConversationRead>(`/chat/history/${id}`, {
       signal: controller.signal,
@@ -2372,6 +2375,7 @@ async function openConversation(
     }
     return false
   } finally {
+    endHistoryTrace()
     if (conversationLoadController === controller) {
       conversationLoadController = null
     }

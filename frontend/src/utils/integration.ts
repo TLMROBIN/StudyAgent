@@ -27,6 +27,7 @@ import {
 import { frames, saveFrames, idPattern, newId, withNavigation, leaveChat, planChatLanding } from './navigation'
 import { api as sessionApi } from './api'
 import { clearAllTeachBackStorage } from './teachBack'
+import { HISTORY_OPEN_TRACE_HEADER, activeHistoryOpenTrace, historyOpenTraceForUrl, type HistoryOpenTrace } from './historyOpenTrace'
 
 const api = import.meta.env.BASE_URL + 'api'
 const root = '/studyagent/student'
@@ -50,9 +51,10 @@ function mask(on: boolean) {
   document.documentElement.classList.toggle('campus-locked', on)
 }
 
-export async function exchange(path: string, value?: unknown, method?: string) {
+export async function exchange(path: string, value?: unknown, method?: string, opening = activeHistoryOpenTrace()) {
   const gen = generation()
   const token = getStoredAccessToken()
+  const historyTrace = opening && historyOpenTraceForUrl(api + path, opening)
   const response = await fetch(api + path, {
     method: method || (value === undefined ? 'GET' : 'POST'),
     cache: 'no-store',
@@ -61,6 +63,7 @@ export async function exchange(path: string, value?: unknown, method?: string) {
     referrerPolicy: 'no-referrer',
     headers: {
       'X-Campus-Request': '1',
+      ...(historyTrace ? { [HISTORY_OPEN_TRACE_HEADER]: historyTrace.nextRequest() } : {}),
       ...(path.includes('/images/') && contextETag.value ? { 'If-Match': contextETag.value } : {}),
       ...(path.endsWith('/context') && expectedContext ? { 'If-Match': expectedContext } : {}),
       ...(token ? { Authorization: 'Bearer ' + token } : {}),
@@ -75,14 +78,16 @@ export async function exchange(path: string, value?: unknown, method?: string) {
       : await response.json()
   requireGeneration(gen)
   if (!response.ok) {
-    if (response.status === 401 && isCampusSessionInvalidated(data)) notifySessionExpired(CAMPUS_REOPEN)
+    if (response.status === 401 && isCampusSessionInvalidated(data)) {
+      notifySessionExpired(CAMPUS_REOPEN, historyTrace?.id)
+    }
     throw Object.assign(new Error('无法完成操作'), { status: response.status, data })
   }
   return { data, headers: response.headers }
 }
 
-export function link(path: string, value?: unknown, method?: string) {
-  return exchange('/integration/v1/' + path, value, method)
+export function link(path: string, value?: unknown, method?: string, opening?: HistoryOpenTrace) {
+  return exchange('/integration/v1/' + path, value, method, opening)
 }
 
 function fail(text: string, retry = false) {

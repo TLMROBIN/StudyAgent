@@ -5,10 +5,11 @@ import logging
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import Response
+from starlette.exceptions import HTTPException
 
 from backend.config import get_settings
 from backend.database import Base, SessionLocal, apply_runtime_schema_updates, engine
-from backend.middleware.auth import RequestContextMiddleware
+from backend.middleware.auth import RequestContextMiddleware, history_open_http_exception
 from backend.middleware.rate_limit import SlidingWindowRateLimitMiddleware
 from backend.middleware.real_ip import TrustedRealIPMiddleware
 from backend.models import agent_config, agent_role, audit_log, conversation, feedback, incentive, knowledge, llm_provider, notification, system_config, user  # noqa: F401
@@ -141,6 +142,7 @@ app.add_middleware(TrustedRealIPMiddleware, trusted_cidrs=settings.trusted_proxy
 
 app.add_middleware(integration.Boundary)
 app.add_exception_handler(integration.Fault, integration.failure)
+app.add_exception_handler(HTTPException, history_open_http_exception)
 app.include_router(integration.router)
 app.include_router(auth.router)
 app.include_router(campus_sso.router)

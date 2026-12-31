@@ -1,5 +1,6 @@
 import { clearFeedbackDrafts } from './feedbackDraft'
 import { clearAllTeachBackStorage } from './teachBack'
+import { clearHistoryOpenRecovery, rememberHistoryOpenRecovery } from './historyOpenTrace'
 
 export const ACCESS_TOKEN_STORAGE_KEY = 'studyagent-access-token'
 export const REFRESH_TOKEN_STORAGE_KEY = 'studyagent-refresh-token'
@@ -101,7 +102,8 @@ export function redirectToSsoLogoutIfNeeded(idTokenHint = ''): boolean {
   return true
 }
 
-export function notifySessionExpired(message = '登录已过期，请重新登录') {
+export function notifySessionExpired(message = '登录已过期，请重新登录', historyTraceId?: string) {
+  if (!sessionExpiredNotified) rememberHistoryOpenRecovery(historyTraceId)
   if (isCampusSsoSession()) message = CAMPUS_REOPEN
   if (message === CAMPUS_REOPEN) {
     rememberCampusReopen()
@@ -190,6 +192,7 @@ export function navigationOwner(): string | null {
 
 // Only an authenticated profile establishes the owner of this tab's stack.
 export function confirmNavigationOwner(userId: number) {
+  clearHistoryOpenRecovery()
   try {
     const previous = sessionStorage.getItem(NAV_OWNER)
     if (previous && previous !== String(userId)) sessionStorage.removeItem('campus_learning_nav_stack')

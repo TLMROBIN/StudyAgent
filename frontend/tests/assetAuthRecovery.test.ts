@@ -20,7 +20,7 @@ const dir = await mkdtemp(join(tmpdir(), 'studyagent-asset-auth-test-'))
 try {
   await build({
     stdin: {
-      contents: "export { default as axios, AxiosError } from 'axios'; export { api } from './src/utils/api'; export * from './src/utils/authSession'",
+      contents: "export { default as axios, AxiosError } from 'axios'; export { api } from './src/utils/api'; export * from './src/utils/authSession'; export * from './src/utils/historyOpenTrace'",
       resolveDir: new URL('../', import.meta.url).pathname,
     },
     outfile: join(dir, 'api.mjs'),
@@ -40,7 +40,8 @@ try {
   Object.assign(globalThis, { window, localStorage, sessionStorage, history: { state: null } })
   const {
     api, axios, AxiosError, storeAuthTokens, CAMPUS_SSO_SESSION_STORAGE_KEY, SESSION_EXPIRED_EVENT, CAMPUS_REOPEN,
-    needsCampusReopen, confirmNavigationOwner,
+    needsCampusReopen, confirmNavigationOwner, beginHistoryOpenTrace, activeHistoryOpenTrace,
+    HISTORY_OPEN_TRACE_HEADER, historyOpenRecoveryCode,
   } = await import(pathToFileURL(join(dir, 'api.mjs')).href)
   const expired: string[] = []
   window.addEventListener(SESSION_EXPIRED_EVENT, event => {
@@ -53,10 +54,17 @@ try {
   let refreshData: Record<string, unknown> = { detail: 'Refresh token expired' }
   let refreshSucceeds = false
   let refreshes = 0
+  let historySucceeds = false
+  const traced: Array<{ url: string; tag: string }> = []
 
   const adapter = async (config: import('axios').InternalAxiosRequestConfig) => {
     const refreshRequest = config.url?.endsWith('/auth/refresh')
+    const tag = config.headers.get(HISTORY_OPEN_TRACE_HEADER)
+    if (typeof tag === 'string') traced.push({ url: config.url ?? '', tag })
     if (refreshRequest) refreshes++
+    if (historySucceeds && config.url?.startsWith('/chat/history/')) {
+      return { data: { messages: [] }, status: 200, statusText: 'OK', headers: {}, config }
+    }
     if (refreshRequest && refreshSucceeds) {
       return { data: { access_token: 'fresh', refresh_token: 'next-refresh' }, status: 200, statusText: 'OK', headers: {}, config }
     }
@@ -109,6 +117,35 @@ try {
   assert.equal(needsCampusReopen(), true, 'reloading the login page must preserve campus recovery mode')
   confirmNavigationOwner(42)
   assert.equal(needsCampusReopen(), false, 'successful authentication ends campus recovery mode')
+
+  signIn()
+  historySucceeds = true
+  const endOld = beginHistoryOpenTrace()
+  const opening = activeHistoryOpenTrace()
+  await api.get('/chat/history/42')
+  await assert.rejects(attachment())
+  assert.equal(historyOpenRecoveryCode(), '', 'an isolated attachment failure does not show a logout diagnostic')
+  refreshData = invalidated
+  await assert.rejects(api.get('/auth/me'))
+  assert.equal(historyOpenRecoveryCode(), opening.id)
+  assert.deepEqual(traced, [
+    { url: '/chat/history/42', tag: opening.id + '.1' },
+    { url: '/chat/attachments/42', tag: opening.id + '.2' },
+    { url: '/studyagent/api/auth/refresh', tag: opening.id + '.3' },
+    { url: '/auth/me', tag: opening.id + '.4' },
+    { url: '/studyagent/api/auth/refresh', tag: opening.id + '.5' },
+  ])
+  confirmNavigationOwner(42)
+  assert.equal(historyOpenRecoveryCode(), '', 'successful authentication clears the diagnostic code')
+  const endNew = beginHistoryOpenTrace()
+  const next = activeHistoryOpenTrace()
+  assert.notEqual(opening.id, next.id)
+  endOld()
+  await api.get('/chat/history/43')
+  assert.deepEqual(traced.at(-1), { url: '/chat/history/43', tag: next.id + '.1' })
+  endNew()
+  await api.get('/chat/history/44')
+  assert.equal(traced.length, 6, 'unrelated requests outside history opening are untagged')
 } finally {
   await rm(dir, { recursive: true, force: true })
 }

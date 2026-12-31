@@ -9,6 +9,7 @@ from fastapi.responses import JSONResponse
 
 from backend.config import get_settings
 from backend.dependencies import DbSession, get_current_user
+from backend.middleware.auth import remember_history_open_failure
 from backend.models.integration import execute, one
 from backend.security import decode_token
 from backend.services import integration_protocol as wire
@@ -36,6 +37,7 @@ SECURE = {"Cache-Control": "no-store", "Referrer-Policy": "no-referrer", "X-Cont
 
 
 def failure(request, exc):
+    remember_history_open_failure(request, exc.code)
     return JSONResponse(exc.data, status_code=exc.status, headers=SECURE)
 
 
