@@ -1923,7 +1923,10 @@ async function restoreDraftImage(storageKey: string) {
   const isCurrent = () => load === draftImageLoad && storageKey === buildDraftStorageKey()
   draftImageStatus.value = 'loading'
   try {
-    const { data } = await api.get<Blob>(`/chat/attachments/${attachmentId}`, { responseType: 'blob' })
+    const { data } = await api.get<Blob>(`/chat/attachments/${attachmentId}`, {
+      responseType: 'blob',
+      skipAuthRedirect: true,
+    })
     if (!isCurrent()) return
     if (!data.size || !data.type.startsWith('image/')) {
       draftImageStatus.value = 'missing'

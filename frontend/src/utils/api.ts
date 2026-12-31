@@ -563,38 +563,38 @@ function isAuthBypassRequest(requestUrl: string): boolean {
     || requestUrl.endsWith('/auth/logout')
 }
 
-async function refreshAccessToken(): Promise<string> {
+async function refreshAccessToken(skipAuthRedirect = false): Promise<string> {
   const gen = generation()
-  const refreshToken = getStoredRefreshToken()
-  if (!refreshToken) {
-    notifySessionExpired()
-    throw createSessionExpiredError()
-  }
+  try {
+    const refreshToken = getStoredRefreshToken()
+    if (!refreshToken) throw createSessionExpiredError()
 
-  if (!refreshPromise) {
-    refreshPromise = (async () => {
-      try {
-        const { data } = await axios.post<TokenRefreshResponse>(
-          `${apiBase}/auth/refresh`,
-          { refresh_token: refreshToken },
-          { skipAuthRedirect: true },
-        )
+    if (!refreshPromise) {
+      refreshPromise = axios.post<TokenRefreshResponse>(
+        `${apiBase}/auth/refresh`,
+        { refresh_token: refreshToken },
+        { skipAuthRedirect: true },
+      ).then(({ data }) => {
         requireGeneration(gen)
         storeAuthTokens(data.access_token, data.refresh_token)
         return data.access_token
-      } catch (error) {
-        requireGeneration(gen)
-        notifySessionExpired(
-          axios.isAxiosError(error) && isCampusSessionInvalidated(error.response?.data) ? CAMPUS_REOPEN : undefined,
-        )
-        throw createSessionExpiredError()
-      } finally {
+      }).finally(() => {
         refreshPromise = null
-      }
-    })()
-  }
+      })
+    }
 
-  return refreshPromise
+    return await refreshPromise
+  } catch (error) {
+    requireGeneration(gen)
+    if (axios.isAxiosError(error) && isCampusSessionInvalidated(error.response?.data)) {
+      notifySessionExpired(CAMPUS_REOPEN)
+      throw createSessionExpiredError()
+    }
+    // A background resource can share token refresh without signing the user out.
+    if (skipAuthRedirect) throw error
+    notifySessionExpired()
+    throw createSessionExpiredError()
+  }
 }
 
 api.interceptors.request.use((config) => {
@@ -614,7 +614,12 @@ api.interceptors.response.use(
   async (error) => {
     if (error.config) requireGeneration(error.config._generation || '')
     if (axios.isAxiosError(error) && error.response?.status === 401) {
-      if (isCampusSessionInvalidated(error.response.data)) {
+      let detail = error.response.data
+      if (detail instanceof Blob && detail.size <= 8192 && detail.type.includes('json')) {
+        detail = await detail.text().then(JSON.parse).catch(() => null)
+        if (error.config) requireGeneration(error.config._generation || '')
+      }
+      if (isCampusSessionInvalidated(detail)) {
         notifySessionExpired(CAMPUS_REOPEN)
         return Promise.reject(error)
       }
@@ -624,7 +629,7 @@ api.interceptors.response.use(
 
       if (requestConfig && !requestConfig._retryAuthRefresh && !isAuthBypassRequest(requestUrl)) {
         try {
-          const nextAccessToken = await refreshAccessToken()
+          const nextAccessToken = await refreshAccessToken(skipAuthRedirect)
           requestConfig._retryAuthRefresh = true
           requestConfig.headers = requestConfig.headers ?? {}
           requestConfig.headers.Authorization = `Bearer ${nextAccessToken}`

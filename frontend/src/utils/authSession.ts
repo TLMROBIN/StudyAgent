@@ -129,11 +129,9 @@ export function rememberCampusReopen() {
   try { sessionStorage.setItem(CAMPUS_REOPEN_KEY, '1') } catch { /* Optional. */ }
 }
 
-export function takeCampusReopen(): boolean {
+export function needsCampusReopen(): boolean {
   try {
-    const show = sessionStorage.getItem(CAMPUS_REOPEN_KEY) === '1'
-    sessionStorage.removeItem(CAMPUS_REOPEN_KEY)
-    return show
+    return sessionStorage.getItem(CAMPUS_REOPEN_KEY) === '1'
   } catch { return false }
 }
 
@@ -197,6 +195,7 @@ export function confirmNavigationOwner(userId: number) {
     if (previous && previous !== String(userId)) sessionStorage.removeItem('campus_learning_nav_stack')
     sessionStorage.setItem(NAV_OWNER, String(userId))
     sessionStorage.setItem(NAV_BOUNDARY, String(authBoundarySeq()))
+    sessionStorage.removeItem(CAMPUS_REOPEN_KEY)
   } catch { /* Optional. */ }
 }
 

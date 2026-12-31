@@ -3,13 +3,15 @@ import { onMounted, ref } from 'vue'
 
 import GitHubRepoText from '../components/GitHubRepoText.vue'
 import { fetchOidcLoginEnabled } from '../utils/oidc'
-import { CAMPUS_REOPEN, takeCampusReopen } from '../utils/authSession'
+import { CAMPUS_REOPEN, needsCampusReopen } from '../utils/authSession'
 
 const oidcLoginEnabled = ref(false)
-const campusReopen = ref(takeCampusReopen())
+const campusReopen = needsCampusReopen()
 
 onMounted(async () => {
-  oidcLoginEnabled.value = await fetchOidcLoginEnabled()
+  if (!campusReopen) {
+    oidcLoginEnabled.value = await fetchOidcLoginEnabled()
+  }
 })
 
 function loginWithSso() {
@@ -40,18 +42,17 @@ function loginWithSso() {
         <p class="eyebrow">Secure Access</p>
         <h2>{{ campusReopen ? CAMPUS_REOPEN : '统一认证登录' }}</h2>
         <p v-if="campusReopen" role="status">
-          返回学校中控，在「学校智能体」中重新打开 StudyAgent。若中控无法登录，请联系学校账号管理员核对账号。
+          从学校智能体广场进入的同学，只能回到广场重新打开 StudyAgent。
         </p>
-        <p v-else>请使用学校统一账号登录，登录后可继续使用答疑、知识库与管理功能。</p>
+        <p v-else>从学校智能体广场进入的同学，只能回到广场重新打开 StudyAgent。直接访问本页的同学可使用学校统一账号登录。</p>
       </div>
       <button
-        v-if="oidcLoginEnabled"
-        class="login-submit"
-        :class="campusReopen ? 'secondary-button' : 'primary-button'"
+        v-if="!campusReopen && oidcLoginEnabled"
+        class="primary-button login-submit"
         type="button"
         @click="loginWithSso"
       >
-        {{ campusReopen ? '使用统一平台账号登录' : '使用统一平台登录' }}
+        使用统一平台登录
       </button>
       <p v-else-if="!campusReopen" class="login-note">统一平台登录暂未启用，请联系管理员。</p>
     </div>

@@ -29,7 +29,7 @@ export function useAuthorizedAssets() {
     }
 
     assetErrors[key] = false
-    const request = api.get(resolveApiUrl(asset.url), { responseType: 'blob' })
+    const request = api.get(resolveApiUrl(asset.url), { responseType: 'blob', skipAuthRedirect: true })
       .then(({ data }) => {
         if (disposed) return ''
         const nextUrl = URL.createObjectURL(data)
