@@ -148,6 +148,9 @@ onMounted(load)
 <style scoped>
 .growth-page { max-width: 1120px; margin: 0 auto; }
 
+/* 面板卡去框线：白底 + 阴影分组，内容靠间距与底色分区 */
+.growth-page .panel { border: 0; }
+
 /* 进度条：细轨 + 墨色圆头填充（灰阶，与激励摘要环同语言） */
 .growth-progress { width: 100%; height: 6px; appearance: none; border: 0; border-radius: 999px; overflow: hidden; background: rgba(24, 33, 47, 0.08); }
 .growth-progress::-webkit-progress-bar { border-radius: 999px; background: rgba(24, 33, 47, 0.08); }
