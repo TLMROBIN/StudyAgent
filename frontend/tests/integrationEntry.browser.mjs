@@ -41,7 +41,11 @@ await ctx.addInitScript(() => {
 await ctx.route('**/*', async (r) => {
   const u = new URL(r.request().url())
   if (u.origin !== origin) return r.abort()
-  if (!u.pathname.startsWith('/studyagent/api/') && !u.pathname.startsWith('/api/chat/attachments/')) {
+  if (u.pathname.startsWith('/api/')) {
+    errors.push('Request bypassed the campus application prefix: ' + u.pathname)
+    return r.abort()
+  }
+  if (!u.pathname.startsWith('/studyagent/api/')) {
     if (u.pathname === '/physics/app') return r.fulfill({ body: '返回成功' })
     return r.continue()
   }

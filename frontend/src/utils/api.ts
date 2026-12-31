@@ -1134,7 +1134,10 @@ export function resolveApiUrl(path: string): string {
   }
   const base = /^https?:\/\//i.test(apiBase) ? apiBase : window.location.origin
   try {
-    return new URL(path, base).toString()
+    // The campus gateway only forwards the session cookie under the app prefix.
+    // Backend asset URLs start at /api/, even when the app is mounted elsewhere.
+    const url = path.startsWith('/api/') ? apiBase + path.slice('/api'.length) : path
+    return new URL(url, base).toString()
   } catch {
     return path
   }

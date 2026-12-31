@@ -20,7 +20,7 @@ const dir = await mkdtemp(join(tmpdir(), 'studyagent-asset-auth-test-'))
 try {
   await build({
     stdin: {
-      contents: "export { default as axios, AxiosError } from 'axios'; export { api } from './src/utils/api'; export * from './src/utils/authSession'; export * from './src/utils/historyOpenTrace'",
+      contents: "export { default as axios, AxiosError } from 'axios'; export { api, resolveApiUrl } from './src/utils/api'; export * from './src/utils/authSession'; export * from './src/utils/historyOpenTrace'",
       resolveDir: new URL('../', import.meta.url).pathname,
     },
     outfile: join(dir, 'api.mjs'),
@@ -39,7 +39,7 @@ try {
   })
   Object.assign(globalThis, { window, localStorage, sessionStorage, history: { state: null } })
   const {
-    api, axios, AxiosError, storeAuthTokens, CAMPUS_SSO_SESSION_STORAGE_KEY, SESSION_EXPIRED_EVENT, CAMPUS_REOPEN,
+    api, resolveApiUrl, axios, AxiosError, storeAuthTokens, CAMPUS_SSO_SESSION_STORAGE_KEY, SESSION_EXPIRED_EVENT, CAMPUS_REOPEN,
     needsCampusReopen, confirmNavigationOwner, beginHistoryOpenTrace, activeHistoryOpenTrace,
     HISTORY_OPEN_TRACE_HEADER, historyOpenRecoveryCode,
   } = await import(pathToFileURL(join(dir, 'api.mjs')).href)
@@ -78,7 +78,12 @@ try {
   api.defaults.adapter = adapter
   axios.defaults.adapter = adapter
 
-  const attachment = () => api.get('/chat/attachments/42', { skipAuthRedirect: true, responseType: 'blob' })
+  for (const path of ['/api/chat/attachments/42', '/api/feedback/attachments/7', '/api/knowledge/documents/3/assets/fig%201.png?v=2']) {
+    const expected = window.location.origin + '/studyagent' + path
+    assert.equal(api.getUri({ url: resolveApiUrl(path) }), expected)
+    assert.equal(resolveApiUrl('/studyagent' + path), expected, 'do not double-prefix a deployed URL')
+  }
+  const attachment = () => api.get(resolveApiUrl('/api/chat/attachments/42'), { skipAuthRedirect: true, responseType: 'blob' })
   const signIn = () => {
     storeAuthTokens('initial', 'refresh')
     localStorage.setItem(CAMPUS_SSO_SESSION_STORAGE_KEY, '1')
@@ -130,7 +135,7 @@ try {
   assert.equal(historyOpenRecoveryCode(), opening.id)
   assert.deepEqual(traced, [
     { url: '/chat/history/42', tag: opening.id + '.1' },
-    { url: '/chat/attachments/42', tag: opening.id + '.2' },
+    { url: 'http://test.local/studyagent/api/chat/attachments/42', tag: opening.id + '.2' },
     { url: '/studyagent/api/auth/refresh', tag: opening.id + '.3' },
     { url: '/auth/me', tag: opening.id + '.4' },
     { url: '/studyagent/api/auth/refresh', tag: opening.id + '.5' },
