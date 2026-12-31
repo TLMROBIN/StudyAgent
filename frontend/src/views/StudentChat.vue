@@ -3633,12 +3633,6 @@ onMounted(async () => {
       @update:show="historyOpen = $event"
     >
       <div class="history-drawer-content">
-        <header class="history-drawer-header">
-          <div>
-            <h2>学习记录</h2>
-          </div>
-          <button type="button" class="icon-btn-close" aria-label="关闭对话历史" @click="historyOpen = false"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg></button>
-        </header>
         <div class="history-drawer-actions" role="group" aria-label="学习记录操作">
           <button
             type="button"
@@ -3648,6 +3642,8 @@ onMounted(async () => {
             @click="startNewConversation()"
           >新建对话</button>
           <button type="button" class="icon-btn-refresh" aria-label="刷新学习记录" title="刷新" @click="loadConversations"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><path d="M21 3v6h-6"/></svg></button>
+          <span class="history-actions-spacer" aria-hidden="true"></span>
+          <button type="button" class="icon-btn-close" aria-label="关闭对话历史" @click="historyOpen = false"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg></button>
         </div>
         <div class="history-tabs" role="tablist" aria-label="学习记录筛选">
           <button type="button" role="tab" class="history-tab" :class="{ 'history-tab--active': !showArchived }" :aria-selected="!showArchived" @click="showArchived = false">历史对话</button>

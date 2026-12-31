@@ -581,10 +581,15 @@ textarea {
 
 .history-drawer-content {
   display: grid;
-  grid-template-rows: auto auto auto auto minmax(0, 1fr);
+  grid-template-rows: auto auto auto minmax(0, 1fr);
   gap: 16px;
   height: 100%;
   padding: 24px 20px;
+}
+
+/* 标题移除后关闭钮移入按钮行：spacer 把它推到最右 */
+.history-drawer-actions .history-actions-spacer {
+  flex: 1 1 auto;
 }
 
 /* 学习记录筛选 tab 栏：Material 3 底部划线式——无底槽，激活项墨色
