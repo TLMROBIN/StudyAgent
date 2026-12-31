@@ -42,6 +42,7 @@ class RequestReplayService:
         edit_message_id: int | None = None,
         explicit_model: bool = False,
         question_input_origin: dict[str, int] | None = None,
+        retry_without_role: bool = False,
     ) -> str:
         payload = {
             "subject": subject.strip(),
@@ -59,6 +60,8 @@ class RequestReplayService:
             payload["question_input_origin"] = question_input_origin
         if edit_message_id is not None:
             payload["edit_message_id"] = edit_message_id
+        if retry_without_role:
+            payload["retry_without_role"] = True
         return sha256(json.dumps(payload, ensure_ascii=False, sort_keys=True).encode("utf-8")).hexdigest()
 
     def load(self, *, user_id: int, request_id: str | None) -> RequestReplayState | None:

@@ -117,14 +117,12 @@ class BackgroundChatService:
             raise HTTPException(409, "本次生成已停止")
         existing = self.jobs.get(key)
         if existing is not None:
-            if existing.fingerprint != fingerprint:
-                raise HTTPException(409, "Request id already used with different payload")
             failure = existing.ready.exception() if existing.finished_at is not None and not existing.ready.cancelled() else None
-            if not (
-                isinstance(failure, HTTPException)
-                and isinstance(failure.detail, dict)
-                and failure.detail.get("code") in {"topic_classifier_unavailable", "chat_queue_admission_refused"}
-            ):
+            code = failure.detail.get("code") if isinstance(failure, HTTPException) and isinstance(failure.detail, dict) else None
+            role_conflict = code in {"chat_retry_role_mismatch", "chat_retry_role_unavailable"}
+            if existing.fingerprint != fingerprint and not role_conflict:
+                raise HTTPException(409, "Request id already used with different payload")
+            if not role_conflict and code not in {"topic_classifier_unavailable", "chat_queue_admission_refused"}:
                 return existing
             del self.jobs[key]
         if active := next(

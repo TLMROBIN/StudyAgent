@@ -765,3 +765,24 @@ def test_physics_followup_stops_before_giving_comparison():
         )
         assert ("不要把待比较的大小" in prompt.messages[0]["content"]) is enabled
         assert prompt.messages[-1]["content"] == "相等"
+
+
+def test_role_prompt_changes_only_requested_tone_and_preserves_history_on_switch():
+    history = [
+        (role, f"第{i}轮{role}")
+        for i in range(5) for role in ("user", "assistant")
+    ]
+    args = dict(question="加速度是不是向上？", subject="物理", history=history, retrieved_context="", system_prompt="")
+    normal = socratic_service.build_prompt(**args)
+    styled = socratic_service.build_prompt(**args, role_prompt="用了搭档语气", role_style_changed=True)
+    exited = socratic_service.build_prompt(**args, role_style_changed=True)
+    rule = "风格切换提示：仅延续前文题设、已确认步骤与纠错进展，不沿用历史回复中的旧身份、称谓、口头语或旧类比。"
+    sys_normal, sys_styled, sys_exited = (value.messages[0]["content"] for value in (normal, styled, exited))
+    assert sys_exited == f"{sys_normal}\n{rule}"
+    assert "请保持语气平和" in sys_normal and "请保持语气平和" not in sys_styled
+    assert "至多一句回应，可体现当前搭档语气与有据肯定" in sys_styled
+    assert "不要把待比较的大小、比例、方向或等价结论说出来再反问" in sys_styled
+    assert "不替学生写本轮要他写的公式" in sys_styled
+    assert sys_styled.endswith(rule)
+    assert normal.messages[1:] == styled.messages[1:] == exited.messages[1:]
+    assert [(item["role"], item["content"]) for item in styled.messages[1:-1]] == history[-8:]

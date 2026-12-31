@@ -23,6 +23,7 @@ from backend.models.user import User, UserRole
 from backend.services import question_profile_ai as help_ai
 from backend.services import question_profile_rules as rules
 from backend.services import question_profile_service as profiles
+from backend.services.socratic_service import socratic_service
 
 QUEUE_CAPACITY = 128
 SNAPSHOT_TTL = 5
@@ -119,7 +120,18 @@ def _authorized(db, row, classroom_id, at):
     )
 
 
-def _verified_origin(db, question, origin):
+def _previous_completed_assistant(db, question):
+    return db.scalar(select(Message).where(
+        Message.conversation_id == question.conversation_id,
+        Message.role == MessageRole.ASSISTANT, Message.delivery_status == "completed", Message.id < question.id,
+    ).order_by(Message.id.desc()).limit(1))
+
+
+def _role_assistant(message):
+    return bool(message and (message.agent_role_revision_id or message.agent_role_snapshot))
+
+
+def _verified_origin(db, question, origin, *, previous=None):
     if not origin:
         return None
     origin_id, option_index = origin
@@ -128,12 +140,9 @@ def _verified_origin(db, question, origin):
             or source.conversation_id != question.conversation_id or source.turn_index >= question.turn_index
             or source.id >= question.id):
         return None
-    newest = db.scalar(select(Message.id).where(
-        Message.conversation_id == question.conversation_id,
-        Message.role == MessageRole.ASSISTANT, Message.delivery_status == "completed", Message.id < question.id,
-    ).order_by(Message.id.desc()).limit(1))
+    newest = previous or _previous_completed_assistant(db, question)
     options = source.suggested_replies or []
-    if (newest != source.id or not 0 <= option_index < len(options) or not isinstance(options[option_index], str)
+    if (not newest or newest.id != source.id or not 0 <= option_index < len(options) or not isinstance(options[option_index], str)
             or options[option_index].strip() != question.content.strip()):
         return None
     return {"assistant_message_id": source.id, "option_index": option_index}
@@ -159,12 +168,17 @@ def register(factory, pointer: CompletedTurn) -> bool:
         if not sources or db.scalar(select(Evidence.id).where(Evidence.user_message_id == pointer.user_message_id)) is not None:
             return False
         question, reply = sources
+        if _role_assistant(reply):
+            return False
         # A repeated pointer must not recreate purged metadata using a newer timestamp.
         if profiles.naive_utc(reply.created_at) <= profiles.retry_cutoff(now):
             return False
         if not _authorized(db, pointer, pointer.classroom_id, question.created_at):
             return False
-        verified = _verified_origin(db, question, pointer.origin)
+        previous = _previous_completed_assistant(db, question)
+        verified = _verified_origin(db, question, pointer.origin, previous=previous)
+        if _role_assistant(previous) and (verified or not socratic_service.starts_new_task(question.content)):
+            return False
         consent = _trial_consent(db.get(Preference, pointer.student_id), pointer.generation,
                                  min(profiles.naive_utc(pointer.started_at), profiles.naive_utc(question.created_at)))
         db.add(Evidence(
@@ -232,6 +246,13 @@ def _previous_hint(db, row, question, problem_key):
         if sources:
             distance = question.turn_index - sources[1].turn_index
             if distance not in {1, 2}:
+                break
+            intervening = db.scalars(select(Message).where(
+                Message.conversation_id == question.conversation_id,
+                Message.role == MessageRole.ASSISTANT, Message.delivery_status == "completed",
+                Message.id >= sources[1].id, Message.id < question.id,
+            ))
+            if any(_role_assistant(message) for message in intervening):
                 break
             visible_reply = rules.evidenced_reply(sources[1].content)
             if rules.visible_support(visible_reply) in {"cue", "partial_scaffold", "guided_steps"}:

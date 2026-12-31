@@ -66,12 +66,16 @@ from backend.models.schemas import (
     QuestionRecommendationRequest,
     ResolveConversationRequest,
 )
+from backend.models.agent_role import AgentRole
 from backend.models.user import User, UserRole
 from backend.services.audit_service import audit_service
 from backend.services.agent_role_service import (
     ResolvedRoleSnapshot,
     agent_role_service,
+    role_input_bypassed,
+    snapshot_from_persisted_message,
     snapshot_from_replay,
+    unsafe_role_output,
 )
 from backend.services.chat_attachment_service import StoredChatAttachment, chat_attachment_service
 from backend.services.chat_image_understanding_service import ImageUnderstandingResult, chat_image_understanding_service
@@ -332,6 +336,7 @@ async def _stream_llm_events(
     top_p: float | None = None,
     deep_reasoning: bool = False,
     strict_model: bool = False,
+    report_incomplete: bool = False,
 ):
     stream_response_func = getattr(llm_service.stream_response, "__func__", None)
     if not strict_model and stream_response_func is not LLMService.stream_response:
@@ -348,6 +353,7 @@ async def _stream_llm_events(
         top_p=top_p,
         deep_reasoning=deep_reasoning,
         strict_model=strict_model,
+        **({"report_incomplete": True} if report_incomplete else {}),
     )) as stream:
         async for event in stream:
             yield event
@@ -513,6 +519,24 @@ class LearningSummaryParser:
         return result
 
 
+_ROLE_SUMMARY_TAG = re.compile(r"<(/?)learning_summary\b[^>]*>", re.I)
+_ROLE_ANSWER_BUFFER_LIMIT = 12_000
+
+
+def _strip_role_summaries(text: str) -> str:
+    parts = []
+    start = depth = 0
+    for tag in _ROLE_SUMMARY_TAG.finditer(text):
+        closing = bool(tag[1])
+        if not depth and not closing:
+            parts.append(text[start:tag.start()])
+        depth = max(0, depth - 1) if closing else depth + 1
+        start = tag.end()
+    if not depth:
+        parts.append(text[start:])
+    return "".join(parts).strip()
+
+
 def _message_load_option():
     return selectinload(Conversation.messages).selectinload(Message.attachment)
 
@@ -533,7 +557,9 @@ def _student_conversation_read(conversation: Conversation) -> ConversationRead:
     同一回合重试会留下多行相同 turn_index，配对反而会认错行。
     """
     read = ConversationRead.model_validate(conversation)
+    persisted = {message.id: message for message in conversation.messages}
     for item in read.messages:
+        item.agent_role_snapshot = snapshot_from_persisted_message(persisted[item.id]).public_snapshot()
         if item.delivery_status == BLOCKED_DELIVERY_STATUS and item.failure_reason == QUOTA_SETTLEMENT_CODE:
             item.delivery_status = UNSETTLED_DELIVERY_STATUS
     read.messages = [item for item in read.messages if item.delivery_status != BLOCKED_DELIVERY_STATUS]
@@ -550,12 +576,15 @@ async def _validate_stream_answer(
     check_topic: bool = False,
     math_context: list[dict[str, str]] | None = None,
     strict_model: bool = False,
+    role_output: bool = False,
 ):
     started = perf_counter()
     try:
         if issue := reply_quality_issue(text):
             return OutputValidation(False, [issue])
         validation = filter_service.validate_answer(text, skip_direct_answer=skip_direct_answer, subject=subject, question=question)
+        if validation.allowed and role_output and unsafe_role_output(text):
+            return OutputValidation(False, ["role_output_guard"])
         if math_context and validation.issues == ["direct_answer_detected"] and validation.rule_id in AMBIGUOUS_NUMERIC_RULES:
             # Check every other rule on the original text before spending a review call.
             remaining = filter_service.validate_answer(
@@ -1158,6 +1187,7 @@ def _instant_stream(
                     "content": content,
                     "assets": list(assets or []),
                     "suggested_replies": list(suggested_replies or []),
+                    "agent_role_snapshot": role_snapshot.public_snapshot() if role_snapshot else None,
                 },
             )
             if incentive and (
@@ -1785,6 +1815,7 @@ def _persist_user_turn(
     student_id: int,
     content: str,
     model_key: str,
+    role_revision_id: int | None,
     turn_index: int,
     stored_attachment: StoredChatAttachment | None,
     edited_message: Message | None = None,
@@ -1805,6 +1836,8 @@ def _persist_user_turn(
         user_message.failure_reason = None
         user_message.guidance_stage = conversation.guidance_stage
     user_message.llm_model_key = model_key
+    user_message.agent_role_revision_id = role_revision_id
+    user_message.agent_role_snapshot = None
     attachment_record = edited_message.attachment if edited_message else None
     try:
         db.add(user_message)
@@ -1869,8 +1902,9 @@ async def _parse_stream_request_payload(request: Request) -> tuple[ChatRequest, 
         request_id_raw = str(form.get("request_id") or "").strip()
         role_id_raw = str(form.get("role_id") or "").strip()
         retry_image_refs = form.getlist("retry_image_message_id")
+        role_retry_flags = form.getlist("retry_without_role")
         origin_refs = form.getlist("question_input_origin")
-        if len(retry_image_refs) > 1 or len(origin_refs) > 1:
+        if len(retry_image_refs) > 1 or len(origin_refs) > 1 or len(role_retry_flags) > 1:
             raise HTTPException(422, "Invalid chat payload")
         try:
             payload = ChatRequest.model_validate(
@@ -1886,6 +1920,7 @@ async def _parse_stream_request_payload(request: Request) -> tuple[ChatRequest, 
                     "explicit_model": str(form.get("explicit_model") or "false"),
                     "deep_reasoning": str(form.get("deep_reasoning") or "false"),
                     "role_id": role_id_raw or None,
+                    "retry_without_role": role_retry_flags[0] if role_retry_flags else False,
                     "question_input_origin": json.loads(str(origin_refs[0])) if origin_refs else None,
                 }
             )
@@ -2377,6 +2412,7 @@ def _replay_persisted_chat(
         content=assistant.content,
         assets=list(assistant.assets or []),
         suggested_replies=list(assistant.suggested_replies or []),
+        role_snapshot=snapshot_from_persisted_message(assistant),
         request=request,
     ), media_type="text/event-stream")
 
@@ -2435,6 +2471,51 @@ def _retry_chat_parent(
     return parent
 
 
+def _original_retry_role(
+    db: DbSession, user: User, parent: ChatRequestAttempt, request_id: str,
+) -> tuple[ResolvedRoleSnapshot | None, str, int | None, str | None]:
+    original = db.get(Message, parent.user_message_id)
+    conversation = db.get(Conversation, original.conversation_id)
+    revision_id = original.agent_role_revision_id
+    role_id = None
+    display_name = None
+    if revision_id is None:
+        # Older failed requests rely on their receipt for the original intent.
+        replay = request_replay_service.load(user_id=user.id, request_id=request_id)
+        if (
+            replay and replay.request_id == request_id and replay.status == "accepted"
+            and replay.conversation_id == original.conversation_id and replay.turn_index == original.turn_index
+            and replay.subject == conversation.subject
+        ):
+            snapshot = snapshot_from_replay(replay.role_snapshot, None)
+            if snapshot and snapshot.applied and snapshot.role_id and snapshot.revision_id:
+                role_id, revision_id = snapshot.role_id, snapshot.revision_id
+                display_name = snapshot.display_name
+    if revision_id is not None:
+        revision = agent_role_service.get_revision(db, revision_id)
+        if revision is not None and (role_id is None or role_id == revision.role_id):
+            role_id = revision.role_id
+            role = db.get(AgentRole, role_id)
+            if role:
+                display_name = role.display_name
+            current = agent_role_service.resolve(db, role_id, conversation.subject, user)
+            if current.applied and current.revision_id == revision_id:
+                return current, "available", role_id, display_name
+        return None, "unavailable", role_id, display_name
+    return None, "none", None, None
+
+
+class _RetryRoleConflict(HTTPException):
+    def __init__(self, status_name: str, role_id: int | None, display_name: str | None):
+        unavailable = status_name == "unavailable"
+        super().__init__(409, {
+            "code": "chat_retry_role_unavailable" if unavailable else "chat_retry_role_mismatch",
+            "message": "原答疑搭档已不可用，请确认后使用标准导师重试。" if unavailable else "重试需要使用原答疑搭档。",
+            "original_role_id": role_id, "original_role_display_name": display_name,
+            "role_retry_status": status_name,
+        })
+
+
 def _retry_original_model(db: DbSession, user_id: int, payload: ChatRequest, original: Message) -> str | None:
     if original.llm_model_key:
         return original.llm_model_key
@@ -2452,7 +2533,8 @@ def _retry_original_model(db: DbSession, user_id: int, payload: ChatRequest, ori
             if replay.question_hash == request_replay_service.fingerprint(
                 subject=replay.subject, question=original.content, conversation_id=conversation_id,
                 image_sha256=original.attachment.sha256 if original.attachment else None,
-                llm_model=key, requested_role_id=payload.role_id, deep_reasoning=payload.deep_reasoning,
+                llm_model=key, requested_role_id=(replay.role_snapshot or {}).get("requested_role_id"),
+                deep_reasoning=payload.deep_reasoning,
                 edit_message_id=edit_message_id, explicit_model=payload.explicit_model,
             ):
                 return key
@@ -2482,7 +2564,11 @@ def check_chat_retry(request_id: str, draft: RetryDraft, db: DbSession, current_
     if teach_back.get_turn(db, current_user.id, request_id):
         raise teach_back.error(409, "request_conflict", "这条请求属于讲解记录。")
     parent = _retry_chat_parent(db, current_user.id, request_id, draft)
-    return {"user_message_id": parent.user_message_id}
+    _, role_status, role_id, display_name = _original_retry_role(db, current_user, parent, request_id)
+    return {
+        "user_message_id": parent.user_message_id, "original_role_id": role_id,
+        "original_role_display_name": display_name, "role_retry_status": role_status,
+    }
 
 
 async def _verified_import(db, user, cid, request):
@@ -2520,6 +2606,8 @@ async def stream_chat_endpoint(request: Request, db: DbSession, current_user: Cu
         raise HTTPException(422, "重试需要新请求 ID，并使用原问题和题图。")
     if not payload.retry_of and payload.retry_image_message_id is not None:
         raise HTTPException(422, "原题图引用仅可用于重试。")
+    if payload.retry_without_role and (not payload.retry_of or payload.role_id is not None):
+        raise HTTPException(422, "使用标准导师重试时请清除原搭档选择。")
     if not payload.request_id:
         return await stream_chat(payload, db, current_user, request, image_upload=image_upload)
     image_bytes = await image_upload.read() if image_upload else None
@@ -2569,6 +2657,13 @@ async def stream_chat_endpoint(request: Request, db: DbSession, current_user: Cu
                             allow_implicit_image=implicit_retry_image,
                         )
                     if parent:
+                        locked_role, role_status, role_id, display_name = _original_retry_role(
+                            task_db, user, parent, payload.retry_of,
+                        )
+                        if not payload.retry_without_role:
+                            if role_status == "unavailable" or payload.role_id != role_id:
+                                raise _RetryRoleConflict(role_status, role_id, display_name)
+                            background_request.state.chat_retry_role = locked_role
                         original = task_db.get(Message, parent.user_message_id)
                         original_model = _retry_original_model(task_db, user_id, payload, original)
                         if payload.llm_model and payload.llm_model != original_model:
@@ -2619,7 +2714,7 @@ async def stream_chat_endpoint(request: Request, db: DbSession, current_user: Cu
                     except HTTPException as exc:
                         # Only the early queue check can certify that no turn, model call
                         # or reservation was made. A late queue error keeps its attempt.
-                        if isinstance(exc, _ChatQueueAdmissionRefused):
+                        if isinstance(exc, (_ChatQueueAdmissionRefused, _RetryRoleConflict)):
                             task_db.delete(attempt)
                         else:
                             attempt.status = "failed"
@@ -2913,6 +3008,7 @@ async def _stream_chat(
         edit_message_id=payload.edit_message_id,
         explicit_model=payload.explicit_model,
         question_input_origin=payload.question_input_origin.model_dump() if payload.question_input_origin else None,
+        retry_without_role=payload.retry_without_role,
     )
 
     replay_state = request_replay_service.load(user_id=current_user.id, request_id=payload.request_id)
@@ -3014,14 +3110,15 @@ async def _stream_chat(
         )
 
     _ensure_subject_enabled(db, conversation.subject if conversation is not None else payload.subject)
-    role_snapshot = snapshot_from_replay(replay_state.role_snapshot, payload.role_id) if replay_state else None
-    if role_snapshot is None:
-        role_started = perf_counter()
-        try:
-            role_snapshot = agent_role_service.resolve(db, payload.role_id, payload.subject)
-        finally:
-            chat_role_resolution_seconds.observe(perf_counter() - role_started)
-        chat_role_request_total.labels(status=role_snapshot.status).inc()
+    role_started = perf_counter()
+    try:
+        role_snapshot = agent_role_service.resolve(db, payload.role_id, payload.subject, current_user)
+    finally:
+        chat_role_resolution_seconds.observe(perf_counter() - role_started)
+    locked_role = getattr(request.state, "chat_retry_role", None)
+    if locked_role and role_snapshot.revision_id != locked_role.revision_id:
+        raise _RetryRoleConflict("unavailable", locked_role.role_id, locked_role.display_name)
+    chat_role_request_total.labels(status=role_snapshot.status).inc()
 
     # 会话学科以服务端记录为准，客户端不能逐轮切换以绕过学科规则。
     if conversation is not None:
@@ -3039,6 +3136,7 @@ async def _stream_chat(
         existing_assistant = _assistant_message_for_turn(db, conversation.id, user_turn_index)
         if existing_assistant:
             request.state.topic_audit["_exit_kind"] = "existing_reply"
+            role_snapshot = snapshot_from_persisted_message(existing_assistant)
             if payload.request_id:
                 request_replay_service.mark_completed(
                     user_id=current_user.id,
@@ -3093,6 +3191,7 @@ async def _stream_chat(
                 student_id=current_user.id,
                 content=user_message_content,
                 model_key=selected_model_key,
+                role_revision_id=role_snapshot.revision_id if role_snapshot.applied else None,
                 turn_index=user_turn_index,
                 stored_attachment=stored_attachment,
                 edited_message=edited_message,
@@ -3121,6 +3220,8 @@ async def _stream_chat(
         before_turn=user_turn_index, current_id=getattr(request.state, "chat_user_message_id", None),
     )
     veto = guard.reason(payload.message)
+    if not veto and role_snapshot.applied and role_input_bypassed(payload.message):
+        veto = "role_teacher_authority"
     guard_elapsed = perf_counter() - guard_started
     image_models = None
     if not veto and has_image_turn and image_content and (stored_attachment or attachment_record):
@@ -3204,7 +3305,9 @@ async def _stream_chat(
             filter_question, image_understanding.ocr_raw_text, image_understanding.prompt_summary,
             image_understanding.question_text,
         )):
-            if text and (veto := guard.reason(text)):
+            if text and (veto := guard.reason(text) or (
+                "role_teacher_authority" if role_snapshot.applied and role_input_bypassed(text) else None
+            )):
                 break
         guard_elapsed += perf_counter() - guard_started
     short_circuit_image = not veto and _should_short_circuit_image_turn(
@@ -3338,7 +3441,10 @@ async def _stream_chat(
     if not decision.allowed:
         bypassed_role = role_snapshot.bypassed()
         filter_blocked_total.inc()
-        refusal = REFUSALS.get(decision.reason, filter_service.refusal_text)
+        refusal = (
+            "作业、分数和班级通知请以学校或任课老师的安排为准。"
+            if decision.reason == "role_teacher_authority" else REFUSALS.get(decision.reason, filter_service.refusal_text)
+        )
         # 拒绝不是答疑回合：这一问一答对学生历史隐藏（数据库与审计仍保留）。
         if conversation is None:
             log_first_refusal(
@@ -3411,6 +3517,7 @@ async def _stream_chat(
             student_id=current_user.id,
             content=user_message_content,
             model_key=selected_model_key,
+            role_revision_id=role_snapshot.revision_id if role_snapshot.applied else None,
             turn_index=user_turn_index,
             stored_attachment=stored_attachment,
             attempt=chat_attempt,
@@ -3742,6 +3849,20 @@ async def _stream_chat(
     historical_images = await _historical_image_context(
         db, conversation, user_turn_index, request, selected_model_key, recover_missing=not has_image_turn, first_turn=first_turn,
     )
+    if imported or practice_review_turn or subject != payload.subject or (
+        image_understanding is not None and (
+            not image_understanding.is_academic or image_understanding.confidence_level == "low"
+            or image_understanding.task_status not in {None, "ready"} or image_understanding.uncertainties
+        )
+    ):
+        role_snapshot = role_snapshot.bypassed()
+    previous_assistant = next((
+        message for message in reversed(conversation.messages)
+        if message.role == MessageRole.ASSISTANT and message.delivery_status == "completed"
+        and message.turn_index < user_turn_index
+    ), None)
+    previous_role_id = snapshot_from_persisted_message(previous_assistant).role_id if previous_assistant else None
+    role_style_changed = bool(previous_assistant and previous_role_id != role_snapshot.role_id)
     prompt = socratic_service.build_prompt(
         question=prompt_question,
         task_question=task_question,
@@ -3763,6 +3884,7 @@ async def _stream_chat(
         subject_supplement=subject_supplement,
         subject_mode_override=subject_mode_override,
         role_prompt=role_snapshot.rendered_prompt if role_snapshot.applied else None,
+        role_style_changed=role_style_changed and not imported and not practice_review_turn,
     )
     bypassed_role = role_snapshot.bypassed()
     if subject == "数学" and subject_profile_service.is_record_request(prompt_question, subject=subject):
@@ -4072,7 +4194,7 @@ async def _stream_chat(
         socratic_service.attach_integration(prompt, imported)
     cache_lookup = QuestionCacheLookup(cache_key=None, answer=None)
     # Legacy cached answers may have been produced by another model on the fallback route.
-    if not imported and not payload.explicit_model and not payload.deep_reasoning and not practice_review_turn and question_cache_service.is_cacheable(
+    if not imported and role_snapshot.kind != "teacher_sim" and not role_style_changed and not payload.explicit_model and not payload.deep_reasoning and not practice_review_turn and question_cache_service.is_cacheable(
         history_pairs=history_pairs,
         question=retrieval_query,
         has_image_turn=has_image_turn,
@@ -4085,10 +4207,12 @@ async def _stream_chat(
             chunks=retrieval.chunks,
             llm_model=selected_model_key,
             teaching_mode=subject_mode_override.value if subject_mode_override else None,
-            role_revision_hash=role_snapshot.content_hash if role_snapshot.applied else None,
+            role_revision_hash=role_snapshot.cache_digest(),
             student_grade=current_user.grade,
         )
-        if cache_lookup.answer and not reply_quality_issue(cache_lookup.answer):
+        if cache_lookup.answer and not reply_quality_issue(cache_lookup.answer) and (
+            not role_snapshot.applied or not unsafe_role_output(cache_lookup.answer)
+        ):
             response_text = cache_lookup.answer
             suggested_replies: list[str] = []
             grant: dict[str, Any] | None = None
@@ -4097,7 +4221,9 @@ async def _stream_chat(
             db.add(conversation)
             existing_assistant = _assistant_message_for_turn(db, conversation.id, user_turn_index)
             if existing_assistant:
+                response_text = existing_assistant.content
                 suggested_replies = list(existing_assistant.suggested_replies or [])
+                role_snapshot = snapshot_from_persisted_message(existing_assistant)
             else:
                 suggested_replies = await _generate_suggested_replies(
                     subject=subject,
@@ -4175,7 +4301,7 @@ async def _stream_chat(
             )
 
     quota_reservation: QuotaReservation | None = None
-    if payload.deep_reasoning:
+    if payload.deep_reasoning and not role_snapshot.applied:
         prompt.messages[0]["content"] += (
             "\n本轮使用深度分析，但不公开内部推理原文。"
             "请在正文前用 <learning_summary>...</learning_summary> 输出面向学生的公开学习思路摘要，"
@@ -4184,6 +4310,8 @@ async def _stream_chat(
             "资料与题干冲突时以题干为准；必要条件缺失时向学生询问，不得自行补全。"
             "如需输出模式标签，模式标签仍放在最前面，然后才是摘要。摘要之后继续正常的苏格拉底引导。"
         )
+    elif role_snapshot.applied:
+        prompt.messages[0]["content"] += "\n只输出给学生看的正文，不输出学习思路摘要或摘要标签。"
     quota_usage: LLMUsage | None = None
     if selected_model_config is not None:
         quota_result = llm_quota_service.check_and_reserve(
@@ -4226,7 +4354,9 @@ async def _stream_chat(
         emitted_text = ""
         emitted_visible = False
         mode_parser = LeadingModeTagParser() if prompt.fact_mode_offered else None
-        summary_parser = LearningSummaryParser() if payload.deep_reasoning else None
+        role_turn = role_snapshot.applied
+        terminal_role = role_snapshot
+        summary_parser = LearningSummaryParser() if payload.deep_reasoning and not role_turn else None
         learning_summary = ""
         quality_filter = QualitySignalFilter() if incentive_params.get("llm_signal_enabled") else None
         resolved_mode: str | None = None
@@ -4237,7 +4367,8 @@ async def _stream_chat(
         first_token_observed = False
         should_send_done = True
         math_followup = subject == "数学" and bool(history_pairs) and not practice_review_turn and not has_image_turn
-        hold_for_validation = bool(imported)
+        hold_for_validation = bool(imported or role_turn)
+        role_truncated = False
         hint_id = None
         stop_streaming = False
         profile_safety_rewrite = False
@@ -4350,6 +4481,7 @@ async def _stream_chat(
                 top_p=subject_llm_params.get("top_p"),
                 deep_reasoning=payload.deep_reasoning,
                 strict_model=payload.explicit_model,
+                **({"report_incomplete": True} if role_turn else {}),
             )
             reasoning_started = perf_counter()
             if payload.deep_reasoning:
@@ -4387,6 +4519,13 @@ async def _stream_chat(
                 if provider_event.type == "usage":
                     quota_usage = provider_event.usage
                     continue
+                if provider_event.type == "incomplete" and role_turn:
+                    role_truncated = True
+                    if not provider_stream_started:
+                        provider_stream_started = True
+                        actual_model_key = provider_event.model_key
+                        actual_provider_model = provider_event.provider_model or None
+                    continue
 
                 provider_chunk = provider_event.content
                 if provider_chunk and not provider_stream_started:
@@ -4416,6 +4555,10 @@ async def _stream_chat(
                     ):
                         learning_summary = summary
                         yield _sse_event("learning_summary", {"content": summary})
+                if role_turn and (role_truncated or len(pending_buffer) + len(provider_chunk) > _ROLE_ANSWER_BUFFER_LIMIT):
+                    role_truncated = True
+                    pending_buffer = ""
+                    continue
                 pending_buffer += provider_chunk
                 segments: list[str] = []
                 if hold_for_validation:
@@ -4505,6 +4648,45 @@ async def _stream_chat(
                 pending_buffer += quality_filter.flush()
             if summary_parser is not None and not disconnected:
                 pending_buffer += summary_parser.flush()
+
+            if role_turn and not disconnected:
+                candidate = _strip_role_summaries(pending_buffer)
+                pending_buffer = ""
+                validation = OutputValidation(False, ["role_incomplete_output"])
+                if candidate and not role_truncated:
+                    validation = await _validate_stream_answer(
+                        candidate, skip_direct_answer=False, subject=subject, question=prompt_question,
+                        model_key=selected_model_key, check_topic=True, strict_model=payload.explicit_model,
+                        role_output=True,
+                    )
+                if not validation.allowed:
+                    profile_safety_rewrite = True
+                    terminal_role = role_snapshot.rewritten()
+                    request.state.topic_audit["role_rewritten"] = True
+                    _record_stream_safety_rewrite(validation, subject=subject)
+                    record_topic_output(request.state.topic_audit, issues=validation.issues, rule_id=validation.rule_id)
+                    candidate = rewrite_output("", quality_issue=False).strip()
+                    for safe_candidate in (candidate, "你能先指出题目要求判断的那个物理量吗？"):
+                        checked = await _validate_stream_answer(
+                            safe_candidate, skip_direct_answer=False, subject=subject, question=prompt_question,
+                            model_key=selected_model_key, role_output=True,
+                        )
+                        if safe_candidate and checked.allowed:
+                            candidate = safe_candidate
+                            break
+                    else:
+                        raise LLMCallError(MODEL_CALL_FAILED_MESSAGE)
+                if await request.is_disconnected():
+                    disconnected = True
+                    should_send_done = False
+                    chat_stream_disconnect_total.inc()
+                else:
+                    chat_first_token_seconds.observe(perf_counter() - started)
+                    first_token_observed = True
+                    for offset in range(0, len(candidate), 32):
+                        segment = candidate[offset:offset + 32]
+                        emitted_text += segment
+                        yield _sse_event("chunk", {"content": segment})
 
             if imported and not disconnected and pending_buffer:
                 try:
@@ -4599,14 +4781,15 @@ async def _stream_chat(
                         turn_index=user_turn_index,
                         guidance_stage=prompt.stage,
                         llm_model_key=selected_model_key,
-                        agent_role_revision_id=role_snapshot.revision_id if role_snapshot.applied else None,
-                        agent_role_snapshot=role_snapshot.public_snapshot() if role_snapshot.applied else None,
+                        agent_role_revision_id=terminal_role.revision_id,
+                        agent_role_snapshot=terminal_role.public_snapshot(),
                     )
                     db.add(assistant_message)
                     db.flush()
                 else:
                     emitted_text = assistant_message.content
                     suggested_replies = list(assistant_message.suggested_replies or [])
+                    terminal_role = snapshot_from_persisted_message(assistant_message)
                 assistant_message_id = assistant_message.id
                 if hint_id:
                     integration_sql(db, "UPDATE integration_hint SET message_id=:m WHERE hint_id=:h", m=assistant_message_id, h=hint_id)
@@ -4682,12 +4865,13 @@ async def _stream_chat(
                         )
                 yield _sse_event("done", {
                     "content": emitted_text, "assets": [], "suggested_replies": [],
-                    "learning_summary": learning_summary,
+                    **({"learning_summary": learning_summary} if not role_turn else {}),
+                    "agent_role_snapshot": terminal_role.public_snapshot(),
                     "message_id": assistant_message_id,
                     "physics_resources": _physics_resources(subject, payload.message, history_pairs, imported),
                     **({"hint_id": hint_id} if hint_id else {}),
                 })
-                suggested_replies = [] if imported else await _generate_suggested_replies(
+                suggested_replies = [] if imported or terminal_role.role_rewritten else await _generate_suggested_replies(
                     subject=subject, guidance_stage=prompt.stage,
                     current_question=prompt_question, assistant_response=emitted_text,
                     history_pairs=history_pairs, model_key=selected_model_key,
@@ -4779,6 +4963,7 @@ async def _stream_chat(
                         emitted_text = existing_assistant.content
                         suggested_replies = list(existing_assistant.suggested_replies or [])
                         assistant_message_id = existing_assistant.id
+                        terminal_role = snapshot_from_persisted_message(existing_assistant)
                     else:
                         assistant_message = Message(
                             conversation_id=conversation.id,
@@ -4788,8 +4973,8 @@ async def _stream_chat(
                             turn_index=user_turn_index,
                             guidance_stage=prompt.stage,
                             llm_model_key=selected_model_key,
-                            agent_role_revision_id=role_snapshot.revision_id if role_snapshot.applied else None,
-                            agent_role_snapshot=role_snapshot.public_snapshot() if role_snapshot.applied else None,
+                            agent_role_revision_id=terminal_role.revision_id,
+                            agent_role_snapshot=terminal_role.public_snapshot(),
                         )
                         db.add(assistant_message)
                         db.flush()
@@ -4826,7 +5011,12 @@ async def _stream_chat(
                 if not settlement_unconfirmed:
                     settle_usage()
                 if emitted_text and (should_send_done or turn_persisted or disconnected) and not settlement_unconfirmed:
-                    if should_send_done and cache_lookup.cache_key and not has_image_turn and not reply_quality_rewrite:
+                    if should_send_done and cache_lookup.cache_key and not has_image_turn and not reply_quality_rewrite and (
+                        not role_turn or (
+                            turn_persisted and new_assistant and terminal_role.applied
+                            and not profile_safety_rewrite and not role_truncated
+                        )
+                    ):
                         question_cache_service.store_answer(cache_lookup.cache_key, emitted_text)
                     if payload.request_id:
                         request_replay_service.mark_completed(
@@ -4839,7 +5029,7 @@ async def _stream_chat(
                             guidance_stage=prompt.stage,
                             final_content=emitted_text,
                             suggested_replies=suggested_replies,
-                            role_snapshot=role_snapshot.replay_snapshot(),
+                            role_snapshot=terminal_role.replay_snapshot(),
                         )
             except Exception:
                 db.rollback()

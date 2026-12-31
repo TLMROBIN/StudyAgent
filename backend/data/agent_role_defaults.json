@@ -46,5 +46,57 @@
       "sentence_length": "varied",
       "traits": ["literary_imagery", "concise_language", "student_restate"]
     }
+  },
+  {
+    "name": "warm_partner_v2",
+    "display_name": "暖心鼓励搭档",
+    "emoji": "🌞",
+    "description": "接住卡壳和猜测，用日常经验检验物理直觉。",
+    "subjects": [
+      "物理"
+    ],
+    "sort_order": 40,
+    "style_config": {
+      "style_key": "warm_partner_v2"
+    }
+  },
+  {
+    "name": "stoic_sharp_v2",
+    "display_name": "冷面点睛高手",
+    "emoji": "🧊",
+    "description": "用一个短问题找出受力、方向或条件里的关键误区。",
+    "subjects": [
+      "物理"
+    ],
+    "sort_order": 50,
+    "style_config": {
+      "style_key": "stoic_sharp_v2"
+    }
+  },
+  {
+    "name": "feynman_inspired_v2",
+    "display_name": "费曼式 · 把复杂讲简单",
+    "emoji": "🧩",
+    "description": "把术语换成看得见的现象，再用自己的话讲清因果。",
+    "subjects": [
+      "物理"
+    ],
+    "sort_order": 60,
+    "style_config": {
+      "style_key": "feynman_inspired_v2"
+    }
+  },
+  {
+    "name": "blazing_senpai_v2",
+    "display_name": "燃系实验社前辈",
+    "emoji": "🔥",
+    "description": "像做实验一样圈出要观察的量，一次检查一个变量。",
+    "subjects": [
+      "物理"
+    ],
+    "sort_order": 70,
+    "style_config": {
+      "style_key": "blazing_senpai_v2"
+    }
   }
 ]

@@ -573,7 +573,11 @@ def test_explicit_retry_requires_confirmed_rejection_and_reuses_question(monkeyp
             assert len(calls) == 1
             return
 
-        assert check() == {"user_message_id": original_message_id}
+        ordinary_retry = {
+            "user_message_id": original_message_id, "original_role_id": None,
+            "original_role_display_name": None, "role_retry_status": "none",
+        }
+        assert check() == ordinary_retry
         assert len(calls) == 1
         for update in (
             {"message": "不同的问题"},
@@ -691,7 +695,7 @@ def test_explicit_retry_requires_confirmed_rejection_and_reuses_question(monkeyp
                 await post(student, "confirmed-retry", **params)
         assert unavailable.value.status_code == 503
         assert unavailable.value.detail["code"] == "chat_queue_admission_refused"
-        assert check() == {"user_message_id": original_message_id}
+        assert check() == ordinary_retry
         with factory() as db:
             assert len(db.scalars(select(ChatRequestAttempt)).all()) == 1
             assert len(db.scalars(select(Message)).all()) == 1

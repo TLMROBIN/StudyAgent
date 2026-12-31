@@ -972,3 +972,46 @@ def test_ai_timeout_returns_while_cancellation_is_delayed(local, monkeypatch, re
         assert calls == ["started", "started"]
 
     asyncio.run(run())
+
+
+def test_role_followups_skip_capture_even_when_verified_option_looks_like_new_task(local):
+    factory, _ = local
+    _enable_history_fixture(local)
+    explicit_new = "新问题：为什么把轨道换成斜面后要重新画受力图？"
+    for role_snapshot in ({"applied": True, "role_id": 1}, {"applied": False, "rewritten": True}):
+        old = _seed(factory, suggested=[explicit_new])
+        with factory.begin() as db:
+            db.get(Message, old.assistant_message_id).agent_role_snapshot = role_snapshot
+        assert not worker.register(factory, old)
+        followup = _seed(factory, conversation_id=old.conversation_id, utterance="速度方向为什么发生变化？")
+        assert not worker.register(factory, followup)
+
+        old = _seed(factory, suggested=[explicit_new])
+        with factory.begin() as db:
+            db.get(Message, old.assistant_message_id).agent_role_snapshot = role_snapshot
+        option = _seed(factory, conversation_id=old.conversation_id, utterance=explicit_new, origin=(old.assistant_message_id, 0))
+        assert not worker.register(factory, option)
+
+        old = _seed(factory)
+        with factory.begin() as db:
+            db.get(Message, old.assistant_message_id).agent_role_snapshot = role_snapshot
+        new = _seed(factory, conversation_id=old.conversation_id, utterance=explicit_new)
+        assert worker.register(factory, new)
+
+
+def test_role_assistant_blocks_two_turn_hint_link_in_claim_and_finish(local, monkeypatch):
+    factory, _ = local
+    _enable_history_fixture(local)
+    prior = _seed(factory, stem=2, offset=1)
+    _record_at_source(factory, prior, monkeypatch)
+    middle = _seed(factory, conversation_id=prior.conversation_id, utterance="我先在图上画箭头。")
+    current = _seed(factory, conversation_id=prior.conversation_id, stem=2)
+    assert worker.register(factory, current)
+    job = worker.claim(factory)
+    assert job is not None and job.prior_hint_id == prior.assistant_message_id
+    with factory.begin() as db:
+        db.get(Message, middle.assistant_message_id).agent_role_snapshot = {"rewritten": True}
+    extracted = {"segments": [{"support_dependency": "after_hint", "uptake": "unknown"}]}
+    assert worker.finish(factory, job, extracted) == "retry"
+    job = worker.claim(factory)
+    assert job is not None and job.prior_hint_id is None

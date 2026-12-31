@@ -198,6 +198,7 @@ class SocraticService:
         subject_supplement: str | None = None,
         subject_mode_override: SubjectTeachingMode | None = None,
         role_prompt: str | None = None,
+        role_style_changed: bool = False,
         historical_image_context: str | None = None,
         task_question: str | None = None,
     ) -> PromptPackage:
@@ -221,8 +222,7 @@ class SocraticService:
         normalized_system_prompt = (system_prompt or "").strip()
         if normalized_system_prompt and normalized_system_prompt != self.base_prompt:
             system_sections.append(normalized_system_prompt)
-        if role_prompt and role_prompt.strip():
-            normalized_role_prompt = role_prompt.strip()
+        if normalized_role_prompt := (role_prompt or "").strip():
             if ROLE_SAFETY_RIDER not in normalized_role_prompt:
                 normalized_role_prompt = f"{normalized_role_prompt}\n{ROLE_SAFETY_RIDER}"
             system_sections.append(normalized_role_prompt)
@@ -232,7 +232,8 @@ class SocraticService:
             f"当前学科：{subject}",
             f"当前引导阶段：{stage.value}",
             f"问题类型：{question_type}",
-            "请保持语气平和，先用问题推进理解，再给必要提示。",
+            "用当前搭档的语气自然接话，在句首至多一句简短回应中承接困难或肯定学生已做的具体动作（禁输出括号动作或神态描写）；随后清晰克制地推进理解，提示不得超过当前阶段，具体习题首轮只问一个诊断问题、不给线索。"
+            if normalized_role_prompt else "请保持语气平和，先用问题推进理解，再给必要提示。",
             "涉及数学、物理、化学中的公式、方程、上下标或希腊字母时，请使用标准 LaTeX 书写。",
             "行内公式使用 $...$，独立公式使用 $$...$$，不要使用图片或伪公式文本代替。",
         ])
@@ -385,12 +386,20 @@ class SocraticService:
                 + historical_image_context
             )
         if adaptive and history:
+            response_limit = (
+                "至多一句回应，可体现当前搭档语气与有据肯定，随后只围绕当前一步问至多一个问题，问完即停。只需追问依据时省去开场，已讲清时不强行追问。"
+                if normalized_role_prompt else "只输出一句回应和至多一个问题，问完立刻停。"
+            )
             system_sections.append(
                 "本轮只接学生刚才的一步。核对上一问问的量、学生答的量和原题最终要他发现的关系。"
-                "只输出一句回应和至多一个问题，问完立刻停。不要把待比较的大小、比例、方向或等价结论说出来再反问，"
+                f"{response_limit}不要把待比较的大小、比例、方向或等价结论说出来再反问，"
                 "不替学生写本轮要他写的公式。按情况任选一种接法：中间步对了，确认具体哪一步，让他自己列关系；"
                 "判断存疑且没给理由，只问“你是根据什么判断的？”；结论对理由错，明确哪处尚未证实，只让他另找依据；"
                 "连续求助，补一句前置知识，让他做一个更小的动作。不要展示以上要求或标签。"
+            )
+        if role_style_changed:
+            system_sections.append(
+                "风格切换提示：仅延续前文题设、已确认步骤与纠错进展，不沿用历史回复中的旧身份、称谓、口头语或旧类比。"
             )
         messages = [{"role": "system", "content": "\n".join(system_sections)}]
         for role, content in history[-HISTORY_MESSAGE_LIMIT:]:

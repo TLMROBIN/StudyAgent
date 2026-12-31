@@ -811,6 +811,7 @@ class LLMService:
         top_p: float | None = None,
         deep_reasoning: bool = False,
         strict_model: bool = False,
+        report_incomplete: bool = False,
     ) -> AsyncIterator[LLMStreamEvent]:
         selected_model_key = (model_key or "") if strict_model else self.normalize_chat_model_key(model_key)
         providers = (
@@ -854,8 +855,14 @@ class LLMService:
                         temperature=temperature,
                         top_p=top_p,
                         deep_reasoning=deep_reasoning,
+                        **({"report_incomplete": True} if report_incomplete else {}),
                     )) as stream:
                         async for event in stream:
+                            if event.type == "incomplete":
+                                for usage_event in pending_usage_events:
+                                    yield usage_event
+                                yield event
+                                return
                             if event.type == "reasoning_progress":
                                 yield event
                                 continue
@@ -1096,6 +1103,7 @@ class LLMService:
         top_p: float | None = None,
         deep_reasoning: bool = False,
         claim_dispatch: Callable[[], bool] | None = None,
+        report_incomplete: bool = False,
     ) -> AsyncIterator[LLMStreamEvent]:
         content_filter = ThinkingContentFilter()
         emitted_text = ""
@@ -1229,6 +1237,10 @@ class LLMService:
                 provider_name=provider.name,
                 provider_model=provider.model,
             )
+        if report_incomplete and _incomplete_output(finish_reasons):
+            yield LLMStreamEvent(type="incomplete", provider_name=provider.name,
+                                 provider_model=provider.model, model_key=provider.model_key)
+            return
         if not emitted_text:
             logger.warning(
                 "llm_stream_no_visible_content provider=%s model=%s raw_events=%s content_events=%s reasoning_events=%s usage_events=%s finish_reasons=%s",

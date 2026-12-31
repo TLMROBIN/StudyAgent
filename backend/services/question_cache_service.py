@@ -100,6 +100,7 @@ class QuestionCacheService:
             # 意图分类 override 生效时纳入 key，避免不同教学模式共享缓存答案
             payload["teaching_mode"] = teaching_mode
         if role_revision_hash:
+            # The caller binds this digest to the admitted role and its immutable revision.
             payload["role_revision_hash"] = role_revision_hash
         digest = sha256(json.dumps(payload, ensure_ascii=False, sort_keys=True).encode("utf-8")).hexdigest()
         return f"question_cache:v3:{digest}"

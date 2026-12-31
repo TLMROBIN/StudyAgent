@@ -1,6 +1,6 @@
 from collections.abc import Mapping
 from datetime import datetime
-from typing import Any
+from typing import Annotated, Any
 from typing import Literal
 
 from pydantic import AwareDatetime, BaseModel as PydanticBaseModel, ConfigDict, Field, computed_field, field_serializer, field_validator, model_validator
@@ -282,10 +282,11 @@ class ChatRequest(BaseModel):
     # 额度预留 key 由 user_id + request_id 组成，落库列宽 128，这里限制长度防止溢出
     request_id: str | None = Field(default=None, max_length=64)
     retry_of: str | None = Field(default=None, min_length=1, max_length=64)
+    retry_without_role: bool = Field(default=False, exclude_if=lambda value: not value)
     retry_image_message_id: int | None = Field(default=None, gt=0)
     llm_model: str | None = Field(default=None, max_length=64)
     deep_reasoning: bool = False
-    role_id: int | None = Field(default=None, gt=0)
+    role_id: int | None = Field(default=None, gt=0, le=2**63 - 1)
     explicit_model: bool = False
     question_input_origin: QuestionInputOrigin | None = None
 
@@ -673,17 +674,53 @@ AgentRoleTrait = Literal[
     "concise_language",
     "gentle_humor",
 ]
+AgentRoleKind = Literal["general", "historical", "anime_original", "anime", "teacher_sim"]
+AgentRoleMoment = Literal["stuck", "partial_win", "misconception", "answer_seeking", "aha_moment"]
+RolePhrase = Annotated[str, Field(min_length=1, max_length=20)]
+RoleClassroomId = Annotated[int, Field(strict=True, gt=0, le=2**63 - 1)]
+TEACHER_ROLE_DISCLOSURE = "AI 风格模拟 · 非老师本人回复"
+
+
+class TeacherRoleMeta(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    teacher_user_id: RoleClassroomId | None = None
+    target_classroom_ids: list[RoleClassroomId] = Field(default_factory=list)
+    consent_confirmed: bool = False
+    consent_note: str | None = Field(default=None, max_length=80)
 
 
 class AgentRoleStyleConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
+    style_key: Literal[
+        "warm_partner_v2", "stoic_sharp_v2", "feynman_inspired_v2", "blazing_senpai_v2",
+    ] | None = None
     tone: AgentRoleTone = "warm"
     explanation_pace: AgentRoleExplanationPace = "guided_questions"
     analogy_style: AgentRoleAnalogyStyle = "daily_life"
     formality: AgentRoleFormality = "natural"
     sentence_length: AgentRoleSentenceLength = "medium"
     traits: list[AgentRoleTrait] = Field(default_factory=list, max_length=3)
+    kind: AgentRoleKind | None = None
+    tags: list[Annotated[str, Field(min_length=1, max_length=10)]] | None = Field(default=None, max_length=2)
+    sample_utterance: str | None = Field(default=None, max_length=80)
+    disclosure: str | None = Field(default=None, max_length=40)
+    persona_voice: str | None = Field(default=None, max_length=120)
+    knowledge_lens: str | None = Field(default=None, max_length=140)
+    catchphrases: list[RolePhrase] | None = Field(default=None, max_length=3)
+    rolex_moments: dict[AgentRoleMoment, Annotated[str, Field(max_length=80)]] | None = None
+    praise_mode: Literal["warm_process", "balanced", "sparse_sharp"] | None = None
+    forbidden_habits: str | None = Field(default=None, max_length=80)
+    teacher_meta: TeacherRoleMeta | None = None
+
+    @model_validator(mode="after")
+    def validate_teacher_metadata(self):
+        if self.kind == "teacher_sim":
+            self.disclosure = TEACHER_ROLE_DISCLOSURE
+        elif self.teacher_meta is not None:
+            raise ValueError("teacher_meta requires kind=teacher_sim")
+        return self
 
     @field_validator("traits")
     @classmethod
@@ -757,7 +794,14 @@ class AgentRoleRevisionRead(BaseModel):
     created_at: datetime
 
 
-class AgentRoleRead(BaseModel):
+class AgentRolePublicMetadata(BaseModel):
+    kind: AgentRoleKind | None = None
+    tags: list[str] | None = None
+    sample_utterance: str | None = None
+    disclosure: str | None = None
+
+
+class AgentRoleRead(AgentRolePublicMetadata):
     id: int
     name: str
     display_name: str
@@ -772,7 +816,7 @@ class AgentRoleRead(BaseModel):
     updated_at: datetime
 
 
-class AgentRolePublicRead(BaseModel):
+class AgentRolePublicRead(AgentRolePublicMetadata):
     id: int
     name: str
     display_name: str
@@ -784,6 +828,82 @@ class AgentRolePublicRead(BaseModel):
 class AgentRoleImportResult(BaseModel):
     created: int
     skipped: int
+
+
+class AgentRolePilotScope(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    enabled: bool = False
+    subjects: list[str] = Field(default_factory=lambda: ["物理"], max_length=len(SUBJECT_SET))
+    scope: Literal["all", "classrooms"] = "all"
+    classroom_ids: list[int] = Field(default_factory=list)
+    approved_revision_ids: list[int] = Field(default_factory=list)
+    allow_teacher_roles: bool = False
+
+    @field_validator("subjects")
+    @classmethod
+    def validate_pilot_subjects(cls, value: list[str]) -> list[str]:
+        if value not in ([], ["物理"]):
+            raise ValueError("role pilot supports only 物理")
+        return value
+
+    @field_validator("classroom_ids", "approved_revision_ids")
+    @classmethod
+    def validate_pilot_ids(cls, value: list[int]) -> list[int]:
+        if any(not 0 < item <= 2**63 - 1 for item in value) or len(set(value)) != len(value):
+            raise ValueError("invalid or duplicate IDs")
+        return value
+
+
+class AgentRolePilotConfig(AgentRolePilotScope):
+    revision: int = Field(default=0, ge=0)
+
+
+class AgentRolePilotUpdate(AgentRolePilotScope):
+    expected_revision: int = Field(ge=0)
+
+
+class AgentRolePilotClassroom(BaseModel):
+    id: int
+    grade: int
+    name: str
+
+
+class AgentRolePilotRevision(AgentRolePublicRead):
+    revision_id: int
+    revision: int
+    renderer_version: str
+
+
+class AgentRolePilotRead(AgentRolePilotConfig):
+    classrooms: list[AgentRolePilotClassroom]
+    enabled_revisions: list[AgentRolePilotRevision]
+
+
+class AgentRoleTeacherInterview(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    name: str = Field(min_length=2, max_length=64, pattern=r"^[a-z][a-z0-9_-]*$")
+    display_name: str = Field(min_length=1, max_length=64)
+    emoji: str = Field(default="📋", max_length=16)
+    subjects: list[str] = Field(default_factory=lambda: ["物理"])
+    teacher_user_id: RoleClassroomId | None = None
+    target_classroom_ids: list[RoleClassroomId] = Field(default_factory=list)
+    opening_catchphrases: list[RolePhrase] = Field(min_length=1, max_length=3)
+    praise_phrases: list[RolePhrase] = Field(min_length=1, max_length=2)
+    correction_phrases: list[RolePhrase] = Field(min_length=1, max_length=2)
+    board_workflow: str = Field(min_length=1, max_length=140)
+    forbidden_expressions: str | None = Field(default=None, max_length=80)
+    consent_confirmed: bool = False
+    save_as_draft: bool = False
+
+
+class AgentRoleTeacherDistillRead(BaseModel):
+    compiled_style_config: AgentRoleStyleConfig
+    rendered_prompt: str
+    rendered_chars: int
+    previews: dict[AgentRoleMoment, str]
+    draft: AgentRoleRead | None = None
 
 
 class NotificationWrite(BaseModel):
