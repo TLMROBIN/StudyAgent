@@ -172,6 +172,17 @@ const showArchived = ref(false)
 const archivingConversationIds = ref<Set<number>>(new Set())
 const visibleConversations = computed(() => conversations.value.filter((item) => item.is_archived === showArchived.value))
 const messages = ref<ChatMessageRead[]>([])
+const latestQuestionImage = computed(() => {
+  for (let index = messages.value.length - 1; index >= 0; index--) {
+    const message = messages.value[index]
+    const attachment = message.attachment
+    if (message.role === 'user' && (message.delivery_status || 'completed') === 'completed'
+      && attachment?.url && attachment.content_type.startsWith('image/')) {
+      return attachment
+    }
+  }
+  return null
+})
 const material = ref<any>(null)
 const pictures = ref<string[]>([])
 const contextUnavailable = ref(false)
@@ -3322,6 +3333,12 @@ async function openMessageAttachment(attachment?: ChatMessageAttachment | null) 
   }
 }
 
+function handlePreviewImageError() {
+  const attachment = previewAttachment.value
+  if (attachment && !isLocalPreviewUrl(attachment.url)) markAssetFailed(attachment)
+  imagePreviewError.value = '图片加载失败，请重试'
+}
+
 function resetRecommendations() {
   recommendationPool.value = []
   recommendationOffset.value = 0
@@ -4832,6 +4849,13 @@ onMounted(async () => {
                 </el-dropdown-menu>
               </template>
             </el-dropdown>
+            <button
+              v-if="latestQuestionImage && !pendingImagePreviewUrl && !draftImageStatus"
+              type="button"
+              class="ghost-button attachment-trigger"
+              aria-label="回看本对话最近的题图"
+              @click="openMessageAttachment(latestQuestionImage)"
+            >回看题图</button>
             <span class="composer-helper">先检查题图完整，再发送（一次 1 张）</span>
           </div>
           <button
@@ -5359,7 +5383,7 @@ onMounted(async () => {
         <button class="ghost-button" @click="imagePreviewZoom = Math.max(1, imagePreviewZoom - 0.5)">缩小</button>
       </div>
       <div class="chat-image-preview">
-        <img v-if="imagePreviewUrl && !imagePreviewError" :src="imagePreviewUrl" :alt="previewAttachment?.filename || '题图'" :style="{ width: imagePreviewZoom === 1 ? 'auto' : `${imagePreviewZoom * 100}%`, maxWidth: imagePreviewZoom === 1 ? '100%' : 'none', maxHeight: imagePreviewZoom === 1 ? '50vh' : 'none', marginInline: 'auto' }" @error="imagePreviewError = '图片加载失败，请重试'" />
+        <img v-if="imagePreviewUrl && !imagePreviewError" :src="imagePreviewUrl" :alt="previewAttachment?.filename || '题图'" :style="{ width: imagePreviewZoom === 1 ? 'auto' : `${imagePreviewZoom * 100}%`, maxWidth: imagePreviewZoom === 1 ? '100%' : 'none', maxHeight: imagePreviewZoom === 1 ? '50vh' : 'none', marginInline: 'auto' }" @error="handlePreviewImageError" />
         <p v-else>{{ imagePreviewError || '图片加载中...' }}</p>
       </div>
       <button v-if="imagePreviewError" class="ghost-button" @click="openMessageAttachment(previewAttachment)">重试加载</button>

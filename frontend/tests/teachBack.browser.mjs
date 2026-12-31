@@ -517,6 +517,29 @@ try {
     const ordinaryDraft = '我的普通草稿：为什么加速度方向始终向下？'
     await ordinaryInput.fill(ordinaryDraft)
 
+    await page.getByRole('button', { name: '回看本对话最近的题图' }).click()
+    const imagePreview = page.getByRole('dialog', { name: '查看完整题图' })
+    const previewImage = imagePreview.getByRole('img', { name: 'vertical-throw-diagram.png' })
+    await expect(previewImage).toBeVisible()
+    await expect.poll(() => previewImage.evaluate((image) => image.naturalWidth)).toBeGreaterThan(0)
+
+    await previewImage.dispatchEvent('error')
+    const retryImage = imagePreview.getByRole('button', { name: '重试加载' })
+    const attachmentEndpoint = '**/api/chat/attachments/501'
+    await page.route(attachmentEndpoint, (route) => route.fulfill({ status: 503 }), { times: 1 })
+    const failedRetry = page.waitForResponse(attachmentEndpoint, { timeout: 5000 })
+    await retryImage.click()
+    assert.equal((await failedRetry).status(), 503)
+    await expect(retryImage).toBeVisible()
+    const successfulRetry = page.waitForResponse(attachmentEndpoint, { timeout: 5000 })
+    await retryImage.click()
+    assert.ok((await successfulRetry).ok())
+    await expect.poll(() => previewImage.evaluate((image) => image.naturalWidth)).toBeGreaterThan(0)
+
+    await imagePreview.getByRole('button', { name: '关闭题图' }).click()
+    await expect(ordinaryInput).toHaveValue(ordinaryDraft)
+    noAutoPost()
+
     // Pick explicit model to verify it is preserved through teach-back
     const modelTrigger = page.getByRole('button', { name: /^答疑模型/ })
     await expect(modelTrigger).toContainText('5 / 5 次')
@@ -744,6 +767,7 @@ try {
     await page.getByRole('button', { name: '使用原图' }).tap()
     const image = page.getByRole('button', { name: '预览待发送题图' })
     await expect(image).toBeVisible()
+    await expect(page.getByRole('button', { name: '回看本对话最近的题图' })).toHaveCount(0)
     const press = await startExitScenario(page, { generating: true, touch: true })
     const gate = await holdExitRequest(page, '**/api/chat/requests/*', stopDelete)
     await press(page.getByRole('button', { name: '返回普通答疑', exact: true }))
@@ -888,6 +912,7 @@ try {
     await checkExitStatus(page).click()
     await historyGate.intercepted
     await page.getByRole('button', { name: '新问题', exact: true }).click()
+    await expect(page.getByRole('button', { name: '回看本对话最近的题图' })).toHaveCount(0)
     await ordinaryBox(page).fill('这个新问题的独立草稿。')
     historyGate.release()
     await expect(exitStatus(page)).toHaveCount(0)
