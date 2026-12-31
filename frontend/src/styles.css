@@ -2,19 +2,19 @@
   color-scheme: light;
   font-family: "Noto Sans SC", "PingFang SC", "Microsoft YaHei", "IBM Plex Sans", sans-serif;
   --bg: #f3f5f2;
-  --ink: #202a26;
+  --ink: #20242b;
   --muted: #5c6963;
   --panel: #ffffff;
   --panel-strong: #f7f9f6;
   --line: #dee4df;
-  --brand: #0f766e;
+  --brand: #3d3d3d;
   --brand-2: #b75d2d;
   --shadow: 0 20px 48px rgba(24, 38, 32, 0.14);
-  --study-bg: #edf2ef;
+  --study-bg: #f2f2f2;
   --study-surface: #ffffff;
   --study-line: #e1e7e3;
-  --sidebar-muted: #b8c5c0;
-  --focus-ring: 0 0 0 3px rgba(15, 118, 110, 0.18);
+  --sidebar-muted: #565656;
+  --focus-ring: 0 0 0 3px rgba(51, 65, 85, 0.18);
   --ease-out-quart: cubic-bezier(0.25, 1, 0.5, 1);
   --z-sidebar: 20;
   --z-drawer: 40;
@@ -23,7 +23,7 @@
   --shell-main-block-padding: 56px;
   --student-panel-height: calc(var(--app-viewport-height, 100vh) - var(--shell-main-block-padding));
   --sidebar-expanded-width: 256px;
-  --sidebar-collapsed-width: 92px;
+  --sidebar-collapsed-width: 64px;
 }
 
 * {
@@ -59,6 +59,8 @@ textarea {
   min-width: 0;
   max-width: 100vw;
   overflow-x: hidden;
+  /* 外层「薄边」底色：侧栏与页面边缘同属这一层 */
+  background: #f2f2f2;
 }
 
 .app-root--shell {
@@ -91,7 +93,7 @@ textarea {
 .ambient-one {
   top: 4vh;
   right: 16vw;
-  background: #0f766e;
+  background: #3d3d3d;
 }
 
 .ambient-two {
@@ -110,11 +112,14 @@ textarea {
   justify-content: space-between;
   width: var(--shell-sidebar-width);
   height: var(--app-viewport-height, 100vh);
-  padding: 22px 16px 20px;
-  border-right: 1px solid rgba(255, 255, 255, 0.08);
+  padding: 22px 14px 20px;
+  border: none;
   backdrop-filter: blur(16px);
-  background: rgba(17, 24, 39, 0.9);
-  color: #f8f6ef;
+  /* 侧栏与外层「薄边」同色：整页底色即框架层，内容区以带边框的浮起面板呈现 */
+  background: #f2f2f2;
+  color: #3d3d3d;
+  /* 展开/收起：宽度与内边距平滑过渡（内容 overflow: hidden 裁剪，不重排工作区） */
+  transition: width 0.55s cubic-bezier(0.68, 0, 0.32, 1), padding 0.55s cubic-bezier(0.68, 0, 0.32, 1);
   /* Fold once: animating these dimensions reflows the learning workspace each frame. */
   overflow: hidden;
 }
@@ -123,12 +128,20 @@ textarea {
   padding-inline: 12px;
 }
 
+/* 折叠态导航列整体居中，避免 40px 圆贴着 12px 内边距被截断 */
+.app-sidebar--collapsed .nav-list {
+  justify-items: center;
+}
+
 .app-sidebar .brand-title {
   margin: 0;
 }
 
-.app-sidebar .brand-copy,
 .app-sidebar .profile-chip span {
+  color: var(--sidebar-muted);
+}
+
+.app-sidebar .eyebrow {
   color: var(--sidebar-muted);
 }
 
@@ -154,16 +167,22 @@ textarea {
 }
 
 .app-root--shell .app-main {
-  min-height: var(--app-viewport-height, 100vh);
-  padding: 28px 28px 28px calc(var(--shell-sidebar-width) + var(--shell-page-gap));
+  margin: 8px 8px 8px calc(var(--shell-sidebar-width) + 4px);
+  min-height: calc(var(--app-viewport-height, 100vh) - 16px);
+  padding: 10px 14px 14px;
+  border: 1px solid #d9d9d9;
+  border-radius: 18px;
+  background: #ffffff;
+  overflow: hidden;
+  transition: margin 0.55s cubic-bezier(0.68, 0, 0.32, 1);
 }
 
 .app-root--shell .app-main--student-chat {
-  height: var(--app-viewport-height, 100vh);
-  max-height: var(--app-viewport-height, 100vh);
+  height: calc(var(--app-viewport-height, 100vh) - 16px);
+  max-height: calc(var(--app-viewport-height, 100vh) - 16px);
   min-height: 0;
   overflow: hidden;
-  background: var(--study-bg);
+  background: #ffffff;
 }
 
 .app-main--plain {
@@ -191,17 +210,57 @@ textarea {
   display: none;
 }
 
+/* 展开收起按钮：左上角圆形无背景 icon button，chevron 指向随状态旋转。
+   文档流内（sidebar-head 唯一子元素），随侧栏 padding 滑动，无跳变 */
 .sidebar-toggle {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 36px;
+  height: 36px;
+  padding: 0;
   border: none;
   border-radius: 999px;
-  padding: 10px 14px;
-  background: rgba(255, 255, 255, 0.12);
-  color: #fff8ed;
+  background: transparent;
+  color: #565656;
   cursor: pointer;
+}
+
+.sidebar-toggle:hover {
+  color: #000000;
+}
+
+.sidebar-toggle__icon {
+  width: 16px;
+  height: 16px;
+  transition: transform 0.3s var(--ease-out-quart);
+}
+
+.app-sidebar--collapsed .sidebar-toggle__icon {
+  transform: rotate(180deg);
+}
+
+/* 侧栏黑白灰：浅灰底、深灰字、深灰实底反白高亮，激活项不再用彩色渐变 */
+.sidebar-body {
+  display: grid;
+  align-content: start;
+  gap: 22px;
+}
+
+.sidebar-head {
+  position: relative;
+  display: grid;
+  gap: 18px;
+  justify-items: start;
 }
 
 .app-sidebar--collapsed .sidebar-head {
   justify-items: center;
+}
+
+/* 折叠态首项下移让出图标钮的空间（sidebar-head 仍占 36px 高度） */
+.app-sidebar--collapsed .sidebar-head {
+  height: 36px;
 }
 
 .app-sidebar--collapsed .sidebar-brand {
@@ -216,10 +275,10 @@ textarea {
   height: 44px;
   margin: 0;
   overflow: hidden;
-  border: 1px solid rgba(255, 255, 255, 0.14);
+  border: 1px solid #cccccc;
   border-radius: 14px;
-  background: rgba(255, 255, 255, 0.08);
-  color: #f2b37f;
+  background: #e3e3e3;
+  color: #3d3d3d;
   letter-spacing: 0;
 }
 
@@ -255,50 +314,62 @@ textarea {
   gap: 12px;
   padding: 14px 16px;
   border-radius: 18px;
-  background: rgba(255, 255, 255, 0.08);
   transition: transform 0.2s ease, background 0.2s ease;
 }
 
+/* 折叠态：仅图标，label 移除出布局；激活项高亮块改为正圆 */
 .app-sidebar--collapsed .nav-list a {
+  width: 40px;
+  height: 40px;
+  min-height: 40px;
+  padding: 0;
+  border-radius: 999px;
   justify-content: center;
-  padding-inline: 10px;
+  align-items: center;
+  gap: 0;
+  margin-inline: auto;
+}
+
+.app-sidebar--collapsed .nav-link__label {
+  display: none;
+}
+
+.app-sidebar--collapsed .nav-unread-dot {
+  top: 2px;
+  right: 50%;
+  transform: translateX(12px);
 }
 
 .nav-list a.router-link-active {
-  background: linear-gradient(135deg, rgba(15, 118, 110, 0.88), rgba(219, 107, 44, 0.78));
+  background: #1a1a1a;
+  color: #f8fafc;
 }
 
 .app-root--student-chat .nav-list a.router-link-active {
-  background: var(--brand);
+  background: #1a1a1a;
+  color: #f8fafc;
 }
 
 .nav-list a:hover {
   transform: translateX(4px);
 }
 
-.nav-link__short {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  min-width: 44px;
-  height: 30px;
-  padding: 0 10px;
-  border-radius: 999px;
-  background: rgba(255, 255, 255, 0.12);
-  color: #fff8ed;
-  font-size: 12px;
-  font-weight: 700;
-  letter-spacing: 0.05em;
+.nav-link__icon {
+  flex: 0 0 auto;
+  width: 18px;
+  height: 18px;
 }
 
 .nav-link__label {
   white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .nav-unread-dot {
   position: absolute;
-  top: 10px;
-  right: 12px;
+  top: 8px;
+  right: 10px;
   width: 9px;
   height: 9px;
   border-radius: 999px;
@@ -306,9 +377,9 @@ textarea {
   box-shadow: 0 0 0 3px rgba(220, 38, 38, 0.14);
 }
 
+/* 侧栏底部：用户信息贴底，退出登录 icon button 与信息同行靠右 */
 .sidebar-footer {
-  display: grid;
-  gap: 12px;
+  margin-top: auto;
 }
 
 .profile-chip {
@@ -316,28 +387,49 @@ textarea {
   align-items: center;
   justify-content: space-between;
   gap: 12px;
-  padding: 14px 16px;
-  border-radius: 18px;
-  background: rgba(255, 255, 255, 0.08);
+  padding: 8px 10px 8px 14px;
+  border-radius: 999px;
+  background: transparent;
+}
+
+.profile-chip__info {
+  display: grid;
+  gap: 2px;
+  min-width: 0;
+}
+
+/* 退出登录：圆形 icon button（与侧栏收起钮同规格），靠右 */
+.sidebar-logout {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: 0 0 auto;
+  width: 34px;
+  height: 34px;
+  padding: 0;
+  border: none;
+  border-radius: 999px;
+  background: transparent;
+  color: #565656;
+  cursor: pointer;
+}
+
+.sidebar-logout:hover {
+  color: #000000;
+}
+
+.sidebar-logout svg {
+  width: 17px;
+  height: 17px;
 }
 
 .app-sidebar--collapsed .profile-chip {
   justify-content: center;
-  padding-inline: 10px;
+  padding-inline: 0;
 }
 
-.app-sidebar .ghost-button {
-  background: rgba(255, 255, 255, 0.12);
-  color: #fff8ed;
-}
-
-.sidebar-logout {
-  width: 100%;
-  white-space: nowrap;
-}
-
-.app-sidebar--collapsed .sidebar-logout {
-  padding-inline: 6px;
+.app-sidebar--collapsed .profile-chip__info span {
+  display: none;
 }
 
 .eyebrow {
@@ -362,37 +454,109 @@ textarea {
 }
 
 .student-study-page {
+  display: flex;
+  flex-direction: column;
   width: min(100%, 1180px);
   margin: 0 auto;
+  /* 内容不出框：整页锁视口高，阅读区内部滚动 */
+  height: var(--student-panel-height);
+  max-height: var(--student-panel-height);
+  overflow: hidden;
+  overscroll-behavior: contain;
 }
 
 .incentive-summary-card {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 7px;
-  padding: 11px;
-  border: 1px solid rgba(53, 112, 99, 0.18);
+  padding: 11px 8px;
+  border: 0;
   border-radius: 14px;
-  background: rgba(15, 118, 110, 0.07);
+  background: rgba(96, 116, 148, 0.1);
   color: inherit;
   text-decoration: none;
 }
 
+/* 一行三格：环上数字、环下文字 */
 .incentive-summary-card > div {
-  display: grid;
-  gap: 3px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
   min-width: 0;
 }
 
-.incentive-summary-card span {
+.incentive-summary-card span,
+.incentive-cell__label {
   color: var(--muted);
   font-size: 0.67rem;
+  line-height: normal;
+  margin: 0;
+  align-self: center;
 }
 
-.incentive-summary-card strong {
+.incentive-summary-card strong,
+.incentive-cell__num {
   color: var(--brand);
-  font-size: 0.86rem;
+  font-size: 0.8rem;
   white-space: nowrap;
+  margin: 0;
+  height: auto;
+  line-height: normal;
+}
+
+/* 数字嵌环中心：环容器 24px relative，数字绝对铺满居中 */
+.incentive-ring-wrap {
+  position: relative;
+  width: 24px;
+  height: 24px;
+  flex: 0 0 auto;
+}
+
+.incentive-ring-wrap .incentive-ring {
+  position: absolute;
+  inset: 0;
+}
+
+.incentive-ring-wrap .incentive-cell__num {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 0.56rem;
+  font-weight: 700;
+  color: var(--ink);
+}
+
+/* 环形进度条：44px 视窗，track 全环浅灰 + value 弧品牌色 */
+.incentive-ring {
+  width: 24px;
+  height: 24px;
+  flex: 0 0 auto;
+  transform: rotate(-90deg);
+}
+
+.incentive-ring__track,
+.incentive-ring__value {
+  fill: none;
+  stroke-width: 5;
+}
+
+.incentive-ring__track {
+  stroke: rgba(24, 33, 47, 0.1);
+}
+
+.incentive-ring__value {
+  stroke: var(--brand);
+  stroke-linecap: round;
+  transition: stroke-dashoffset 400ms var(--ease-out-quart);
+}
+
+.incentive-cell__num {
+  margin-top: 0;
+  line-height: normal;
+  height: auto;
 }
 
 .history-drawer-content .conversation-list {
@@ -401,7 +565,6 @@ textarea {
   padding-right: 8px;
   -webkit-overflow-scrolling: touch;
   overscroll-behavior: contain;
-  scrollbar-gutter: stable;
   touch-action: pan-y;
 }
 
@@ -418,10 +581,115 @@ textarea {
 
 .history-drawer-content {
   display: grid;
-  grid-template-rows: auto auto auto auto minmax(0, 1fr);
+  grid-template-rows: auto auto auto minmax(0, 1fr);
   gap: 16px;
   height: 100%;
-  padding: 20px 16px;
+  padding: 24px 20px;
+}
+
+/* 标题移除后关闭钮移入按钮行：spacer 把它推到最右 */
+.history-drawer-actions .history-actions-spacer {
+  flex: 1 1 auto;
+}
+
+/* 学习记录筛选 tab 栏：Material 3 底部划线式——无底槽，激活项墨色
+   文字 + 底部短划线（激活 3px 圆头 / 非激活 2px 细轨道线），整体压矮 */
+.history-tabs {
+  position: relative;
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  border-bottom: 2px solid rgba(24, 33, 47, 0.12);
+}
+
+.history-tab {
+  position: relative;
+  min-height: 30px;
+  padding: 0 10px;
+  border: 0;
+  background: transparent;
+  color: var(--muted);
+  font-size: 0.84rem;
+  font-weight: 600;
+  cursor: pointer;
+  transition: color 150ms var(--ease-out-quart);
+}
+
+.history-tab--active {
+  color: var(--ink);
+}
+
+.history-tab::after {
+  content: "";
+  position: absolute;
+  left: 50%;
+  bottom: -2px;
+  width: 32px;
+  height: 3px;
+  border-radius: 3px 3px 0 0;
+  background: var(--ink);
+  transform: translateX(-50%) scaleX(0);
+  transition: transform 240ms var(--ease-out-quart);
+}
+
+.history-tab--active::after {
+  transform: translateX(-50%) scaleX(1);
+}
+
+/* 操作/筛选按钮合排一行，竖细分隔线隔开两组 */
+.history-drawer-actions {
+  flex-wrap: nowrap;
+  align-items: center;
+}
+
+.history-drawer-actions .history-actions-divider {
+  width: 1px;
+  height: 20px;
+  background: var(--line);
+}
+
+/* 一行四钮 + 分隔线：328px 内容宽内压缩高度/内距/间距防换行 */
+.history-drawer-actions {
+  gap: 6px;
+}
+
+/* 刷新 icon button：无背景圆形叉叉钮同族（34px 圆、内嵌 18px 线性图标） */
+.history-drawer-actions .icon-btn-refresh {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: 0 0 auto;
+  width: 34px;
+  height: 34px;
+  padding: 0;
+  margin-inline: 2px;
+  border: none;
+  border-radius: 50%;
+  background: transparent;
+  color: #1a1a1a;
+  cursor: pointer;
+  transition: transform 120ms var(--ease-out-quart);
+}
+
+.history-drawer-actions .icon-btn-refresh:active {
+  transform: none;
+}
+
+.history-drawer-actions .icon-btn-refresh:focus-visible {
+  outline: 2px solid var(--brand);
+  outline-offset: 2px;
+}
+
+.history-drawer-actions .icon-btn-refresh svg {
+  display: block;
+  width: 18px;
+  height: 18px;
+}
+
+.history-drawer-actions .primary-button,
+.history-drawer-actions .ghost-button {
+  min-height: 40px;
+  border-radius: 10px;
+  padding-inline: 12px;
 }
 
 .history-drawer-header {
@@ -429,8 +697,6 @@ textarea {
   align-items: flex-start;
   justify-content: space-between;
   gap: 14px;
-  padding-bottom: 14px;
-  border-bottom: 1px solid var(--study-line);
 }
 
 .history-drawer-header > div {
@@ -493,9 +759,9 @@ textarea {
   gap: 6px;
   min-height: 180px;
   padding: 20px;
-  border: 1px dashed rgba(15, 118, 110, 0.24);
+  border: 1px dashed rgba(51, 65, 85, 0.24);
   border-radius: 12px;
-  background: rgba(15, 118, 110, 0.035);
+  background: rgba(51, 65, 85, 0.035);
 }
 
 .dashboard-stack {
@@ -563,8 +829,8 @@ textarea {
 
 .input:focus,
 .textarea:focus {
-  border-color: rgba(15, 118, 110, 0.55);
-  box-shadow: 0 0 0 3px rgba(15, 118, 110, 0.1);
+  border-color: rgba(51, 65, 85, 0.55);
+  box-shadow: 0 0 0 3px rgba(51, 65, 85, 0.1);
 }
 
 .metric-grid {
@@ -812,7 +1078,7 @@ textarea {
   align-items: center;
   justify-content: center;
   border-radius: 999px;
-  background: rgba(15, 118, 110, 0.09);
+  background: rgba(51, 65, 85, 0.09);
   color: var(--brand);
   font-size: 12px;
   font-weight: 700;
@@ -824,8 +1090,8 @@ textarea {
 }
 
 .study-stage-chip[data-complete="true"] {
-  border: 1px solid rgba(15, 118, 110, 0.2);
-  background: rgba(15, 118, 110, 0.12);
+  border: 1px solid rgba(51, 65, 85, 0.2);
+  background: rgba(51, 65, 85, 0.12);
 }
 
 .study-session-tools {
@@ -836,6 +1102,8 @@ textarea {
   gap: 8px;
   min-width: 0;
 }
+
+/* 快捷操作已收纳进右上角「更多」弹出菜单（session-menu） */
 
 .session-subject-control {
   display: grid;
@@ -893,8 +1161,8 @@ textarea {
 
 .study-tool-button:hover,
 .study-tool-button:focus-visible {
-  border-color: rgba(15, 118, 110, 0.36);
-  background: rgba(15, 118, 110, 0.06);
+  border-color: rgba(51, 65, 85, 0.36);
+  background: rgba(51, 65, 85, 0.06);
   outline: none;
 }
 
@@ -919,11 +1187,38 @@ textarea {
   background: var(--brand);
 }
 
+.study-session-settings {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  padding: 12px 14px;
+  border: 1px solid rgba(51, 65, 85, 0.16);
+  border-radius: 12px;
+  background: rgba(51, 65, 85, 0.045);
+}
+
+.study-setting-field > span {
+  color: var(--muted);
+  font-size: 13px;
+}
+
+.study-setting-field {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex: 1 1 260px;
+}
+
+.study-setting-field .chat-role-select {
+  flex: 1 1 auto;
+  min-width: 180px;
+}
+
 .student-notice {
   min-width: 0;
-  border: 1px solid rgba(15, 118, 110, 0.14);
+  border: 1px solid rgba(51, 65, 85, 0.14);
   border-radius: 10px;
-  background: rgba(15, 118, 110, 0.035);
+  background: rgba(51, 65, 85, 0.035);
 }
 
 .student-notice summary,
@@ -991,11 +1286,12 @@ textarea {
   padding-right: 8px;
   -webkit-overflow-scrolling: touch;
   overscroll-behavior: contain;
-  scrollbar-gutter: stable;
   touch-action: pan-y pan-x pinch-zoom;
 }
 
 .chat-empty-state {
+  position: relative;
+  z-index: 1;
   display: grid;
   align-content: center;
   justify-items: start;
@@ -1004,6 +1300,58 @@ textarea {
   min-height: 100%;
   margin: auto;
   padding: clamp(20px, 5vh, 48px) 0;
+}
+
+/* 空会话背景：像素世界地图（小像素 + 边缘碎块扩散感）。
+   地图为 data-URI SVG：矩形像素块拼出世界轮廓，陆块核心 6-8px 实块、
+   边缘散布 3-4px 碎块；fixed 锚定屏幕底部（bottom:0、高 46vh），
+   地图条带贴容器底，整体向左漂移 120s 一屏，自下而上渐隐。
+   纯灰阶低对比（opacity .11 ≈ 11% 黑）、pointer-events:none，
+   只出现在无任何消息的新会话 */
+/* 空会话背景：像素世界地图。
+   地图来源：dotted-map 库（MIT）生成的真实世界点阵图（含真实大陆轮廓），
+   存为静态资产 worldmap-dots.png（1520x768，显示 760x384）。
+   fixed 锚定屏幕底部（bottom:0、高 46vh），条带贴容器底，向左漂移
+   160s 一屏（位移 = 图宽 760px，无缝循环），自下而上渐隐。
+   纯灰阶低对比（opacity .12）、pointer-events:none，
+   只出现在无任何消息的新会话 */
+.chat-empty-state::before {
+  content: "";
+  position: fixed;
+  /* 左缘对齐侧边栏右缘（随展开/收起变化），地图不钻到侧栏底下，
+     左渐隐带才能在内容区可见 */
+  left: var(--shell-sidebar-width, 0px);
+  right: 0;
+  bottom: 10px;
+  height: 42vh;
+  z-index: 0;
+  overflow: hidden;
+  pointer-events: none;
+  background-image: url("./assets/worldmap-dots.png");
+  background-size: 760px 384px;
+  background-repeat: repeat-x;
+  background-position: 0 100%;
+  -webkit-mask-image: linear-gradient(to top, #000 55%, transparent 100%), linear-gradient(to right, transparent 0, #000 9%, #000 91%, transparent 100%);
+  -webkit-mask-composite: source-in;
+  mask-image: linear-gradient(to top, #000 55%, transparent 100%), linear-gradient(to right, transparent 0, #000 9%, #000 91%, transparent 100%);
+  mask-composite: intersect;
+  animation: pixel-worldmap-drift 160s linear infinite;
+  opacity: 0.12;
+}
+
+@keyframes pixel-worldmap-drift {
+  from {
+    background-position-x: 0;
+  }
+  to {
+    background-position-x: -760px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .chat-empty-state::before {
+    animation: none;
+  }
 }
 
 .chat-empty-copy {
@@ -1033,37 +1381,7 @@ textarea {
   text-wrap: pretty;
 }
 
-.starter-prompts {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 10px;
-}
-
-.starter-prompt {
-  min-height: 44px;
-  max-width: min(100%, 360px);
-  padding: 10px 14px;
-  border: 1px solid rgba(15, 118, 110, 0.24);
-  border-radius: 12px;
-  background: transparent;
-  color: var(--ink);
-  font-weight: 650;
-  line-height: 1.45;
-  text-align: left;
-  cursor: pointer;
-  transition: background 180ms var(--ease-out-quart), border-color 180ms var(--ease-out-quart);
-}
-
-.starter-prompt:hover,
-.starter-prompt:focus-visible {
-  border-color: rgba(15, 118, 110, 0.55);
-  background: rgba(15, 118, 110, 0.06);
-  outline: none;
-}
-
-.starter-prompt:focus-visible {
-  box-shadow: var(--focus-ring);
-}
+/* 起步示例已移除：空态只保留一句标题，引导靠输入框占位文案 */
 
 .message-row {
   flex: 0 0 auto;
@@ -1097,26 +1415,15 @@ textarea {
 
 .history-drawer-content .conversation-list,
 .chat-stream {
-  scrollbar-color: rgba(15, 118, 110, 0.58) rgba(24, 33, 47, 0.08);
-  scrollbar-width: thin;
+  scrollbar-color: transparent transparent;
+  scrollbar-width: none;
 }
 
 .history-drawer-content .conversation-list::-webkit-scrollbar,
 .chat-stream::-webkit-scrollbar {
-  width: 10px;
-}
-
-.history-drawer-content .conversation-list::-webkit-scrollbar-track,
-.chat-stream::-webkit-scrollbar-track {
-  border-radius: 999px;
-  background: rgba(24, 33, 47, 0.08);
-}
-
-.history-drawer-content .conversation-list::-webkit-scrollbar-thumb,
-.chat-stream::-webkit-scrollbar-thumb {
-  border: 2px solid rgba(255, 252, 246, 0.92);
-  border-radius: 999px;
-  background: rgba(15, 118, 110, 0.58);
+  display: none;
+  width: 0;
+  height: 0;
 }
 
 .chat-stream .message-row:first-child {
@@ -1125,8 +1432,8 @@ textarea {
 
 .bubble.user {
   align-self: flex-end;
-  background: var(--brand);
-  color: #fff;
+  background: #1a1a1a;
+  color: #ffffff;
 }
 
 .bubble.assistant {
@@ -1135,36 +1442,127 @@ textarea {
   border: 1px solid var(--study-line);
 }
 
+/* 用户消息发送动画：从输入框位置（下方）缓慢滑升入列；
+   AI 回复纯淡入（文字随气泡内容逐字出现，气泡以淡入进场） */
+.msg-appear-enter-active {
+  transition: transform 0.9s cubic-bezier(0.22, 1, 0.36, 1), opacity 0.55s ease-out;
+}
+
+.msg-appear-enter-from {
+  opacity: 0;
+}
+
+.message-row.user .msg-appear-enter-from,
+.bubble.user.msg-appear-enter-from {
+  transform: translateY(120px);
+}
+
+.message-row.assistant .msg-appear-enter-from,
+.bubble.assistant.msg-appear-enter-from {
+  transform: none;
+}
+
+/* AI 消息整体淡入一次：气泡出现时 0.6s 淡入，之后的流式追加不再重播
+   （animation 挂在 bubble 上而非内容子块，子块追加不会重启动画） */
+.message-row.assistant .bubble.assistant {
+  animation: assistant-fade-in 0.6s ease-out both;
+}
+
+@keyframes assistant-fade-in {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+/* AI 准备回复中的加载动画：三点呼吸，灰阶 */
+/* AI 准备回复中的加载动画：3×3 像素方阵整体斜 45° 立起（菱形轮廓），
+   九个点按行从上往下逐行闪动（灰阶，与像素视觉语言一致） */
+.assistant-loading {
+  display: inline-grid;
+  grid-template-columns: repeat(3, 5px);
+  grid-auto-rows: 5px;
+  gap: 3px;
+  padding: 6px;
+  margin: 4px 0;
+  transform: rotate(45deg);
+}
+
+.assistant-loading__dot {
+  width: 5px;
+  height: 5px;
+  border-radius: 1px;
+  background: #8a8a8a;
+  animation: assistant-loading-row 1.35s ease-in-out infinite;
+}
+
+/* 九点分三行：1-3 / 4-6 / 7-9，行间错相 0.18s，从上往下扫 */
+.assistant-loading__dot:nth-child(-n + 3) {
+  animation-delay: 0s;
+}
+
+.assistant-loading__dot:nth-child(n + 4):nth-child(-n + 6) {
+  animation-delay: 0.18s;
+}
+
+.assistant-loading__dot:nth-child(n + 7) {
+  animation-delay: 0.36s;
+}
+
+@keyframes assistant-loading-row {
+  0%,
+  100% {
+    opacity: 0.25;
+  }
+  30% {
+    opacity: 1;
+  }
+}
+
 .suggested-replies {
   display: flex;
-  flex-wrap: wrap;
-  gap: 8px;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 2px;
   max-width: 100%;
 }
 
 .suggested-reply-chip {
-  min-height: 44px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  min-height: 40px;
   max-width: 100%;
-  padding: 9px 13px;
-  border: 1px solid rgba(15, 118, 110, 0.34);
-  border-radius: 12px;
-  background: rgba(15, 118, 110, 0.055);
-  color: #0f766e;
+  padding: 8px 12px;
+  border: none;
+  border-radius: 10px;
+  background: transparent;
+  color: #1a1a1a;
   font: inherit;
-  font-size: 13px;
-  font-weight: 700;
+  font-size: 13.5px;
+  font-weight: 500;
   line-height: 1.35;
   text-align: left;
   overflow-wrap: anywhere;
   cursor: pointer;
 }
 
-.suggested-reply-chip:hover,
+.suggested-reply-chip__icon {
+  flex: 0 0 auto;
+  color: #565656;
+}
+
+.suggested-reply-chip__text {
+  min-width: 0;
+}
+
+.suggested-reply-chip:hover:not(:disabled),
 .suggested-reply-chip:focus-visible {
-  border-color: rgba(15, 118, 110, 0.78);
-  background: rgba(15, 118, 110, 0.1);
+  background: rgba(0, 0, 0, 0.05);
   outline: none;
-  box-shadow: var(--focus-ring);
 }
 
 .suggested-reply-chip:disabled {
@@ -1180,6 +1578,16 @@ textarea {
 
 .bubble.user .bubble-role {
   color: rgba(255, 255, 255, 0.78);
+}
+
+/* 学生端：气泡文案不用角色前缀（学生/导师） */
+.student-study-page .bubble-role {
+  display: none;
+}
+
+.student-study-page .bubble.user {
+  background: #1a1a1a;
+  color: #ffffff;
 }
 
 .message-body {
@@ -1291,7 +1699,7 @@ textarea {
 }
 
 .message-body th {
-  background: rgba(15, 118, 110, 0.1);
+  background: rgba(51, 65, 85, 0.1);
   color: var(--ink);
   font-weight: 700;
 }
@@ -1308,9 +1716,9 @@ textarea {
 .message-body blockquote {
   margin-inline: 0;
   padding: 12px 14px;
-  border: 1px solid rgba(15, 118, 110, 0.2);
+  border: 1px solid rgba(51, 65, 85, 0.2);
   border-radius: 10px;
-  background: rgba(15, 118, 110, 0.045);
+  background: rgba(51, 65, 85, 0.045);
   color: var(--muted);
 }
 
@@ -1416,12 +1824,266 @@ textarea {
   gap: 14px;
 }
 
-.chat-controls {
+/* ============================================================
+   输入区（照 Servant AI 原版抄）：单个常驻胶囊 shell，
+   绝对定位——空会话垂直居中 + 窄（580px），有消息沉底 + 宽（680px），
+   聚焦时变宽变胖（radius 28→24、textarea 基线 44→66px）。
+   位置/宽度/圆角均走 spring-soft 缓动，切换是连续滑动。
+   ============================================================ */
+.chat-composer {
+  position: relative;
+  flex: 0 0 auto;
+  min-height: 0;
+}
+
+.student-study-page .chat-composer {
+  position: absolute;
+  left: 50%;
+  bottom: 26px;
+  transform: translateX(-50%);
+  width: min(680px, calc(100% - 48px));
+  max-width: calc(100% - 48px);
+  padding: 0 4px;
+  z-index: 5;
+  transition:
+    bottom 0.5s cubic-bezier(0.22, 1.3, 0.5, 1),
+    width 0.5s cubic-bezier(0.22, 1.3, 0.5, 1);
+}
+
+/* 输入框悬浮在流上方。不加任何衬底/雾层（白色矩形衬底会在输入框
+   附近显出方形边界），消息直接从输入框下方滑过，由安全空间保证
+   滚到底时不被遮挡；交互由 .composer-pill 承接 */
+.student-study-page .chat-composer {
+  pointer-events: none;
+}
+
+/* 输入壳本体恢复交互（容器只让出空白区域给流内容点击/滚动） */
+.student-study-page .chat-composer .composer-pill {
+  pointer-events: auto;
+}
+
+/* 页底信息行：永远贴在页面底部（chat-panel 相对定位锚点），
+   不被绝对定位的 composer 遮挡 */
+.student-study-page .chat-panel {
+  position: relative;
+}
+
+.student-study-page .study-bottom-meta {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  z-index: 1;
+  justify-content: center;
+  padding-block: 3px;
+  border-top: none;
+  background: transparent;
+  /* 输入框悬浮已抬到 bottom:26px，信息行不再被盖；仍保持最低层 */
+  pointer-events: none;
+}
+
+.student-study-page .chat-composer--centered {
+  bottom: calc(50% - 28px);
+  width: min(580px, calc(100% - 48px));
+}
+
+.student-study-page .chat-composer--centered.chat-composer--focused {
+  width: min(720px, calc(100% - 48px));
+}
+
+.student-study-page .chat-composer:not(.chat-composer--centered).chat-composer--focused {
+  width: min(800px, calc(100% - 48px));
+}
+
+/* 空会话时阅读区让出高度（输入框居中不被挤） */
+.student-study-page .chat-reading-area:has(+ .chat-composer--centered) {
+  flex-grow: 0.0001;
+}
+
+/* 胶囊输入壳 */
+.composer-pill {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  width: 100%;
+}
+
+.input-shell {
+  display: flex;
+  align-items: flex-end;
+  gap: 4px;
+  width: 100%;
+  padding: 6px;
+  border: 1px solid rgba(255, 255, 255, 0.6);
+  border-radius: 28px;
+  /* 云母（mica）质感：半透明白 + 背景模糊 + 顶部高光 + 柔和投影，
+     滚到输入框后面的消息会透出淡淡轮廓 */
+  background: rgba(255, 255, 255, 0.72);
+  -webkit-backdrop-filter: blur(20px) saturate(1.1);
+  backdrop-filter: blur(20px) saturate(1.1);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.85),
+    inset 0 0 0 1px rgba(255, 255, 255, 0.28),
+    0 4px 18px rgba(0, 0, 0, 0.08);
+  transition:
+    border-radius 0.3s cubic-bezier(0.22, 1.3, 0.5, 1),
+    box-shadow 0.2s,
+    padding 0.3s cubic-bezier(0.22, 1.3, 0.5, 1);
+}
+
+.input-shell:focus-within {
+  border-color: #8a8a8a;
+  box-shadow:
+    inset 0 0 0 1px #8a8a8a,
+    inset 0 1px 0 rgba(255, 255, 255, 0.9),
+    0 6px 22px rgba(0, 0, 0, 0.1);
+}
+
+.chat-composer--focused .input-shell {
+  border-radius: 24px;
+  padding: 10px 6px;
+}
+
+/* 左侧 + 按钮 */
+.input-plus {
   display: grid;
-  gap: 12px;
+  place-items: center;
+  flex: 0 0 auto;
+  width: 44px;
+  height: 44px;
+  padding: 0;
+  border: none;
+  border-radius: 50%;
+  background: transparent;
+  color: #565656;
+  cursor: pointer;
+  transition: background-color 0.2s, color 0.2s, width 0.2s cubic-bezier(0.22, 1.3, 0.5, 1), border-radius 0.2s cubic-bezier(0.22, 1.3, 0.5, 1);
+}
+
+.input-plus:hover:not(:disabled),
+.input-plus:focus-visible {
+  background: rgba(0, 0, 0, 0.08);
+  color: #1a1a1a;
+  outline: none;
+}
+
+/* textarea 容器 */
+.input-body {
+  display: flex;
+  align-items: flex-end;
+  flex: 1 1 auto;
   min-width: 0;
-  padding-top: 14px;
-  border-top: 1px solid var(--study-line);
+}
+
+.chat-composer .chat-message-input--vant {
+  display: block;
+  width: 100%;
+  height: 44px;
+  min-height: 44px !important;
+  max-height: 180px;
+  padding: 11px 8px;
+  border: none;
+  border-radius: 0;
+  background: transparent;
+  color: var(--ink);
+  font-size: 16px;
+  line-height: 22px;
+  box-shadow: none;
+  resize: none;
+  box-sizing: border-box;
+  overflow-y: auto;
+  transition: height 0.3s cubic-bezier(0.22, 1.3, 0.5, 1);
+}
+
+.chat-composer .chat-message-input--vant:focus {
+  border: none;
+  box-shadow: none;
+  outline: none;
+}
+
+.chat-composer .chat-message-input--vant::placeholder {
+  color: #8a8a8a;
+}
+
+/* shell 内文字型开关（公式编辑 / 模型 / 深度推理） */
+.reason-toggle {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: 0 0 auto;
+  height: 44px;
+  padding: 0 12px;
+  border: none;
+  border-radius: 22px;
+  background: transparent;
+  color: #565656;
+  font-size: 13px;
+  font-weight: 500;
+  line-height: 1;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background-color 0.2s, color 0.2s, filter 0.2s;
+}
+
+.reason-toggle svg {
+  flex: 0 0 auto;
+}
+
+.reason-toggle:hover:not(:disabled),
+.reason-toggle:focus-visible {
+  color: #1a1a1a;
+  background: rgba(0, 0, 0, 0.06);
+  outline: none;
+}
+
+.reason-toggle--active {
+  color: #1a1a1a;
+  background: #e3e3e3;
+}
+
+.reason-toggle--problem {
+  color: #b42318;
+}
+
+.reason-toggle__text {
+  max-width: 120px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* 发送按钮：圆形实底上箭头 */
+.hero-send {
+  display: grid;
+  place-items: center;
+  flex: 0 0 auto;
+  width: 44px;
+  height: 44px;
+  padding: 0;
+  border: none;
+  border-radius: 50%;
+  background: #1a1a1a;
+  color: #ffffff;
+  cursor: pointer;
+  transition: background-color 0.2s, box-shadow 0.2s, width 0.2s cubic-bezier(0.22, 1.3, 0.5, 1), border-radius 0.2s cubic-bezier(0.22, 1.3, 0.5, 1);
+}
+
+.hero-send:hover:not(:disabled) {
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.18);
+}
+
+.hero-send:disabled {
+  background: #e3e3e3;
+  color: #8a8a8a;
+  cursor: not-allowed;
+  box-shadow: none;
+}
+
+.hero-send--stop {
+  background: #b42318;
+}
+
+.chat-composer .formula-editor-actions {
+  display: none;
 }
 
 .chat-role-option {
@@ -1444,46 +2106,19 @@ textarea {
 }
 
 .chat-message-input,
-.chat-message-input .el-textarea__inner {
+.chat-message-input--vant {
   width: 100%;
   min-width: 0;
 }
 
-.chat-controls .chat-message-input .el-textarea__inner {
-  height: 84px;
-  min-height: 84px !important;
-  padding: 13px 14px;
-  border: 1px solid rgba(24, 33, 47, 0.14);
-  border-radius: 12px;
-  background: #fff;
-  color: var(--ink);
-  font-size: 16px;
-  line-height: 1.55;
-  box-shadow: none;
-  transition: border-color 180ms var(--ease-out-quart), box-shadow 180ms var(--ease-out-quart);
-}
-
-.chat-controls .chat-message-input .el-textarea__inner:focus {
-  border-color: rgba(15, 118, 110, 0.62);
-  box-shadow: var(--focus-ring);
-}
-
-.chat-controls .chat-message-input .el-textarea__inner::placeholder {
-  color: #536579;
-}
-
 .composer-attachment-preview {
+  position: relative;
+  z-index: 1;
   display: flex;
   align-items: center;
   gap: 4px;
 }
 
-.chat-composer-footer .composer-attachment-preview .composer-image-thumbnail {
-  display: grid;
-  place-items: center;
-  width: 44px;
-  padding: 3px;
-}
 
 .composer-image-thumbnail img {
   display: block;
@@ -1499,40 +2134,6 @@ textarea {
   font-weight: 700;
 }
 
-.chat-composer-footer,
-.chat-secondary-actions,
-.chat-primary-actions {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-}
-
-.chat-composer-footer {
-  justify-content: space-between;
-  min-width: 0;
-}
-
-.chat-secondary-actions,
-.chat-primary-actions {
-  flex-wrap: wrap;
-}
-
-.composer-helper {
-  color: var(--muted);
-  font-size: 13px;
-}
-
-.attachment-trigger,
-.send-question-button,
-.chat-primary-actions .ghost-button {
-  min-height: 44px;
-}
-
-.send-question-button {
-  min-width: 118px;
-  border-radius: 10px;
-  background: var(--brand);
-}
 
 .sr-only {
   position: absolute !important;
@@ -1583,8 +2184,8 @@ textarea {
 }
 
 .detail-chip--success {
-  border-color: rgba(69, 140, 92, 0.35);
-  background: rgba(215, 239, 220, 0.72);
+  border-color: rgba(255, 255, 255, 0.16);
+  background: rgba(52, 68, 60, 0.96);
 }
 
 .knowledge-meta-grid {
@@ -1605,8 +2206,8 @@ textarea {
 .selection-toolbar {
   padding: 16px 18px;
   border-radius: 22px;
-  border: 1px dashed rgba(15, 118, 110, 0.28);
-  background: rgba(15, 118, 110, 0.05);
+  border: 1px dashed rgba(51, 65, 85, 0.28);
+  background: rgba(51, 65, 85, 0.05);
 }
 
 .batch-edit-grid {
@@ -1719,22 +2320,32 @@ textarea {
   width: min(1280px, 100%);
   margin: 0 auto;
   padding: clamp(24px, 5vw, 56px);
+  background: #f2f2f2;
 }
 
 .login-hero,
 .login-card {
   padding: clamp(28px, 4vw, 40px);
-  border-radius: 32px;
-  border: 1px solid var(--line);
-  box-shadow: var(--shadow);
+  border-radius: 28px;
+  border: 0;
+  box-shadow: 0 16px 40px rgba(24, 33, 47, 0.1);
 }
 
 .login-hero {
   display: grid;
   align-content: center;
   gap: 18px;
-  background: rgba(19, 33, 45, 0.92);
-  color: #fff8ed;
+  background: #20242b;
+  color: #ffffff;
+}
+
+.login-hero > p {
+  margin: 0;
+  color: rgba(255, 255, 255, 0.72);
+}
+
+.login-hero .feature-list {
+  color: rgba(255, 255, 255, 0.78);
 }
 
 .login-card {
@@ -1743,7 +2354,7 @@ textarea {
   gap: 20px;
   width: min(100%, 500px);
   justify-self: end;
-  background: rgba(255, 249, 238, 0.92);
+  background: #ffffff;
 }
 
 .login-card-head {
@@ -1776,9 +2387,9 @@ textarea {
 }
 
 .secondary-button {
-  border: 1px solid rgba(15, 118, 110, 0.24);
+  border: 1px solid rgba(51, 65, 85, 0.24);
   border-radius: 999px;
-  background: rgba(15, 118, 110, 0.08);
+  background: rgba(51, 65, 85, 0.08);
   color: var(--ink);
   font-weight: 800;
   cursor: pointer;
@@ -1788,14 +2399,14 @@ textarea {
   margin: 0;
   padding: 12px 14px;
   border-radius: 16px;
-  background: rgba(15, 118, 110, 0.08);
+  background: rgba(51, 65, 85, 0.08);
   color: var(--ink);
   line-height: 1.6;
 }
 
 .login-note--hero {
-  background: rgba(255, 255, 255, 0.12);
-  color: #fff8ed;
+  background: rgba(255, 255, 255, 0.1);
+  color: rgba(255, 255, 255, 0.85);
 }
 
 .feature-list {
@@ -1868,14 +2479,14 @@ textarea {
 .detail-chip {
   padding: 6px 10px;
   border-radius: 999px;
-  background: rgba(15, 118, 110, 0.08);
-  color: var(--ink);
+  background: rgba(52, 58, 68, 0.92);
+  color: #ffffff;
   font-size: 13px;
 }
 
 .detail-chip--muted {
-  background: rgba(71, 85, 105, 0.1);
-  color: var(--muted);
+  background: rgba(52, 58, 68, 0.55);
+  color: rgba(255, 255, 255, 0.82);
 }
 
 .panel-subcopy {
@@ -2257,7 +2868,7 @@ textarea {
   align-items: center;
   padding: 2px 8px;
   border-radius: 999px;
-  background: rgba(15, 118, 110, 0.12);
+  background: rgba(51, 65, 85, 0.12);
   color: var(--brand);
   font-size: 12px;
   font-weight: 600;
@@ -2285,7 +2896,7 @@ textarea {
   box-sizing: border-box;
   border-radius: 12px;
   border: 1px solid var(--line);
-  background: #0f172a;
+  background: #1a1a1a;
   overflow: hidden;
   min-height: 180px;
 }
@@ -2327,7 +2938,7 @@ textarea {
 
 .image-cropper__mask-window {
   position: absolute;
-  box-shadow: 0 0 0 9999px rgba(15, 23, 42, 0.56);
+  box-shadow: 0 0 0 9999px rgba(0, 0, 0, 0.56);
   border-radius: 2px;
 }
 
@@ -2336,7 +2947,7 @@ textarea {
   box-sizing: border-box;
   border: 2px solid #ffffff;
   border-radius: 2px;
-  box-shadow: 0 0 0 1px rgba(15, 118, 110, 0.95), inset 0 0 0 1px rgba(15, 23, 42, 0.25);
+  box-shadow: 0 0 0 1px rgba(51, 65, 85, 0.95), inset 0 0 0 1px rgba(0, 0, 0, 0.25);
   cursor: move;
   touch-action: none;
 }
@@ -2398,7 +3009,7 @@ textarea {
   border: 2px solid #ffffff;
   border-radius: 999px;
   background: var(--brand);
-  box-shadow: 0 1px 4px rgba(15, 23, 42, 0.45);
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.45);
   content: "";
   transition: transform 120ms ease, background-color 120ms ease;
 }
@@ -2543,7 +3154,7 @@ textarea {
   :root {
     --shell-page-gap: 16px;
     --sidebar-expanded-width: 224px;
-    --sidebar-collapsed-width: 76px;
+    --sidebar-collapsed-width: 64px;
   }
 
   .app-root,
@@ -2684,14 +3295,13 @@ textarea {
     margin-bottom: 4px;
   }
 
-  .chat-controls {
+  .chat-composer {
     gap: 8px;
     padding-top: 8px;
   }
 
-  .chat-controls .chat-message-input .el-textarea__inner {
-    height: 56px;
-    min-height: 56px !important;
+  .chat-composer .chat-message-input--vant {
+    max-height: 72px;
   }
 
   .chat-empty-state {
@@ -2705,11 +3315,6 @@ textarea {
   .chat-empty-copy h2 {
     font-size: 22px;
   }
-
-  .starter-prompt {
-    min-height: 40px;
-    padding-block: 7px;
-  }
 }
 
 @media (max-width: 640px) {
@@ -2717,11 +3322,12 @@ textarea {
     --shell-page-gap: 12px;
     --shell-main-block-padding: 24px;
     --sidebar-expanded-width: 188px;
-    --sidebar-collapsed-width: 68px;
+    --sidebar-collapsed-width: 64px;
   }
 
   .app-root--shell .app-main {
-    padding: 12px 12px 12px calc(var(--shell-sidebar-width) + var(--shell-page-gap));
+    padding: 10px 12px 12px;
+    margin-left: calc(var(--shell-sidebar-width) + 4px);
   }
 
   .login-page {
@@ -2779,21 +3385,9 @@ textarea {
     max-width: 92%;
   }
 
-  .chat-primary-actions {
-    justify-content: flex-end;
-  }
 
   .chat-empty-copy h2 {
     font-size: 24px;
-  }
-
-  .starter-prompts {
-    display: grid;
-    width: 100%;
-  }
-
-  .starter-prompt {
-    max-width: none;
   }
 
   .resolve-dialog__actions {
@@ -2833,34 +3427,18 @@ textarea {
 
 /* Explicit navigation for tablet users without a browser back gesture. */
 .toolbox-heading { display: flex; align-items: center; flex-wrap: wrap; gap: 12px; min-width: 0; }
-.toolbox-link { box-sizing: border-box; display: inline-flex; align-items: center; justify-content: center; min-height: 44px; padding: 8px 14px; border: 1px solid #cbd5e1; border-radius: 6px; background: #fff; color: #172033; font-size: 14px; font-weight: 600; line-height: 1.5; text-decoration: none; white-space: nowrap; flex-shrink: 0; }
-.toolbox-link:hover { background: #f1f5f9; }
-.toolbox-link:focus-visible { outline: 2px solid #0f766e; outline-offset: 3px; }
+.toolbox-link { box-sizing: border-box; display: inline-flex; align-items: center; justify-content: center; min-height: 44px; padding: 8px 14px; border: none; border-radius: 999px; background: #fff; color: #172033; font-size: 14px; font-weight: 600; line-height: 1.5; text-decoration: none; white-space: nowrap; flex-shrink: 0; }
+.toolbox-link:hover { background: #f2f2f2; }
+.toolbox-link:focus-visible { outline: 2px solid #3d3d3d; outline-offset: 3px; }
 
-.app-sidebar .toolbox-link { width: 100%; border-color: #617287; background: #243447; color: #fff8ed; }
-.app-sidebar .toolbox-link:hover { background: #34475c; }
+.app-sidebar .toolbox-link { width: 100%; background: #262626; color: #e3e3e3; }
+.app-sidebar .toolbox-link:hover { background: #3d3d3d; }
 .app-sidebar--collapsed .toolbox-link { display: flex; flex-direction: column; padding: 8px 2px; }
 .login-hero > .toolbox-link { margin-bottom: 16px; }
-.deep-reasoning-control {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  min-height: 44px;
-  flex-wrap: wrap;
-  cursor: pointer;
-}
-.deep-reasoning-control input {
-  width: 18px;
-  height: 18px;
-  accent-color: var(--primary, #0f766e);
-}
-.deep-reasoning-control .composer-helper { display: inline; }
-.deep-reasoning-control .reasoning-default {
-  display: block;
-  color: var(--muted);
-  font-size: 0.75rem;
-  white-space: normal;
-}
+
+
+
+
 .reasoning-progress {
   margin: 8px 0 12px;
   color: var(--muted, #617287);
@@ -2885,6 +3463,42 @@ textarea {
 .chat-image-preview { overflow: auto; max-height: 65vh; margin-top: 12px; }
 .chat-image-preview img { display: block; height: auto; }
 
+/* 居中轻提示（删除/归档等操作反馈）：黑底白字。
+   vant 打包 CSS 里 .van-popup 白底规则排在 .van-toast 之后同优先级，
+   会把 toast 默认黑底盖成白底（白底白字不可读），此处显式压回。 */
+.van-toast {
+  background: rgba(28, 32, 39, 0.95);
+  color: #ffffff;
+}
+
+/* 我的成长页：透明卡片语言（徽章/表扬行/指标块），与学习记录抽屉一致 */
+/* 意见反馈页：panel 去框线、记录行透明化（与我的成长页同语言） */
+.student-feedback-page .panel { border: 0; }
+
+.student-feedback-page .table-row {
+  border: 0;
+  background: transparent;
+  padding: 14px 16px;
+  border-radius: 14px;
+}
+
+.student-feedback-page .table-row strong { color: var(--ink); }
+
+.growth-page .table-row {
+  border: 0;
+  background: transparent;
+  padding: 14px 16px;
+  border-radius: 14px;
+}
+
+.growth-page .table-row strong { color: var(--ink); }
+
+.growth-page .metric-tile {
+  border: 0;
+  background: rgba(96, 116, 148, 0.1);
+  border-radius: 14px;
+}
+
 /* Long notices stay readable without displacing the chat composer. */
 .student-notice__contents,
 .notification-body {
@@ -2896,6 +3510,33 @@ textarea {
 .student-notice__contents { padding: 0 16px 16px; }
 .student-notice__contents .notification-body { max-height: none; overflow: visible; }
 .notification-article + .notification-article { border-top: 1px solid #ddd; margin-top: 16px; }
+
+/* 学校通知抽屉内条目：透明无边框卡片，靠间距分组（对齐学习记录抽屉语言） */
+.notices-popup .notification-article {
+  padding: 14px 16px;
+  border: 0;
+  border-radius: 14px;
+  background: transparent;
+}
+
+.notices-popup .notification-article + .notification-article {
+  border-top: 0;
+  margin-top: 0;
+}
+
+.notices-popup .notification-article h3 {
+  margin: 0 0 8px;
+  font-size: 0.95rem;
+  line-height: 1.45;
+}
+
+.notices-popup .notification-article .notification-body {
+  max-height: none;
+  overflow: visible;
+  color: var(--ink);
+  font-size: 0.86rem;
+  line-height: 1.6;
+}
 .notification-preview { min-width: 0; }
 
 /* Keep the conversation inside the visible viewport, including older Android WebViews. */
@@ -2915,36 +3556,157 @@ html[data-android-viewport="true"][data-compact-viewport="true"] {
   min-height: 0;
 }
 .app-root--student-chat .app-main--student-chat {
-  --student-panel-height: var(--app-viewport-height);
-  padding: 0 0 0 var(--shell-sidebar-width);
-  background: var(--study-surface);
+  /* 面板高 = 视口 − 42px（margin 8×2 + 边框 1×2 + app-main 上下 padding 10+14），
+     白色填满框内；不足会被边框裁掉。
+     顶部 padding 为 0：面板顶 = app-main 顶，标题栏 progressive blur
+     从视口顶开始，不露面板上方白边（下方 padding 保留作底部呼吸位） */
+  --student-panel-height: calc(var(--app-viewport-height) - 42px);
+  padding: 0 14px 14px;
+  background: #ffffff;
 }
 .student-study-page .chat-panel {
-  height: var(--student-panel-height);
-  max-height: var(--student-panel-height);
+  height: 100%;
+  max-height: 100%;
   min-height: 0;
   gap: 6px;
   /* Keep a plain calc fallback for WebViews without CSS max()/env(). */
-  padding: 8px 20px calc(10px + var(--student-system-bar-clearance, 0px));
+  padding: 0 44px calc(10px + var(--student-system-bar-clearance, 0px));
   padding-bottom: max(calc(10px + var(--student-system-bar-clearance, 0px)), env(safe-area-inset-bottom, 0px));
+  /* 单层框：白底在 app-main 上，面板即内容容器；标题栏悬浮，流铺满面板。
+     空会话时面板底透明，让出 app-main 白底给像素世界地图（地图在 ::before/::after
+     上以 z-index:-1 定位在 app-main 白底之上、composer 之下） */
+  border: none;
   border-radius: 0;
   box-shadow: none;
+  background: transparent;
+}
+
+/* 有消息/材料后地图随空态一起消失，面板恢复白底（滚动内容需要不透明白底） */
+.student-study-page .chat-panel:has(.message-row),
+.student-study-page .chat-panel:has(.campus-material),
+.student-study-page .chat-panel:has(.chat-composer:not(.chat-composer--centered)) {
+  background: #ffffff;
+}
+.student-study-page .chat-reading-area {
+  /* 面板高全部给流（标题栏已悬浮），顶部 pad 让首条消息不被标题栏压住 */
+  padding-top: 8px;
 }
 .student-study-page .study-session-header {
-  flex: 0 0 auto;
+  /* 头部完全悬浮：不占文档流，聊天流从面板顶部铺到面板底部，
+     消息延伸进标题栏下方。背景完全透明，模糊由 ::before/::after
+     两层 progressive blur 实现（照参考实现 workspace/playground/index.html
+     的 chat-header v14 方案：大模糊盖顶部 + 小模糊盖底部，底部归零无硬边） */
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  z-index: 4;
   flex-direction: row;
   align-items: center;
   gap: 8px;
-  padding: 0;
+  padding-block: 10px 14px;
+  padding-inline: 4px;
   border: 0;
+  background: transparent;
+  pointer-events: none;
 }
-.student-study-page .study-session-title-row h1 { font-size: 18px; }
+
+/* progressive blur 层 1：大模糊（16px）盖顶部，70% 处归零。
+   header 定位在面板内，面板上方还有 app-main 的 11px padding 白边——
+   旧白渐变把它盖住，透明化后露成「顶部白条」。模糊层用负 top 外扩
+   盖住这段白边（含面板 1px 边框），高度等量补回 */
+.student-study-page .study-session-header::before {
+  content: "";
+  position: absolute;
+  top: -11px;
+  right: 0;
+  bottom: 0;
+  left: 0;
+  z-index: -1;
+  pointer-events: none;
+  -webkit-backdrop-filter: blur(16px) saturate(1.2);
+  backdrop-filter: blur(16px) saturate(1.2);
+  -webkit-mask-image: linear-gradient(to bottom, #000 0%, #000 30%, transparent 70%);
+  mask-image: linear-gradient(to bottom, #000 0%, #000 30%, transparent 70%);
+}
+
+/* progressive blur 层 2：小模糊（4px）盖中下部，30% 淡入、100% 归零——
+   两层在底部均渐零，无硬边。top 外扩同层 1 */
+.student-study-page .study-session-header::after {
+  content: "";
+  position: absolute;
+  top: -11px;
+  right: 0;
+  bottom: 0;
+  left: 0;
+  z-index: -1;
+  pointer-events: none;
+  -webkit-backdrop-filter: blur(4px) saturate(1.1);
+  backdrop-filter: blur(4px) saturate(1.1);
+  -webkit-mask-image: linear-gradient(to bottom, transparent 30%, #000 60%, transparent 100%);
+  mask-image: linear-gradient(to bottom, transparent 30%, #000 60%, transparent 100%);
+}
+
+/* 头部交互件恢复可点（遮罩层 pointer-events:none 不影响子钮） */
+.student-study-page .study-session-header .model-switcher,
+.student-study-page .study-session-header .study-tool-button,
+.student-study-page .study-session-header button {
+  pointer-events: auto;
+}
 .student-study-page .study-session-heading > p,
 .student-study-page .study-stage-chip,
 .student-study-page .session-subject-capability { display: none; }
 .student-study-page .study-session-tools { width: auto; flex-wrap: nowrap; }
+
+/* 左上角模型切换：下拉箭头 + 模型名，替换原会话标题 */
+.model-switcher {
+  display: inline-flex;
+  align-items: center;
+  gap: 14px;
+  flex: 0 0 auto;
+  padding: 6px 10px;
+  border: none;
+  border-radius: 10px;
+  background: transparent;
+  color: #1a1a1a;
+  font-family: "IBM Plex Sans", "Noto Sans SC", sans-serif;
+  font-size: 16px;
+  font-weight: 700;
+  letter-spacing: -0.02em;
+  cursor: pointer;
+}
+
+.model-switcher:hover:not(:disabled),
+.model-switcher:focus-visible {
+  background: rgba(0, 0, 0, 0.06);
+  outline: none;
+}
+
+.model-switcher__caret {
+  flex: 0 0 auto;
+  color: #565656;
+}
+
+.model-switcher__name {
+  max-width: 180px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.model-switcher--problem .model-switcher__name {
+  color: #b42318;
+}
 .chat-reading-area { position: relative; display: flex; flex: 1 1 0; min-height: 0; overflow: hidden; }
-.chat-reading-area .chat-stream { width: 100%; padding-bottom: 56px; }
+
+/* 空会话：阅读区让位给 composer 居中布局（chat-composer 撑满 + spacer 上下均分） */
+.chat-reading-area:has(+ .chat-composer--centered) {
+  flex-grow: 0.0001;
+}
+/* 流内容延伸到标题栏下方；顶部留出标题栏安全空间（滚动到最顶时
+   第一条消息完整可见），底部安全空间加大到屏幕高度约一半（内容
+   沉到屏幕中线以下即开始让位），滚到底时最后一条消息完整可见 */
+.chat-reading-area .chat-stream { width: 100%; padding-top: 72px; padding-bottom: 50vh; padding-inline: 14px; }
 .chat-return-latest {
   position: absolute;
   right: 12px;
@@ -2961,31 +3723,16 @@ html[data-android-viewport="true"][data-compact-viewport="true"] {
   cursor: pointer;
 }
 .chat-return-latest:focus-visible { outline: 2px solid var(--brand); outline-offset: 2px; }
-.student-study-page .chat-controls {
-  flex: 0 1 auto;
-  min-height: 0;
-  overflow-y: auto;
-  gap: 6px;
-  padding-top: 6px;
-  border: 0;
+/* icon 钮不吃 44px min-height 与文字钮 padding */
+.student-study-page .composer-attachment-preview .ghost-button {
+  min-height: 32px;
+  padding: 4px 10px;
 }
-.student-study-page .chat-controls .el-textarea__inner { height: 56px; min-height: 56px !important; }
-.student-study-page .chat-composer-footer {
-  position: sticky;
-  bottom: 0;
-  z-index: 1;
-  background: var(--study-surface);
-  flex-direction: row;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 6px;
-}
-.student-study-page .chat-composer-footer button { min-height: 44px; padding: 8px 12px; }
-.student-study-page .composer-helper { display: none; }
-.student-study-page .chat-primary-actions { margin-left: auto; flex: 0 0 auto; flex-wrap: nowrap; }
-.student-study-page .message-row.assistant { max-width: min(92%, 760px); }
+.student-study-page .message-row.assistant { max-width: min(88%, 760px); }
+.student-study-page .message-row.user { max-width: min(88%, 760px); }
 .student-study-page .bubble.assistant { background: transparent; border: 0; padding: 10px 0; box-shadow: none; }
-.app-sidebar .sidebar-body { flex: 1 1 auto; min-height: 0; overflow-y: auto; gap: 12px; }
+.student-study-page .bubble.user { background: #1a1a1a; color: #ffffff; border: 0; border-radius: 999px; padding-inline: 22px; }
+.app-sidebar .sidebar-body { flex: 1 1 auto; min-height: 0; overflow-y: auto; gap: 12px; align-content: center; }
 .app-sidebar .sidebar-footer { flex: 0 0 auto; }
 .app-sidebar .nav-list > button {
   display: flex;
@@ -2999,11 +3746,11 @@ html[data-android-viewport="true"][data-compact-viewport="true"] {
   text-align: left;
   cursor: pointer;
 }
-.app-sidebar .nav-list > button:hover { background: rgba(255,255,255,.1); }
+.app-sidebar .nav-list > button:hover { background: rgba(0, 0, 0, 0.07); }
 .app-sidebar--collapsed .nav-list > button { justify-content: center; padding-inline: 0; }
 .app-sidebar--collapsed .sidebar-brand .eyebrow,
 .app-sidebar--collapsed .sidebar-brand .brand-title { display: none; }
-.app-sidebar--collapsed .sidebar-head { gap: 6px; }
+.app-sidebar--collapsed .sidebar-head { gap: 6px; padding-top: 0; }
 .app-sidebar--collapsed .toolbox-link { min-height: 44px; padding: 4px; font-size: 12px; }
 .student-feedback-page .panel:first-child { padding: 18px; border-radius: 12px; }
 .student-feedback-page .panel-subcopy { margin-block: 8px; }
@@ -3017,17 +3764,7 @@ html[data-compact-viewport="true"] .student-feedback-page .panel-header .panel-s
   .app-root--student-chat { --sidebar-expanded-width: min(188px, 36vw); }
   .student-study-page .chat-panel { padding-inline: 10px; }
   .student-study-page .study-session-title-row h1 { font-size: 15px; }
-  .student-study-page .chat-composer-footer {
-    display: grid;
-    grid-template-columns: minmax(0, 1fr) auto;
-  }
-  .student-study-page .chat-secondary-actions { grid-column: 1; grid-row: 2; }
-  .student-study-page .deep-reasoning-control { grid-column: 1 / -1; grid-row: 1; }
-  .student-study-page .chat-primary-actions { grid-column: 2; grid-row: 2; }
-  .student-study-page .send-question-button { min-width: 0; }
 }
-.app-sidebar--collapsed .nav-list a { min-height: 44px; padding: 8px 0; border-radius: 8px; }
-.app-sidebar--collapsed .nav-link__short { min-width: 0; padding: 0; white-space: nowrap; background: transparent; }
 .app-sidebar--collapsed .nav-list { gap: 4px; font-size: 14px; }
 html[data-compact-viewport="true"] .app-sidebar .sidebar-brand,
 html[data-compact-viewport="true"] .app-sidebar .profile-chip { display: none; }
@@ -3035,8 +3772,9 @@ html[data-compact-viewport="true"] .app-sidebar {
   padding-top: 6px;
   padding-bottom: calc(6px + var(--student-system-bar-clearance, 0px));
 }
-.app-sidebar--collapsed .sidebar-toggle { padding-inline: 8px; white-space: nowrap; }
-.app-sidebar--collapsed .profile-chip strong { white-space: nowrap; font-size: 14px; }
+.app-sidebar--collapsed .sidebar-toggle { padding: 0; white-space: nowrap; }
+.app-sidebar--collapsed .profile-chip strong { display: none; }
+.app-sidebar--collapsed .profile-chip { justify-content: center; padding-inline: 0; }
 .app-root--student-chat .app-sidebar {
   padding-bottom: calc(20px + var(--student-system-bar-clearance, 0px));
   padding-bottom: max(calc(20px + var(--student-system-bar-clearance, 0px)), env(safe-area-inset-bottom, 0px));
@@ -3055,8 +3793,8 @@ body {
 }
 
 ::selection {
-  background: #cfe2db;
-  color: #17241f;
+  background: #cccccc;
+  color: #1a1a1a;
 }
 
 input,
@@ -3123,9 +3861,10 @@ summary,
 
 /* Solid, quiet navigation. */
 .app-sidebar {
-  border-right: 1px solid rgba(255, 255, 255, 0.07);
+  border-right: none;
   backdrop-filter: none;
-  background: #17221f;
+  background: #f2f2f2;
+  color: #3d3d3d;
 }
 
 .app-sidebar .brand-title {
@@ -3139,27 +3878,12 @@ summary,
 }
 
 .app-sidebar .eyebrow {
-  color: #91b9ac;
+  color: #565656;
 }
 
 .sidebar-head,
 .sidebar-brand {
   gap: 14px;
-}
-
-.sidebar-toggle {
-  min-height: 40px;
-  border: 1px solid rgba(255, 255, 255, 0.1);
-  border-radius: 10px;
-  background: rgba(255, 255, 255, 0.055);
-  font-size: 13px;
-  font-weight: 600;
-  transition: background 150ms var(--ease-out-quart), border-color 150ms var(--ease-out-quart);
-}
-
-.sidebar-toggle:hover {
-  border-color: rgba(255, 255, 255, 0.18);
-  background: rgba(255, 255, 255, 0.1);
 }
 
 .nav-list {
@@ -3172,49 +3896,50 @@ summary,
   border: 1px solid transparent;
   border-radius: 10px;
   background: transparent;
+  color: #3d3d3d;
   font-weight: 500;
-  transition: background 150ms var(--ease-out-quart), border-color 150ms var(--ease-out-quart);
+  transition: background 150ms var(--ease-out-quart), border-color 150ms var(--ease-out-quart), color 150ms var(--ease-out-quart);
 }
 
 .nav-list a.router-link-active,
 .app-root--student-chat .nav-list a.router-link-active {
-  border-color: rgba(144, 196, 179, 0.18);
-  background: #245247;
-  color: #ffffff;
+  border-color: transparent;
+  background: #1a1a1a;
+  color: #f8fafc;
 }
 
 .nav-list a:hover {
   transform: none;
-  background: rgba(255, 255, 255, 0.075);
+  background: rgba(0, 0, 0, 0.07);
 }
 
 .nav-list a.router-link-active:hover {
-  background: #2a5c50;
+  background: #262626;
 }
 
-.nav-link__short {
-  min-width: 40px;
-  height: 28px;
-  padding: 0 8px;
-  border-radius: 7px;
-  background: rgba(255, 255, 255, 0.075);
-  font-size: 11px;
-  letter-spacing: 0.02em;
-}
-
+/* 浅色侧栏覆盖层：底栏去背景胶囊，交互件改深色悬浮底 */
 .profile-chip {
-  border: 1px solid rgba(255, 255, 255, 0.08);
-  border-radius: 12px;
-  background: rgba(255, 255, 255, 0.045);
-}
-
-.app-sidebar .ghost-button {
-  border: 1px solid rgba(255, 255, 255, 0.1);
+  border: none;
+  border-radius: 999px;
   background: transparent;
 }
 
+.app-sidebar .ghost-button {
+  border: none;
+  background: rgba(0, 0, 0, 0.07);
+}
+
 .app-sidebar .ghost-button:hover {
-  background: rgba(255, 255, 255, 0.08);
+  background: rgba(0, 0, 0, 0.12);
+}
+
+.app-sidebar .nav-list > button {
+  border: 1px solid transparent;
+}
+
+.app-sidebar .nav-list > button:hover {
+  border-color: transparent;
+  background: rgba(0, 0, 0, 0.07);
 }
 
 .app-sidebar .toolbox-link {
@@ -3225,7 +3950,7 @@ summary,
 }
 
 .app-sidebar .toolbox-link:hover {
-  border-color: rgba(255, 255, 255, 0.2);
+  border-color: transparent;
   background: rgba(255, 255, 255, 0.1);
 }
 
@@ -3237,8 +3962,8 @@ summary,
 }
 
 .app-sidebar .nav-list > button:hover {
-  border-color: rgba(255, 255, 255, 0.08);
-  background: rgba(255, 255, 255, 0.075);
+  border-color: transparent;
+  background: rgba(0, 0, 0, 0.07);
 }
 
 /* Flat work surfaces and a single control vocabulary. */
@@ -3302,8 +4027,8 @@ summary,
 .ghost-button,
 .secondary-button {
   min-height: 42px;
-  border: 1px solid transparent;
-  border-radius: 10px;
+  border: none;
+  border-radius: 999px;
   font-weight: 600;
   line-height: 1.4;
   cursor: pointer;
@@ -3316,33 +4041,30 @@ summary,
 }
 
 .primary-button:hover:not(:disabled) {
-  background: #0b645c;
+  background: #262626;
 }
 
 .ghost-button {
-  border-color: var(--line);
   background: #f4f6f4;
   color: var(--ink);
 }
 
 .ghost-button:hover:not(:disabled) {
-  border-color: #c9d4ce;
-  background: #e9eeea;
+  background: #e9edf0;
 }
 
 .secondary-button {
-  border-color: #c7d9d2;
-  border-radius: 10px;
-  background: #edf4f1;
+  border-radius: 999px;
+  background: #eef1f4;
   color: var(--brand);
 }
 
+/* 按压位移反馈已由「点按处圆形涟漪」取代：按下时位置和大小均不变 */
 .primary-button:active:not(:disabled),
 .ghost-button:active:not(:disabled),
 .secondary-button:active:not(:disabled),
-.study-tool-button:active:not(:disabled),
-.starter-prompt:active:not(:disabled) {
-  transform: translateY(1px);
+.study-tool-button:active:not(:disabled) {
+  transform: none;
 }
 
 .primary-button:disabled,
@@ -3379,22 +4101,23 @@ summary,
 
 .input:hover,
 .textarea:hover {
-  border-color: #bdcac3;
+  border-color: #bfc8cf;
 }
 
 .detail-chip {
-  padding: 5px 9px;
-  border: 1px solid #dfe6e2;
-  background: #f3f6f4;
-  color: #42514b;
+  padding: 5px 10px;
+  border: 0;
+  border-radius: 999px;
+  background: rgba(52, 58, 68, 0.92);
+  color: #ffffff;
   font-size: 12px;
   line-height: 1.45;
   font-variant-numeric: tabular-nums;
 }
 
 .detail-chip--success {
-  border-color: #c9dfd2;
-  background: #eaf4ed;
+  border-color: rgba(255, 255, 255, 0.16);
+  background: rgba(44, 66, 54, 0.96);
 }
 
 .meta-text-group {
@@ -3462,18 +4185,11 @@ summary,
 /* Student workspace: quieter reading and stable composer feedback. */
 .study-stage-chip,
 .study-tool-count {
-  border: 1px solid #d8e5df;
-  background: #edf4f1;
+  border: 1px solid #dae1e7;
+  background: #eef1f4;
   font-weight: 600;
 }
 
-.study-tool-button,
-.study-new-question,
-.send-question-button {
-  border-radius: 10px;
-  font-weight: 600;
-  transition: background 150ms var(--ease-out-quart), border-color 150ms var(--ease-out-quart), transform 120ms var(--ease-out-quart);
-}
 
 .study-tool-button {
   background: #ffffff;
@@ -3481,15 +4197,35 @@ summary,
 
 .study-tool-button:hover,
 .study-tool-button:focus-visible {
-  border-color: #b8cec5;
-  background: #f0f5f2;
+  border-color: #b9c4cd;
+  background: #f0f3f6;
 }
 
-.study-new-question:hover:not(:disabled),
-.send-question-button:hover:not(:disabled) {
-  background: #0b645c;
+/* 更多入口：右上角圆形无背景 icon button（竖三点），弹出会话操作菜单 */
+.session-more-trigger {
+  width: 38px;
+  height: 38px;
+  min-height: 38px;
+  padding: 0;
+  border: none;
+  border-radius: 999px;
+  background: transparent;
+  color: #565656;
 }
 
+.session-more-trigger:hover:not(:disabled),
+.session-more-trigger:focus-visible {
+  border: none;
+  background: rgba(0, 0, 0, 0.06);
+  color: #1a1a1a;
+}
+
+.session-more-trigger svg {
+  width: 18px;
+  height: 18px;
+}
+
+.study-session-settings,
 .student-notice {
   border-color: #dbe5e0;
   background: #f5f8f6;
@@ -3500,26 +4236,12 @@ summary,
   line-height: 1.3;
 }
 
-.starter-prompt {
-  border-color: var(--line);
-  border-radius: 10px;
-  background: #f8faf8;
-  font-weight: 500;
-  transition: background 150ms var(--ease-out-quart), border-color 150ms var(--ease-out-quart), transform 120ms var(--ease-out-quart);
-}
-
-.starter-prompt:hover,
-.starter-prompt:focus-visible {
-  border-color: #b8cec5;
-  background: #edf4f1;
-}
-
 .bubble {
   border-radius: 12px;
 }
 
 .bubble.user {
-  background: #176b60;
+  background: #1a1a1a;
 }
 
 .bubble.assistant {
@@ -3537,30 +4259,26 @@ summary,
 }
 
 .suggested-reply-chip {
-  border-color: #cbded6;
   border-radius: 10px;
-  background: #f4f8f6;
-  font-weight: 500;
-  transition: background 150ms var(--ease-out-quart), border-color 150ms var(--ease-out-quart);
+  transition: background 150ms var(--ease-out-quart);
 }
 
-.suggested-reply-chip:hover,
+.suggested-reply-chip:hover:not(:disabled),
 .suggested-reply-chip:focus-visible {
-  border-color: #9dbfb2;
-  background: #e8f1ed;
+  background: rgba(0, 0, 0, 0.05);
 }
 
-.chat-controls .chat-message-input .el-textarea__inner {
+.chat-composer .chat-message-input--vant {
   border-color: var(--line);
-  background: #fbfcfb;
+  background: transparent;
 }
 
-.chat-controls .chat-message-input .el-textarea__inner:hover {
-  border-color: #bdcac3;
+.chat-composer .chat-message-input--vant:hover {
+  border-color: #bfc8cf;
 }
 
-.chat-controls .chat-message-input .el-textarea__inner:focus {
-  background: #ffffff;
+.chat-composer .chat-message-input--vant:focus {
+  background: transparent;
 }
 
 .stream-hint {
@@ -3586,19 +4304,72 @@ summary,
 }
 
 .chat-return-latest:hover {
-  border-color: #b8cec5;
-  background: #f0f5f2;
+  border-color: #b9c4cd;
+  background: #f0f3f6;
 }
 
 .history-drawer-content .conversation-card {
-  border-color: var(--line);
-  background: #ffffff;
+  border: 0;
+  background: transparent;
+  padding: 16px 18px;
+}
+
+/* 卡片操作钮（归档/置顶/删除）：右上角一行三个无背景 icon button，
+   绝对定位避开话题文字；卡位相对定位 */
+.history-drawer-content .conversation-card {
+  position: relative;
+}
+
+.history-drawer-content .conversation-card__actions {
+  position: absolute;
+  top: 10px;
+  right: 10px;
+  width: auto;
+  gap: 2px;
+}
+
+.history-drawer-content .conversation-card .card-action-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 30px;
+  height: 30px;
+  padding: 0;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: #1a1a1a;
+  cursor: pointer;
+  transition: transform 120ms var(--ease-out-quart);
+}
+
+.history-drawer-content .conversation-card .card-action-btn svg {
+  display: block;
+  width: 16px;
+  height: 16px;
+}
+
+.history-drawer-content .conversation-card .card-action-btn--active {
+  color: var(--brand);
+}
+
+.history-drawer-content .conversation-card .card-action-btn--danger {
+  color: #b42318;
+}
+
+.history-drawer-content .conversation-card .card-action-btn:active {
+  transform: none;
+}
+
+.history-drawer-content .conversation-card .card-action-btn:focus-visible {
+  outline: 2px solid var(--brand);
+  outline-offset: 2px;
 }
 
 .incentive-summary-card {
-  border-color: #d8e5df;
+  border-color: rgba(148, 163, 184, 0.35);
   border-radius: 12px;
-  background: #f1f6f3;
+  background: rgba(96, 116, 148, 0.1);
 }
 
 /* Element Plus surfaces inherit the same visual language. */
@@ -3614,7 +4385,7 @@ summary,
 .el-select__wrapper:hover,
 .el-input__wrapper:hover,
 .el-textarea__inner:hover {
-  box-shadow: 0 0 0 1px #bdcac3 inset !important;
+  box-shadow: 0 0 0 1px #bfc8cf inset !important;
 }
 
 .el-select__wrapper.is-focused,
@@ -3704,11 +4475,11 @@ summary,
 
 .login-hero {
   border: 0;
-  background: #17221f;
+  background: #20242b;
 }
 
 .login-card {
-  border-color: var(--line);
+  border: 0;
   background: #ffffff;
 }
 
@@ -3719,7 +4490,7 @@ summary,
 
 .login-hero p,
 .login-hero .feature-list {
-  color: #d1dcd7;
+  color: #d2d9de;
 }
 
 .login-hero > .toolbox-link {
@@ -3727,7 +4498,7 @@ summary,
   padding-inline: 0;
   border-color: transparent;
   background: transparent;
-  color: #d1dcd7;
+  color: #d2d9de;
 }
 
 .login-hero > .toolbox-link:hover {
@@ -3744,7 +4515,7 @@ summary,
 
 .login-note--hero {
   background: rgba(255, 255, 255, 0.08);
-  color: #edf4f1;
+  color: #eef1f4;
 }
 
 @keyframes stream-breathe {
@@ -3768,9 +4539,14 @@ summary,
   .primary-button,
   .ghost-button,
   .secondary-button,
-  .sidebar-toggle,
   .nav-list a {
     min-height: 44px;
+  }
+
+  /* 圆形 icon button 不吃 min-height：44px 会把 36px 圆钮撑成椭圆 */
+  .sidebar-toggle,
+  .sidebar-logout {
+    min-height: 0;
   }
 }
 
@@ -3938,93 +4714,149 @@ summary,
   }
 }
 
-.quick-guide-dialog.el-dialog {
-  max-height: calc(var(--app-viewport-height, 100vh) - 24px - env(safe-area-inset-top) - env(safe-area-inset-bottom));
+/* ================= 简明使用指南弹窗（设计语言：灰阶 / 胶囊 / 大圆角浮层） ================= */
+
+/* 弹窗壳：大圆角 + 悬浮投影，与弹出菜单浮层同一套质感。
+   覆写 vant 默认变量（width 320px），并给足内边距与视口安全边距 */
+.quick-guide-dialog.van-dialog {
+  width: min(680px, calc(100vw - 32px));
+  max-height: calc(var(--app-viewport-height, 100vh) - 48px - env(safe-area-inset-top) - env(safe-area-inset-bottom));
   display: flex;
   flex-direction: column;
+  border-radius: 20px;
+  padding: 28px 28px 22px;
+  box-shadow: none;
+  overflow: hidden;
 }
 
-.quick-guide-dialog .el-dialog__body {
+.quick-guide-dialog .van-dialog__header {
+  padding: 0;
+  margin: 0;
+  text-align: left;
+}
+
+.quick-guide-dialog .van-dialog__title {
+  color: #1a1a1a;
+  font-family: "IBM Plex Sans", "Noto Sans SC", sans-serif;
+  font-size: 22px;
+  font-weight: 700;
+  letter-spacing: -0.01em;
+}
+
+.quick-guide-dialog .van-dialog__content {
   display: flex;
   flex-direction: column;
-  gap: 12px;
+  gap: 14px;
   min-height: 0;
-  padding-top: 4px;
+  padding: 12px 0 0;
+  text-align: left;
+  /* 压掉 vant 的 .van-dialog__message 默认 26px 大 padding 与居中（内容自己控制节奏） */
+  padding: 0;
+}
+
+.quick-guide-dialog .van-dialog__message {
+  padding: 0;
+  text-align: left;
+  white-space: normal;
 }
 
 .quick-guide-dialog__subtitle {
   margin: 0;
-  color: var(--muted);
+  color: #8a8a8a;
   font-size: 13px;
-  line-height: 1.5;
+  line-height: 1.6;
 }
 
+/* 分类胶囊：选中墨色反白（与用户气泡同语言），未选中描边胶囊 */
 .quick-guide-tabs {
   display: flex;
   flex-wrap: wrap;
-  gap: 8px;
+  gap: 4px;
   flex-shrink: 0;
+  border-bottom: 2px solid rgba(24, 33, 47, 0.12);
 }
 
 .quick-guide-tab {
-  min-height: 44px;
-  padding: 0 14px;
-  border-radius: 999px;
-  border: 1px solid var(--line);
-  background: var(--panel-strong);
-  color: var(--ink);
+  position: relative;
+  min-height: 32px;
+  padding: 0 12px;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  color: var(--muted, #5c6963);
   font-size: 13px;
-  font-weight: 500;
+  font-weight: 600;
   cursor: pointer;
-  transition: background 150ms var(--ease-out-quart), border-color 150ms var(--ease-out-quart), color 150ms var(--ease-out-quart);
+  transition: color 150ms var(--ease-out-quart);
 }
 
 .quick-guide-tab:hover {
-  border-color: rgba(15, 118, 110, 0.35);
-  background: #eef4f1;
+  background: transparent;
+  color: var(--ink, #20242b);
 }
 
 .quick-guide-tab[aria-selected="true"] {
-  border-color: var(--brand);
-  background: rgba(15, 118, 110, 0.1);
-  color: var(--brand);
+  border-color: transparent;
+  background: transparent;
+  color: var(--ink, #20242b);
   font-weight: 600;
 }
 
+/* 激活短划线：32px 圆头墨色，scaleX 展开（与 history-tab 同语言） */
+.quick-guide-tab::after {
+  content: "";
+  position: absolute;
+  left: 50%;
+  bottom: -2px;
+  width: 32px;
+  height: 3px;
+  border-radius: 3px 3px 0 0;
+  background: var(--ink, #20242b);
+  transform: translateX(-50%) scaleX(0);
+  transition: transform 240ms var(--ease-out-quart);
+}
+
+.quick-guide-tab[aria-selected="true"]::after {
+  transform: translateX(-50%) scaleX(1);
+}
+
+/* 内容区：平滑触摸滚动 */
 .quick-guide-body {
   display: grid;
-  gap: 12px;
+  gap: 10px;
   flex: 1;
   min-height: 0;
-  max-height: min(62vh, 540px);
+  max-height: min(60vh, 540px);
   overflow-y: auto;
-  padding-right: 4px;
+  padding-right: 6px;
   -webkit-overflow-scrolling: touch;
   overscroll-behavior: contain;
   touch-action: pan-y;
+  scrollbar-width: none;
 }
 
+/* 指南卡：浅灰圆角面板，无边框线，靠底色分层 */
 .quick-guide-card {
   display: grid;
   gap: 8px;
-  padding: 14px 16px;
-  border-radius: 12px;
-  border: 1px solid var(--line);
-  background: var(--panel-strong);
+  padding: 16px 18px;
+  border-radius: 16px;
+  border: none;
+  background: #f5f5f5;
 }
 
 .quick-guide-card h3 {
   margin: 0;
-  color: var(--ink);
+  color: #1a1a1a;
   font-size: 15px;
   font-weight: 700;
 }
 
 .quick-guide-card__summary {
   margin: 0;
-  color: var(--muted);
+  color: #8a8a8a;
   font-size: 13px;
-  line-height: 1.55;
+  line-height: 1.6;
 }
 
 .quick-guide-list {
@@ -4032,48 +4864,70 @@ summary,
   padding-left: 20px;
   display: grid;
   gap: 6px;
-  color: var(--ink);
+  color: #2b2b2b;
   font-size: 14px;
+  line-height: 1.7;
+}
+
+.quick-guide-list li::marker {
+  color: #8a8a8a;
+  font-weight: 600;
+}
+
+/* 小贴士：虚线描边灰块，弱化但可辨 */
+.quick-guide-tip {
+  margin: 2px 0 0;
+  padding: 10px 14px;
+  border-radius: 12px;
+  border: 1px dashed #c9c9c9;
+  background: transparent;
+  color: #565656;
+  font-size: 13px;
   line-height: 1.65;
 }
 
-.quick-guide-tip {
-  margin: 2px 0 0;
-  padding: 10px 12px;
-  border-radius: 10px;
-  border: 1px solid rgba(15, 118, 110, 0.18);
-  background: rgba(15, 118, 110, 0.06);
-  color: var(--ink);
-  font-size: 13px;
-  line-height: 1.6;
-}
-
+/* 页脚：说明左、主按钮右；主按钮墨色胶囊（与用户气泡/完成思考一致） */
 .quick-guide-dialog__footer {
   display: flex;
   align-items: center;
   justify-content: space-between;
   flex-wrap: wrap;
   gap: 10px;
+  padding-top: 4px;
 }
 
 .quick-guide-dialog__note {
-  color: var(--muted);
+  color: #9a9a9a;
   font-size: 13px;
 }
 
 .quick-guide-dialog__footer .primary-button {
   min-height: 44px;
-  padding: 0 18px;
-  border-radius: 10px;
+  padding: 0 24px;
+  border: none;
+  border-radius: 999px;
+  background: #1a1a1a;
+  color: #ffffff;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background 0.15s ease;
+}
+
+.quick-guide-dialog__footer .primary-button:hover {
+  background: #333333;
 }
 
 @media (max-width: 640px) {
+  .quick-guide-dialog.van-dialog {
+    padding: 20px 16px 16px;
+  }
+
   .quick-guide-card {
-    padding: 12px 14px;
+    padding: 14px;
   }
 
   .quick-guide-dialog__footer {
-    flex-direction: column;
+    flex-direction: column-reverse;
     align-items: stretch;
   }
 
@@ -4083,112 +4937,279 @@ summary,
 }
 
 @media (max-height: 520px) {
-  .quick-guide-dialog.el-dialog {
-    padding: 12px;
+  .quick-guide-dialog.van-dialog {
+    padding: 14px 16px;
   }
 
-  .quick-guide-dialog .el-dialog__body {
+  .quick-guide-dialog .van-dialog__content {
     gap: 8px;
   }
 }
 
-/* Reclaim reading height while the soft keyboard shrinks the tablet viewport, keeping formula, attachment, and send controls accessible. */
-html[data-keyboard-open="true"] .student-study-page .chat-panel {
-  padding-bottom: 8px;
-  padding-bottom: max(8px, env(safe-area-inset-bottom, 0px));
+/* ------------------------------------------------------------------
+   全站按钮统一：胶囊形状 + 合理边距 + 按压点圆形像素涟漪
+   （按下时位置/大小不变，只有涟漪从点按处扩散）
+   ------------------------------------------------------------------ */
+
+/* 1) 胶囊化：把残留的方角按钮统一到胶囊；已是 999px 的不受影响 */
+.history-drawer-actions .primary-button,
+.history-drawer-actions .ghost-button,
+.resolve-dialog__actions .ghost-button,
+.resolve-dialog__actions .primary-button,
+
+.study-tool-button,
+.banner-button,
+.restore-button,
+.fill-default-button {
+  border-radius: 999px;
 }
-html[data-keyboard-open="true"] .chat-reading-area .chat-stream {
-  padding-bottom: 16px;
+
+/* 2) 合理边距：统一纵向内边距节奏，保证胶囊的视觉高度一致 */
+.primary-button,
+.ghost-button,
+.study-tool-button,
+.banner-button,
+.restore-button,
+.fill-default-button,
+.toolbox-link {
+  padding-block: 10px;
 }
-html[data-keyboard-open="true"] .app-root--student-chat .app-sidebar,
-html[data-compact-viewport="true"] .app-root--student-chat .app-sidebar {
-  padding-top: 6px;
-  padding-bottom: 6px;
+
+/* 已有 min-height 的场景以 min-height 为准，内边距不把它们顶破 */
+.history-drawer-actions .primary-button,
+.history-drawer-actions .ghost-button,
+.resolve-dialog__actions .ghost-button,
+.resolve-dialog__actions .primary-button {
+  padding-block: 8px;
 }
-html[data-compact-viewport="true"] .student-study-page .chat-panel {
-  padding: 4px 16px 6px;
-  padding-bottom: max(6px, env(safe-area-inset-bottom, 0px));
-  gap: 4px;
+
+/* 圆形 icon button 定宽定高，不吃胶囊内边距 */
+.sidebar-toggle,
+.sidebar-logout {
+  padding-block: 0;
+  padding-inline: 0;
 }
-html[data-compact-viewport="true"] .student-study-page .study-session-header {
-  min-height: 0;
+
+/* 小尺寸按钮（对话框操作行等）略收紧 */
+.resolve-dialog__actions .ghost-button,
+.resolve-dialog__actions .primary-button {
+  padding-inline: 20px;
 }
-html[data-compact-viewport="true"] .student-study-page .study-session-tools .el-select__wrapper,
-html[data-compact-viewport="true"] .student-study-page .study-tool-button {
-  min-height: 32px;
-  height: 32px;
-  padding-top: 2px;
-  padding-bottom: 2px;
+
+/* 3) 涟漪基底：所有可点按钮建立定位上下文并裁剪涟漪在胶囊内 */
+.primary-button,
+.ghost-button,
+.study-tool-button,
+.banner-button,
+.restore-button,
+.fill-default-button,
+.sidebar-toggle,
+.toolbox-link {
+  position: relative;
+  overflow: hidden;
+  /* 点按坐标由 ripple.ts 写入（默认圆心在按钮中心） */
+  --ripple-x: 50%;
+  --ripple-y: 50%;
+  /* 按压不位移、不缩放 */
+  transition: filter 0.15s ease;
 }
-html[data-compact-viewport="true"] .chat-reading-area .chat-stream {
-  padding-bottom: 12px;
+
+.primary-button:active,
+.ghost-button:active,
+
+.study-tool-button:active,
+.banner-button:active,
+.restore-button:active,
+.fill-default-button:active,
+.sidebar-toggle:active,
+.toolbox-link:active {
+  transform: none;
+  filter: brightness(0.97);
 }
-html[data-compact-viewport="true"] .student-study-page .chat-controls {
-  gap: 4px;
-  padding-top: 4px;
+
+/* 4) 涟漪本体：「像素涟漪」——Bayer 抖动像素场（中心密、边缘疏的小像素），
+      按下时 clip-path: circle() 从点按点逐级外扩：小像素一圈圈冒出，越靠外越稀疏。
+      像素场由 buttonRipple.ts 启动时 canvas 生成，注入 --ripple-field-light / --ripple-field-ink */
+.primary-button::after,
+.ghost-button::after,
+
+.study-tool-button::after,
+.banner-button::after,
+.restore-button::after,
+.fill-default-button::after,
+.sidebar-toggle::after,
+.toolbox-link::after {
+  content: '';
+  position: absolute;
+  left: var(--ripple-x);
+  top: var(--ripple-y);
+  /* 像素场直径由 buttonRipple.ts 按「点按点到最远角距离×2」注入，正好铺满整颗按钮 */
+  width: var(--ripple-field-size, 640px);
+  height: var(--ripple-field-size, 640px);
+  pointer-events: none;
+  /* 像素场铺满本体，image-rendering: pixelated 保持像素硬边 */
+  background-image: var(--ripple-field-light, none);
+  background-size: 100% 100%;
+  background-repeat: no-repeat;
+  image-rendering: pixelated;
+  /* 以点按点为本体中心；生长感来自轻微 scale，不产生任何位移 */
+  transform: translate(-50%, -50%) scale(0.85);
+  /* 从点按点向外逐级揭示；steps 让外圈像素一圈圈跳出来 */
+  clip-path: circle(0px at 50% 50%);
+  opacity: 0;
 }
-html[data-compact-viewport="true"] .student-study-page .chat-controls .el-textarea__inner {
-  height: 52px;
-  min-height: 52px !important;
-  padding: 4px 12px;
-  line-height: 1.35;
-  overflow-y: auto;
+
+.ripple-playing.primary-button::after,
+.ripple-playing.ghost-button::after,
+
+.ripple-playing.study-tool-button::after,
+.ripple-playing.banner-button::after,
+.ripple-playing.restore-button::after,
+.ripple-playing.fill-default-button::after,
+.ripple-playing.sidebar-toggle::after,
+.ripple-playing.toolbox-link::after {
+  /* 类触发（buttonRipple.ts 加/摘 .ripple-playing）：一旦启动就播完整段，
+     手指抬起不影响；0.55s 内扩散 + 淡出，steps(16) 逐环外扩 */
+  animation: button-ripple 0.55s steps(16, end) forwards;
 }
-@media (min-width: 641px) {
-  html[data-compact-viewport="true"] .student-study-page .chat-controls {
-    grid-template-columns: auto minmax(0, 1fr);
-    align-items: center;
-    row-gap: 4px;
-    column-gap: 8px;
-    overflow-y: visible;
+
+/* 深色底（实心按钮/侧栏切换）用浅色像素；浅色 ghost 底用墨色像素，保证「浅浅」且可见 */
+.ghost-button::after,
+.sidebar-toggle::after {
+  background-image: var(--ripple-field-ink, none);
+}
+
+@keyframes button-ripple {
+  /* 前段：从点按点逐级外扩 + 轻微生长（steps 驱动，外圈像素一圈圈跳出） */
+  0% {
+    clip-path: circle(0px at 50% 50%);
+    transform: translate(-50%, -50%) scale(0.85);
+    opacity: 1;
   }
-  html[data-compact-viewport="true"] .student-study-page .chat-controls .chat-message-input,
-  html[data-compact-viewport="true"] .student-study-page .chat-controls .stream-hint {
-    grid-column: 1 / -1;
+  /* 55% 处扩散到全半径（揭示半径按「点按点到最远角」动态注入，铺满整颗按钮） */
+  55% {
+    clip-path: circle(var(--ripple-reveal-r, 320px) at 50% 50%);
+    transform: translate(-50%, -50%) scale(1);
+    opacity: 1;
   }
-  html[data-compact-viewport="true"] .student-study-page .chat-controls .formula-editor-actions {
-    grid-column: 1;
-    flex-wrap: nowrap;
-  }
-  html[data-compact-viewport="true"] .student-study-page .chat-controls .formula-editor-actions button {
-    min-height: 38px;
-    padding: 6px 10px;
-    font-size: 13px;
-    white-space: nowrap;
-  }
-  html[data-compact-viewport="true"] .student-study-page .chat-controls .formula-editor-actions button + button {
-    margin-left: 4px;
-  }
-  html[data-compact-viewport="true"] .student-study-page .chat-controls .chat-composer-footer {
-    grid-column: 2;
-    position: static;
-    flex-wrap: nowrap;
-    min-width: 0;
-  }
-  html[data-compact-viewport="true"] .student-study-page .chat-controls .chat-composer-footer .chat-secondary-actions {
-    flex-wrap: nowrap;
-    gap: 4px;
-  }
-  html[data-compact-viewport="true"] .student-study-page .chat-controls .chat-composer-footer button {
-    min-height: 38px;
-    padding: 6px 12px;
-    font-size: 13px;
-    white-space: nowrap;
+  /* 后段：像素场整体淡出 */
+  100% {
+    clip-path: circle(var(--ripple-reveal-r, 320px) at 50% 50%);
+    transform: translate(-50%, -50%) scale(1);
+    opacity: 0;
   }
 }
 
-.chat-model-trigger,
-.chat-model-options button {
-  display: grid;
-  gap: 2px;
+/* 系统关闭动效时不播涟漪 */
+@media (prefers-reduced-motion: reduce) {
+  .primary-button::after,
+  .ghost-button::after,
+
+  .study-tool-button::after,
+  .banner-button::after,
+  .restore-button::after,
+  .fill-default-button::after,
+  .sidebar-toggle::after,
+  .toolbox-link::after {
+    display: none;
+  }
+}
+
+/* ------------------------------------------------------------------
+   胶囊化补充：其余 10px 方角按钮统一到胶囊（含侧栏/聊天/对话框按钮）
+   输入框（.input/.textarea/el-input）保持方角，不是按钮
+   ------------------------------------------------------------------ */
+.study-tool-button,
+.study-new-question,
+.student-notice .banner-button,
+.sidebar-toggle,
+.app-sidebar .nav-list > button,
+.nav-list a,
+.suggested-reply-chip,
+.secondary-button,
+.user-delete-confirm__cancel,
+.user-delete-confirm__confirm,
+.user-notice-dialog__footer .ghost-button,
+.user-notice-dialog__footer .primary-button,
+.quick-guide-dialog__footer .primary-button {
+  border-radius: 999px;
+}
+
+.github-repo-text {
+  display: inline-flex;
+  align-items: center;
+  max-width: 100%;
   min-width: 0;
-  text-align: left;
+  font-size: 11px;
+  line-height: 1.3;
+  user-select: text;
 }
 
-.chat-model-trigger small,
-.chat-model-options small {
-  color: var(--muted);
-  font-size: 12px;
+.github-repo-text__icon {
+  flex: 0 0 auto;
+  margin-right: 5px;
+}
+
+.github-repo-text__address {
+  overflow-wrap: anywhere;
+}
+
+.github-repo-text--light {
+  color: #a3a3a3;
+}
+
+.github-repo-text--dark {
+  color: rgba(255, 255, 255, 0.66);
+}
+
+.login-hero-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  margin-top: -6px;
+}
+
+.login-hero-meta > .login-note--hero {
+  flex: 1 1 148px;
+  min-width: 0;
+  margin: 6px 12px 0 0;
+  padding: 9px 12px;
+  font-size: 13px;
+}
+
+.login-hero-meta > .github-repo-text {
+  margin-top: 6px;
+}
+
+.study-bottom-meta {
+  flex: 0 0 auto;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  padding-top: 3px;
+  border-top: 1px solid rgba(24, 33, 47, 0.05);
+  color: #a3a3a3;
+  font-size: 10.5px;
+  line-height: 1.3;
+}
+
+.study-bottom-meta__info {
+  min-width: 0;
+  margin-right: 12px;
+}
+
+html[data-short-viewport="true"] .study-bottom-meta,
+html[data-tight-viewport="true"] .study-bottom-meta,
+html[data-short-viewport="true"] .github-repo-text,
+html[data-tight-viewport="true"] .github-repo-text {
+  display: none;
+}
+
+html[data-short-viewport="true"] .login-hero-meta > .login-note--hero,
+html[data-tight-viewport="true"] .login-hero-meta > .login-note--hero {
+  margin-right: 0;
 }
 
 .chat-model-options {
@@ -4224,35 +5245,6 @@ html[data-compact-viewport="true"] .student-study-page .chat-controls .el-textar
   background: var(--panel-strong);
 }
 
-.chat-model-trigger:focus-visible,
-.chat-model-options button:focus-visible {
-  outline: 2px solid var(--brand);
-  outline-offset: 1px;
-}
-
-@media (max-width: 640px) {
-  .student-study-page .chat-composer-footer .chat-model-trigger {
-    grid-column: 1;
-    grid-row: 1;
-    justify-self: start;
-  }
-
-  .student-study-page .chat-composer-footer .deep-reasoning-control {
-    grid-column: 2;
-  }
-}
-
-.student-study-page .chat-composer-footer button.chat-model-trigger {
-  min-height: 44px;
-}
-
-.chat-model-trigger strong {
-  display: flex;
-  align-items: center;
-  min-width: 0;
-  max-width: 100%;
-}
-
 .chat-model-name {
   min-width: 0;
   overflow: hidden;
@@ -4265,658 +5257,168 @@ html[data-compact-viewport="true"] .student-study-page .chat-controls .el-textar
   margin-left: 4px;
 }
 
-.chat-model-trigger small {
-  white-space: normal;
-  overflow-wrap: anywhere;
-}
-
-.student-study-page .chat-composer-footer .deep-reasoning-control {
-  flex-shrink: 0;
-  white-space: nowrap;
-}
-
-/* Fix thumbnail overflow when compact footer button padding overrides base thumbnail padding. */
-html[data-compact-viewport="true"] .student-study-page .chat-controls .chat-composer-footer .composer-attachment-preview .composer-image-thumbnail {
-  width: 40px;
-  min-width: 40px;
-  height: 38px;
-  min-height: 38px;
-  padding: 2px;
-  overflow: hidden;
-}
-html[data-compact-viewport="true"] .student-study-page .chat-controls .chat-composer-footer .composer-attachment-preview .composer-image-thumbnail img {
-  width: 100%;
-  height: 100%;
-  max-width: 100%;
-  max-height: 100%;
-  object-fit: contain;
-}
-
-/* Prevent sticky footer overlapping formula actions on narrow (<= 640px) compact viewports. */
-@media (max-width: 640px) {
-  html[data-compact-viewport="true"] .student-study-page .chat-controls {
-    grid-template-columns: auto minmax(0, 1fr);
-    align-items: stretch;
-    row-gap: 4px;
-    column-gap: 6px;
-    overflow-y: visible;
-  }
-  html[data-compact-viewport="true"] .student-study-page .chat-controls .chat-message-input,
-  html[data-compact-viewport="true"] .student-study-page .chat-controls .stream-hint {
-    grid-column: 1 / -1;
-  }
-  html[data-compact-viewport="true"] .student-study-page .chat-controls .formula-editor-actions {
-    grid-column: 1;
-    display: grid;
-    grid-template-columns: minmax(0, 1fr);
-    row-gap: 4px;
-    align-content: stretch;
-  }
-  html[data-compact-viewport="true"] .student-study-page .chat-controls .formula-editor-actions button {
-    min-height: 34px;
-    padding: 4px 8px;
-    font-size: 12px;
-    white-space: nowrap;
-  }
-  html[data-compact-viewport="true"] .student-study-page .chat-controls .chat-composer-footer {
-    grid-column: 2;
-    position: static;
-    display: grid;
-    grid-template-columns: minmax(0, 1fr) auto;
-    row-gap: 4px;
-    column-gap: 6px;
-    align-items: center;
-    min-width: 0;
-  }
-  html[data-compact-viewport="true"] .student-study-page .chat-controls .chat-composer-footer .chat-model-trigger {
-    grid-column: 1;
-    grid-row: 1;
-    justify-self: stretch;
-    max-width: 100%;
-  }
-  html[data-compact-viewport="true"] .student-study-page .chat-controls .chat-composer-footer .deep-reasoning-control {
-    grid-column: 2;
-    grid-row: 1;
-    justify-self: end;
-    min-height: 34px;
-    font-size: 12px;
-    gap: 0;
-  }
-  html[data-compact-viewport="true"] .student-study-page .chat-controls .chat-composer-footer .deep-reasoning-control input {
-    width: 15px;
-    height: 15px;
-    margin: 0 4px 0 0;
-  }
-  html[data-compact-viewport="true"] .student-study-page .chat-controls .chat-composer-footer .chat-secondary-actions {
-    grid-column: 1;
-    grid-row: 2;
-    display: flex;
-    flex-wrap: nowrap;
-    align-items: center;
-    min-width: 0;
-    gap: 0;
-  }
-  html[data-compact-viewport="true"] .student-study-page .chat-controls .chat-composer-footer .chat-secondary-actions > * + *,
-  html[data-compact-viewport="true"] .student-study-page .chat-controls .chat-composer-footer .composer-attachment-preview > * + * {
-    margin-left: 4px;
-  }
-  html[data-compact-viewport="true"] .student-study-page .chat-controls .chat-composer-footer .composer-attachment-preview {
-    gap: 0;
-  }
-  html[data-compact-viewport="true"] .student-study-page .chat-controls .chat-composer-footer .chat-primary-actions {
-    grid-column: 2;
-    grid-row: 2;
-    margin-left: 0;
-  }
-  html[data-compact-viewport="true"] .student-study-page .chat-controls .chat-composer-footer button {
-    min-height: 34px;
-    padding: 4px 8px;
-    font-size: 12px;
-    white-space: nowrap;
-  }
-  html[data-compact-viewport="true"] .student-study-page .chat-controls .chat-composer-footer .composer-attachment-preview .composer-image-thumbnail {
-    width: 34px;
-    min-width: 34px;
-    height: 34px;
-    min-height: 34px;
-    padding: 2px;
-  }
-}
-
-/* Short viewport (<= 390px, e.g. 240-320dpi landscape with soft keyboard open): JS-driven, WebView 83 safe. */
-html[data-short-viewport="true"] .student-study-page .chat-panel {
-  padding: 4px 12px 6px;
-  padding-bottom: max(6px, env(safe-area-inset-bottom, 0px));
-  gap: 0;
-}
-html[data-short-viewport="true"] .student-study-page .study-session-header {
-  margin-bottom: 4px;
-}
-html[data-short-viewport="true"] .student-study-page .study-session-tools .el-select__wrapper,
-html[data-short-viewport="true"] .student-study-page .study-tool-button {
-  min-height: 30px;
-  height: 30px;
-  padding-top: 2px;
-  padding-bottom: 2px;
-  font-size: 13px;
-}
-html[data-short-viewport="true"] .student-study-page .study-session-tools {
-  gap: 0;
-}
-html[data-short-viewport="true"] .student-study-page .study-session-tools > * + * {
-  margin-left: 6px;
-}
-html[data-short-viewport="true"] .chat-reading-area .chat-stream {
-  padding-bottom: 8px;
-}
-html[data-short-viewport="true"] .student-study-page .chat-controls {
-  margin-top: 4px;
-  padding-top: 2px;
-  row-gap: 4px;
-  column-gap: 6px;
-}
-html[data-short-viewport="true"] .student-study-page .chat-controls .el-textarea__inner {
-  height: 44px;
-  min-height: 44px !important;
-  padding: 4px 10px;
-  font-size: 14px;
-  line-height: 1.32;
-}
-html[data-short-viewport="true"] .student-study-page .chat-controls .chat-model-default-tag,
-html[data-short-viewport="true"] .student-study-page .chat-controls .chat-model-trigger small,
-html[data-short-viewport="true"] .student-study-page .chat-controls .deep-reasoning-control .reasoning-default {
-  display: none;
-}
-html[data-short-viewport="true"] .student-study-page .chat-controls .chat-composer-footer button.chat-model-trigger {
-  min-height: 34px;
-  height: 34px;
+/* ============ 无背景圆形叉叉关闭 IconButton（弹层/抽屉/对话框通用） ============ */
+.icon-btn-refresh {
   display: inline-flex;
   align-items: center;
-  padding: 4px 8px;
-}
-html[data-short-viewport="true"] .student-study-page .chat-controls .chat-composer-footer button.chat-model-trigger--problem {
-  border-color: #e4bcb4;
-  background: #fff6f4;
-  color: #a83227;
-}
-html[data-short-viewport="true"] .student-study-page .chat-controls .chat-composer-footer .chat-model-trigger strong {
-  display: flex;
-  align-items: center;
-  min-width: 0;
-  max-width: 100%;
-  font-size: 12.5px;
-  line-height: 1.2;
-}
-html[data-short-viewport="true"] .student-study-page .chat-controls .chat-composer-footer .deep-reasoning-control {
-  min-height: 34px;
-  height: 34px;
-  gap: 0;
-  font-size: 12.5px;
-}
-html[data-short-viewport="true"] .student-study-page .chat-controls .chat-composer-footer .deep-reasoning-control input {
-  width: 15px;
-  height: 15px;
-  margin: 0 4px 0 0;
-}
-html[data-short-viewport="true"] .student-study-page .chat-controls .formula-editor-actions {
-  gap: 0;
-}
-html[data-short-viewport="true"] .student-study-page .chat-controls .formula-editor-actions button,
-html[data-short-viewport="true"] .student-study-page .chat-controls .chat-composer-footer button {
-  min-height: 34px;
-  height: 34px;
-  padding: 4px 8px;
-  font-size: 12.5px;
-  line-height: 1.2;
-  white-space: nowrap;
-}
-html[data-short-viewport="true"] .student-study-page .chat-controls .chat-composer-footer .send-question-button {
-  min-width: 0;
-  padding: 4px 10px;
-}
-html[data-short-viewport="true"] .student-study-page .chat-controls .chat-composer-footer .composer-attachment-preview .composer-image-thumbnail {
+  justify-content: center;
+  flex: 0 0 auto;
   width: 34px;
-  min-width: 34px;
   height: 34px;
-  min-height: 34px;
-  padding: 2px;
+  padding: 0;
+  border: none;
+  border-radius: 50%;
+  background: transparent;
+  color: #1a1a1a;
+  cursor: pointer;
+  transition: transform 120ms var(--ease-out-quart);
 }
 
-@media (min-width: 761px) {
-  html[data-short-viewport="true"] .student-study-page .chat-controls .chat-composer-footer {
-    display: flex;
-    flex-direction: row;
-    align-items: center;
-    flex-wrap: nowrap;
-    gap: 0;
-  }
-  html[data-short-viewport="true"] .student-study-page .chat-controls .chat-composer-footer > * + * {
-    margin-left: 6px;
-  }
-  html[data-short-viewport="true"] .student-study-page .chat-controls .chat-composer-footer .chat-secondary-actions,
-  html[data-short-viewport="true"] .student-study-page .chat-controls .chat-composer-footer .composer-attachment-preview {
-    gap: 0;
-  }
-  html[data-short-viewport="true"] .student-study-page .chat-controls .chat-composer-footer .chat-secondary-actions > * + *,
-  html[data-short-viewport="true"] .student-study-page .chat-controls .chat-composer-footer .composer-attachment-preview > * + * {
-    margin-left: 4px;
-  }
-  html[data-short-viewport="true"] .student-study-page .chat-controls .chat-composer-footer .chat-model-trigger {
-    flex: 0 1 170px;
-    min-width: 76px;
-  }
-  html[data-short-viewport="true"] .student-study-page .chat-controls .chat-composer-footer .chat-primary-actions {
-    margin-left: auto;
-  }
+.icon-btn-refresh:active { transform: none; }
+
+.icon-btn-refresh:focus-visible {
+  outline: 2px solid var(--brand);
+  outline-offset: 2px;
 }
 
-/* Narrow short viewports (<= 760px, e.g. 640x250 / 720x250) or expanded sidebar <= 960px use a 2-row non-overlapping grid. */
-@media (max-width: 760px) {
-  html[data-short-viewport="true"] .student-study-page .chat-controls {
-    grid-template-columns: auto minmax(0, 1fr);
-    align-items: stretch;
-    row-gap: 3px;
-    column-gap: 6px;
-    overflow-y: visible;
-  }
-  html[data-short-viewport="true"] .student-study-page .chat-controls .chat-message-input,
-  html[data-short-viewport="true"] .student-study-page .chat-controls .stream-hint {
-    grid-column: 1 / -1;
-  }
-  html[data-short-viewport="true"] .student-study-page .chat-controls .formula-editor-actions {
-    grid-column: 1;
-    display: grid;
-    grid-template-columns: minmax(0, 1fr);
-    row-gap: 3px;
-    align-content: stretch;
-  }
-  html[data-short-viewport="true"] .student-study-page .chat-controls .formula-editor-actions button + button {
-    margin-left: 0;
-  }
-  html[data-short-viewport="true"] .student-study-page .chat-controls .chat-composer-footer {
-    grid-column: 2;
-    position: static;
-    display: grid;
-    grid-template-columns: minmax(0, 1fr) auto;
-    row-gap: 3px;
-    column-gap: 6px;
-    align-items: center;
-    min-width: 0;
-  }
-  html[data-short-viewport="true"] .student-study-page .chat-controls .chat-composer-footer .chat-model-trigger {
-    grid-column: 1;
-    grid-row: 1;
-    justify-self: start;
-    max-width: 100%;
-  }
-  html[data-short-viewport="true"] .student-study-page .chat-controls .chat-composer-footer .deep-reasoning-control {
-    grid-column: 2;
-    grid-row: 1;
-    justify-self: end;
-  }
-  html[data-short-viewport="true"] .student-study-page .chat-controls .chat-composer-footer .chat-secondary-actions {
-    grid-column: 1;
-    grid-row: 2;
-    display: flex;
-    flex-wrap: nowrap;
-    align-items: center;
-    min-width: 0;
-    gap: 0;
-  }
-  html[data-short-viewport="true"] .student-study-page .chat-controls .chat-composer-footer .chat-secondary-actions > * + *,
-  html[data-short-viewport="true"] .student-study-page .chat-controls .chat-composer-footer .composer-attachment-preview > * + * {
-    margin-left: 4px;
-  }
-  html[data-short-viewport="true"] .student-study-page .chat-controls .chat-composer-footer .composer-attachment-preview {
-    gap: 0;
-  }
-  html[data-short-viewport="true"] .student-study-page .chat-controls .chat-composer-footer .chat-primary-actions {
-    grid-column: 2;
-    grid-row: 2;
-    margin-left: 0;
-  }
+.icon-btn-refresh svg {
+  display: block;
+  width: 18px;
+  height: 18px;
 }
 
-@media (max-width: 960px) {
-  html[data-short-viewport="true"] .app-root:not(.app-root--sidebar-collapsed) .student-study-page .chat-controls {
-    grid-template-columns: auto minmax(0, 1fr);
-    align-items: stretch;
-    row-gap: 3px;
-    column-gap: 6px;
-    overflow-y: visible;
-  }
-  html[data-short-viewport="true"] .app-root:not(.app-root--sidebar-collapsed) .student-study-page .chat-controls .formula-editor-actions {
-    grid-column: 1;
-    display: grid;
-    grid-template-columns: minmax(0, 1fr);
-    row-gap: 3px;
-  }
-  html[data-short-viewport="true"] .app-root:not(.app-root--sidebar-collapsed) .student-study-page .chat-controls .formula-editor-actions button + button {
-    margin-left: 0;
-  }
-  html[data-short-viewport="true"] .app-root:not(.app-root--sidebar-collapsed) .student-study-page .chat-controls .chat-composer-footer {
-    grid-column: 2;
-    position: static;
-    display: grid;
-    grid-template-columns: minmax(0, 1fr) auto;
-    row-gap: 3px;
-    column-gap: 6px;
-    align-items: center;
-    min-width: 0;
-  }
-  html[data-short-viewport="true"] .app-root:not(.app-root--sidebar-collapsed) .student-study-page .chat-controls .chat-composer-footer > * + * {
-    margin-left: 0;
-  }
-  html[data-short-viewport="true"] .app-root:not(.app-root--sidebar-collapsed) .student-study-page .chat-controls .chat-composer-footer .chat-model-trigger {
-    grid-column: 1;
-    grid-row: 1;
-    justify-self: start;
-    max-width: 100%;
-  }
-  html[data-short-viewport="true"] .app-root:not(.app-root--sidebar-collapsed) .student-study-page .chat-controls .chat-composer-footer .deep-reasoning-control {
-    grid-column: 2;
-    grid-row: 1;
-    justify-self: end;
-  }
-  html[data-short-viewport="true"] .app-root:not(.app-root--sidebar-collapsed) .student-study-page .chat-controls .chat-composer-footer .chat-secondary-actions {
-    grid-column: 1;
-    grid-row: 2;
-  }
-  html[data-short-viewport="true"] .app-root:not(.app-root--sidebar-collapsed) .student-study-page .chat-controls .chat-composer-footer .chat-primary-actions {
-    grid-column: 2;
-    grid-row: 2;
-    margin-left: 0;
-  }
+.icon-btn-refresh:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
 }
 
-/* Extreme short viewport (<= 300px, e.g. 320dpi 853x250 / 853x230 / 640x250 keyboard open). */
-html[data-tight-viewport="true"] .student-study-page .chat-panel {
-  padding: 2px 10px 4px;
-  padding-bottom: max(4px, env(safe-area-inset-bottom, 0px));
-}
-html[data-tight-viewport="true"] .student-study-page .study-session-header {
-  margin-bottom: 2px;
-}
-html[data-tight-viewport="true"] .student-study-page .study-session-tools .el-select__wrapper,
-html[data-tight-viewport="true"] .student-study-page .study-tool-button {
-  min-height: 28px;
-  height: 28px;
-  font-size: 12.5px;
-}
-html[data-tight-viewport="true"] .chat-reading-area .chat-stream {
-  padding-bottom: 6px;
-}
-html[data-tight-viewport="true"] .student-study-page .chat-controls {
-  margin-top: 2px;
-  padding-top: 2px;
-  row-gap: 3px;
-}
-html[data-tight-viewport="true"] .student-study-page .chat-controls .el-textarea__inner {
-  height: 38px;
-  min-height: 38px !important;
-  padding: 2px 10px;
-  font-size: 13.5px;
-  line-height: 1.3;
-}
-html[data-tight-viewport="true"] .student-study-page .chat-controls .formula-editor-actions button,
-html[data-tight-viewport="true"] .student-study-page .chat-controls .chat-composer-footer button,
-html[data-tight-viewport="true"] .student-study-page .chat-controls .chat-composer-footer button.chat-model-trigger,
-html[data-tight-viewport="true"] .student-study-page .chat-controls .chat-composer-footer .deep-reasoning-control {
-  min-height: 30px;
-  height: 30px;
-  padding-top: 2px;
-  padding-bottom: 2px;
-  font-size: 12px;
-}
-html[data-tight-viewport="true"] .student-study-page .chat-controls .chat-composer-footer .composer-attachment-preview .composer-image-thumbnail {
-  width: 32px;
-  min-width: 32px;
-  height: 30px;
-  min-height: 30px;
-  padding: 2px;
-}
-
-/* JS-measured viewport rules for FormulaEditor & Feedback so visualViewport-only shrink in WebView 83 also compacts cleanly. */
-html[data-compact-viewport="true"] .formula-editor-dialog.el-dialog,
-html[data-compact-viewport="true"] .formula-help-dialog.el-dialog {
-  padding: 10px;
-}
-html[data-compact-viewport="true"] .formula-editor-dialog .el-dialog__body {
-  gap: 6px;
-}
-html[data-compact-viewport="true"] .formula-editor-dialog .formula-editor-toolbar {
-  max-height: 52px;
-  overflow-y: auto;
-}
-
-/* Keep repository information compact and hide it in short keyboard viewports. */
-.github-repo-text {
+.icon-btn-close {
   display: inline-flex;
   align-items: center;
-  max-width: 100%;
-  min-width: 0;
-  font-size: 11.5px;
-  line-height: 1.35;
-  user-select: text;
-}
-
-.github-repo-text__icon {
+  justify-content: center;
   flex: 0 0 auto;
-  margin-right: 5px;
+  width: 34px;
+  height: 34px;
+  padding: 0;
+  border: none;
+  border-radius: 50%;
+  background: transparent;
+  color: #1a1a1a;
+  cursor: pointer;
+  transition: background 150ms var(--ease-out-quart), transform 120ms var(--ease-out-quart);
 }
 
-.github-repo-text__address {
-  overflow-wrap: anywhere;
+.icon-btn-close:active {
+  /* 按压不位移不缩放、无背景（保持无底色叉叉） */
+  transform: none;
 }
 
-.github-repo-text--light {
-  color: var(--muted);
+.icon-btn-close:focus-visible {
+  outline: 2px solid var(--brand);
+  outline-offset: 2px;
 }
 
-.github-repo-text--dark {
-  color: #b7c8c0;
+.icon-btn-close svg {
+  display: block;
+  width: 18px;
+  height: 18px;
 }
 
-.login-hero-meta {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: space-between;
-  margin-top: -6px;
+/* ============ 弹出侧边栏：玻璃背板 + 反圆角（学习记录/学校通知/学科选择） ============ */
+/* 透明度加大（0.52）、模糊减小（10px）：背后页面透出但柔化；
+   overflow 放开供反圆角外伸（滚动全部由内层容器负责） */
+.study-history-drawer,
+.notices-popup,
+.subject-picker-popup {
+  --panel-fill: rgba(255, 255, 255, 0.78);
+  --panel-blur: blur(10px) saturate(1.05);
+  --corner-r: 28px;
+  background: var(--panel-fill) !important;
+  -webkit-backdrop-filter: var(--panel-blur);
+  backdrop-filter: var(--panel-blur);
+  overflow: visible !important;
 }
 
-.login-hero-meta > .login-note--hero {
-  flex: 1 1 148px;
-  min-width: 0;
-  margin: 6px 12px 0 0;
-  padding: 9px 12px;
-  font-size: 13px;
+/* 反圆角：开侧两角各一枚与面板同材质的圆角片，从面板盒外伸出，
+   凹弧（圆心在面板外那侧）把面板角外的四分之一圆包住——
+   面板边界经凹弧平滑接入屏幕边缘。mask 裁形（backdrop-filter 随 mask 裁剪） */
+.study-history-drawer::before,
+.study-history-drawer::after,
+.notices-popup::before,
+.notices-popup::after,
+.subject-picker-popup::before,
+.subject-picker-popup::after {
+  content: "";
+  position: absolute;
+  width: var(--corner-r);
+  height: var(--corner-r);
+  background: var(--panel-fill);
+  -webkit-backdrop-filter: var(--panel-blur);
+  backdrop-filter: var(--panel-blur);
+  pointer-events: none;
 }
 
-.login-hero-meta > .github-repo-text {
-  margin-top: 6px;
+/* 学习记录抽屉（左，全高）：开侧右上/右下，外片贴屏幕上下缘 */
+.study-history-drawer::before {
+  top: 0;
+  right: calc(var(--corner-r) * -1);
+  -webkit-mask-image: radial-gradient(circle at 100% 100%, transparent 0 calc(var(--corner-r) - 0.5px), #000 var(--corner-r));
+  mask-image: radial-gradient(circle at 100% 100%, transparent 0 calc(var(--corner-r) - 0.5px), #000 var(--corner-r));
 }
 
-.study-bottom-meta {
-  flex: 0 0 auto;
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: space-between;
-  padding-top: 4px;
-  border-top: 1px solid rgba(24, 33, 47, 0.08);
-  color: var(--muted);
-  font-size: 11.5px;
-  line-height: 1.35;
+.study-history-drawer::after {
+  bottom: 0;
+  right: calc(var(--corner-r) * -1);
+  -webkit-mask-image: radial-gradient(circle at 100% 0, transparent 0 calc(var(--corner-r) - 0.5px), #000 var(--corner-r));
+  mask-image: radial-gradient(circle at 100% 0, transparent 0 calc(var(--corner-r) - 0.5px), #000 var(--corner-r));
 }
 
-.study-bottom-meta__info {
-  min-width: 0;
-  margin-right: 12px;
+/* 学校通知抽屉（右，全高）：开侧左上/左下 */
+.notices-popup::before {
+  top: 0;
+  left: calc(var(--corner-r) * -1);
+  -webkit-mask-image: radial-gradient(circle at 0 100%, transparent 0 calc(var(--corner-r) - 0.5px), #000 var(--corner-r));
+  mask-image: radial-gradient(circle at 0 100%, transparent 0 calc(var(--corner-r) - 0.5px), #000 var(--corner-r));
 }
 
-@media (max-width: 640px) {
-  .study-bottom-meta__info {
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-  }
+.notices-popup::after {
+  bottom: 0;
+  left: calc(var(--corner-r) * -1);
+  -webkit-mask-image: radial-gradient(circle at 0 0, transparent 0 calc(var(--corner-r) - 0.5px), #000 var(--corner-r));
+  mask-image: radial-gradient(circle at 0 0, transparent 0 calc(var(--corner-r) - 0.5px), #000 var(--corner-r));
 }
 
-html[data-short-viewport="true"] .study-bottom-meta,
-html[data-tight-viewport="true"] .study-bottom-meta,
-html[data-short-viewport="true"] .github-repo-text,
-html[data-tight-viewport="true"] .github-repo-text {
-  display: none;
+/* 学科选择（底部全宽）：开侧左上/右上，外片贴屏幕左右缘。
+   自带 round 的 16px 凸角会让外片与面板接缝出豁口，改由反圆角接管角部 */
+.subject-picker-popup {
+  border-radius: 0 !important;
 }
 
-html[data-short-viewport="true"] .login-hero-meta > .login-note--hero,
-html[data-tight-viewport="true"] .login-hero-meta > .login-note--hero {
-  margin-right: 0;
-}
-html[data-compact-viewport="true"] .formula-editor-dialog .el-dialog__footer {
-  padding-top: 8px;
-}
-
-html[data-short-viewport="true"] .formula-editor-dialog.el-dialog,
-html[data-short-viewport="true"] .formula-help-dialog.el-dialog {
-  top: calc(var(--app-viewport-offset-top, 0px) + 4px);
-  height: calc(var(--app-viewport-height, 100vh) - 8px);
-  padding: 8px 10px;
-}
-html[data-short-viewport="true"] .formula-editor-dialog .el-dialog__header,
-html[data-short-viewport="true"] .formula-help-dialog .el-dialog__header {
-  padding: 0 28px 4px 0;
-}
-html[data-short-viewport="true"] .formula-editor-dialog .el-dialog__title,
-html[data-short-viewport="true"] .formula-help-dialog .el-dialog__title {
-  font-size: 15px;
-  line-height: 1.3;
-}
-html[data-short-viewport="true"] .formula-editor-dialog .el-dialog__headerbtn,
-html[data-short-viewport="true"] .formula-help-dialog .el-dialog__headerbtn {
-  top: 4px;
-  right: 4px;
-  width: 32px;
-  height: 32px;
-}
-html[data-short-viewport="true"] .formula-editor-dialog .el-dialog__body {
-  gap: 0;
-  padding: 2px;
-}
-html[data-short-viewport="true"] .formula-editor-dialog .el-dialog__body > * + * {
-  margin-top: 4px;
-}
-html[data-short-viewport="true"] .formula-editor-dialog .formula-editor-toolbar {
-  display: flex;
-  flex-wrap: nowrap;
-  gap: 0;
-  max-height: none;
-  overflow-x: auto;
-  overflow-y: hidden;
-  -webkit-overflow-scrolling: touch;
-}
-html[data-short-viewport="true"] .formula-editor-dialog .formula-editor-toolbar > button {
-  min-height: 30px;
-  height: 30px;
-  padding: 2px 8px;
-  font-size: 12px;
-  white-space: nowrap;
-  flex-shrink: 0;
-}
-html[data-short-viewport="true"] .formula-editor-dialog .formula-editor-toolbar > button + button {
-  margin-left: 4px;
-}
-html[data-short-viewport="true"] .formula-editor-dialog .formula-editor-tabs {
-  gap: 0;
-  flex-shrink: 0;
-}
-html[data-short-viewport="true"] .formula-editor-dialog .formula-editor-tabs button {
-  min-height: 28px;
-  height: 28px;
-  padding: 2px 12px;
-  font-size: 12px;
-}
-html[data-short-viewport="true"] .formula-editor-dialog .formula-editor-tabs button + button {
-  margin-left: 6px;
-}
-html[data-short-viewport="true"] .formula-editor-dialog .formula-structure {
-  flex-shrink: 0;
-}
-html[data-short-viewport="true"] .formula-editor-dialog .formula-editor-columns {
-  gap: 12px;
-  min-height: 0;
-}
-html[data-short-viewport="true"] .formula-editor-dialog .formula-editor-empty {
-  margin: 0;
-  padding: 6px 8px;
-  border: 1px solid var(--el-border-color);
-  border-radius: 8px;
-  flex: 1;
-}
-html[data-short-viewport="true"] .formula-editor-dialog .formula-editor-source,
-html[data-short-viewport="true"] .formula-editor-dialog .formula-editor-preview {
-  gap: 0;
-}
-html[data-short-viewport="true"] .formula-editor-dialog .formula-editor-source > * + *,
-html[data-short-viewport="true"] .formula-editor-dialog .formula-editor-preview > * + * {
-  margin-top: 4px;
-}
-html[data-short-viewport="true"] .formula-editor-dialog .formula-editor-source label,
-html[data-short-viewport="true"] .formula-editor-dialog .formula-editor-panel-label {
-  font-size: 12px;
-  line-height: 1.2;
-}
-html[data-short-viewport="true"] .formula-editor-dialog .formula-editor-source textarea {
-  min-height: 52px;
-  padding: 6px 8px;
-  font-size: 14px;
-  line-height: 1.4;
-}
-html[data-short-viewport="true"] .formula-editor-dialog .formula-editor-preview > .message-body {
-  padding: 6px 8px;
-  font-size: 14px;
-}
-html[data-short-viewport="true"] .formula-editor-dialog .el-dialog__footer,
-html[data-short-viewport="true"] .formula-help-dialog .el-dialog__footer {
-  padding: 4px 0 0;
-}
-html[data-short-viewport="true"] .formula-editor-dialog .el-dialog__footer button,
-html[data-short-viewport="true"] .formula-help-dialog .el-dialog__footer button {
-  min-height: 32px;
-  height: 32px;
-  padding: 4px 12px;
-  font-size: 13px;
-  white-space: nowrap;
-  flex-shrink: 0;
-}
-html[data-tight-viewport="true"] .formula-editor-dialog .formula-editor-toolbar > button {
-  min-height: 28px;
-  height: 28px;
-}
-html[data-tight-viewport="true"] .formula-editor-dialog .formula-editor-source > label,
-html[data-tight-viewport="true"] .formula-editor-dialog .formula-editor-panel-label {
-  display: none;
-}
-html[data-tight-viewport="true"] .formula-editor-dialog .formula-editor-source textarea {
-  min-height: 44px;
-}
-html[data-tight-viewport="true"] .formula-editor-dialog .formula-editor-note {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  min-width: 0;
+.subject-picker-popup::before {
+  top: calc(var(--corner-r) * -1);
+  left: 0;
+  -webkit-mask-image: radial-gradient(circle at 100% 0, transparent 0 calc(var(--corner-r) - 0.5px), #000 var(--corner-r));
+  mask-image: radial-gradient(circle at 100% 0, transparent 0 calc(var(--corner-r) - 0.5px), #000 var(--corner-r));
 }
 
-html[data-short-viewport="true"] .student-feedback-page .panel:first-child {
-  padding: 12px 14px;
+.subject-picker-popup::after {
+  top: calc(var(--corner-r) * -1);
+  right: 0;
+  -webkit-mask-image: radial-gradient(circle at 0 0, transparent 0 calc(var(--corner-r) - 0.5px), #000 var(--corner-r));
+  mask-image: radial-gradient(circle at 0 0, transparent 0 calc(var(--corner-r) - 0.5px), #000 var(--corner-r));
 }
-html[data-short-viewport="true"] .student-feedback-page .feedback-form {
-  margin-top: 10px;
-  gap: 10px;
+
+/* 出现/离场动画：非线性——入场强减速收尾（无过冲弹性），离场干脆 */
+.study-history-drawer.van-popup-slide-left-enter-active,
+.notices-popup.van-popup-slide-right-enter-active,
+.subject-picker-popup.van-popup-slide-bottom-enter-active {
+  transition: transform 0.5s cubic-bezier(0.16, 1, 0.3, 1) !important;
 }
-html[data-short-viewport="true"] .student-feedback-page textarea {
-  min-height: 84px;
+
+.study-history-drawer.van-popup-slide-left-leave-active,
+.notices-popup.van-popup-slide-right-leave-active,
+.subject-picker-popup.van-popup-slide-bottom-leave-active {
+  transition: transform 0.26s cubic-bezier(0.5, 0, 0.75, 0.4) !important;
 }
 
 /* Teach-back ("换我来讲") mode styles */

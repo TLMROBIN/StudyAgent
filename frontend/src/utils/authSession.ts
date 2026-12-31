@@ -64,6 +64,12 @@ export function storeAuthTokens(accessToken: string, refreshToken: string) {
   sessionExpiredNotified = false
   window.localStorage.setItem(ACCESS_TOKEN_STORAGE_KEY, accessToken)
   window.localStorage.setItem(REFRESH_TOKEN_STORAGE_KEY, refreshToken)
+  // 本机网关适配（VITE_TOKEN_COOKIE=1 时构建）：平台边缘会改写 Authorization 头，
+  // 令牌另存一份 cookie，由本地代理（host_frontend_gw.mjs）提升回 Authorization。
+  // 远端/生产构建不带此开关，不产生此 cookie，行为不变。
+  if (import.meta.env.VITE_TOKEN_COOKIE === '1') {
+    document.cookie = `studyagent-token=${accessToken}; path=/; SameSite=Lax`
+  }
 }
 
 export function clearSessionHints() {
@@ -83,6 +89,9 @@ export function clearStoredAuthTokens() {
   }
   window.localStorage.removeItem(ACCESS_TOKEN_STORAGE_KEY)
   window.localStorage.removeItem(REFRESH_TOKEN_STORAGE_KEY)
+  if (import.meta.env.VITE_TOKEN_COOKIE === '1') {
+    document.cookie = 'studyagent-token=; path=/; Max-Age=0'
+  }
 }
 
 export function resetSessionExpiredState() {

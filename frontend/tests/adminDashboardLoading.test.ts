@@ -31,6 +31,7 @@ try {
         if (args.path.endsWith('/auth')) return { contents: 'export const useAuthStore = () => ({ user: { role: "admin" } });' }
         if (args.path.endsWith('/api')) return { contents: 'export const { api, fetchTeacherIncentivePortraits } = globalThis.__dashboardTest; export const archiveAdminNotification = () => {}; export const createAdminNotification = () => {}; export const fetchAdminNotifications = () => {}; export const fetchStudentReflections = () => {}; export const praiseStudent = () => {}; export const updateAdminNotification = () => {};' }
         if (args.path.endsWith('/richText')) return { contents: 'export const renderRichText = (s) => s;' }
+        if (args.path.endsWith('/notify')) return { contents: 'export const confirmDialog = async () => false; export const infoDialog = async () => false; export const promptDialog = async () => null; export const toast = () => {}; export const toastError = () => {}; export const toastSuccess = () => {};' }
         if (args.path.endsWith('/subjectPieChart')) return { contents: 'export const buildSubjectPieModel = () => ({});' }
         return { contents: 'export default {};' }
       })

@@ -1,8 +1,8 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from 'vue'
-import { ElMessage } from 'element-plus'
 
 import { api } from '../utils/api'
+import { toastError, toastSuccess } from '../utils/notify'
 
 interface SubjectAvailability {
   available_subjects: string[]
@@ -43,9 +43,9 @@ async function saveSettings() {
   try {
     const { data } = await api.put<SubjectAvailability>('/admin/subjects', { enabled_subjects: enabled.value })
     applySettings(data)
-    ElMessage.success('学科设置已保存')
+    toastSuccess('学科设置已保存')
   } catch {
-    ElMessage.error('学科设置保存失败，请重试。')
+    toastError('学科设置保存失败，请重试。')
   } finally {
     saving.value = false
   }
@@ -55,7 +55,8 @@ onMounted(loadSettings)
 </script>
 
 <template>
-  <section class="panel" v-loading="loading">
+  <section class="panel">
+    <div v-if="loading" class="panel-loading" role="status">加载中…</div>
     <div class="panel-header panel-header--wrap">
       <div>
         <h2>学科启用</h2>
@@ -76,10 +77,27 @@ onMounted(loadSettings)
       <button type="button" class="ghost-button" @click="loadSettings">重试</button>
     </div>
     <template v-else-if="!loading">
-      <el-checkbox-group v-model="enabled" :disabled="saving" aria-label="启用的学科">
-        <el-checkbox v-for="subject in subjects" :key="subject" :value="subject" :label="subject" />
-      </el-checkbox-group>
+      <van-checkbox-group v-model="enabled" :disabled="saving" aria-label="启用的学科">
+        <div class="subject-check-grid">
+          <van-checkbox v-for="subject in subjects" :key="subject" :name="subject" shape="square">{{ subject }}</van-checkbox>
+        </div>
+      </van-checkbox-group>
       <p v-if="!enabled.length" class="panel-subcopy" role="status">未勾选任何学科，保存后学生将无法发起答疑。</p>
     </template>
   </section>
 </template>
+
+<style scoped>
+.subject-check-grid {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px 18px;
+  padding: 4px 0;
+}
+
+.panel-loading {
+  color: var(--muted, #909399);
+  font-size: 13px;
+  padding: 4px 0;
+}
+</style>

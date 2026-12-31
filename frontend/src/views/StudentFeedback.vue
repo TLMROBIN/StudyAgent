@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { prepareChatImageUpload } from '../utils/chatImageUpload'
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
-import { ElMessage } from 'element-plus'
+import { toastError, toastSuccess } from '../utils/notify'
 
 import {
   createFeedback,
@@ -98,7 +98,7 @@ async function loadFeedback() {
     unreadSummary.value.has_unread = unreadSummary.value.unread_feedback_replies + unreadSummary.value.unread_release_notes > 0
   } catch (error) {
     console.error(error)
-    ElMessage.error('反馈记录加载失败')
+    toastError('反馈记录加载失败')
   } finally {
     loading.value = false
   }
@@ -121,7 +121,7 @@ async function loadReleaseNotes() {
     unreadSummary.value.has_unread = unreadSummary.value.unread_feedback_replies + unreadSummary.value.unread_release_notes > 0
   } catch (error) {
     console.error(error)
-    ElMessage.error('更新日志加载失败')
+    toastError('更新日志加载失败')
   } finally {
     releaseNotesLoading.value = false
   }
@@ -165,7 +165,7 @@ async function markReleaseNoteItemRead(item: ReleaseNoteItem) {
 async function submitFeedback() {
   const text = content.value.trim()
   if (!text) {
-    ElMessage.info('请先填写反馈内容')
+    toast('请先填写反馈内容', 'info')
     return
   }
   saving.value = true
@@ -185,11 +185,11 @@ async function submitFeedback() {
     content.value = ''
     clearSelectedImages()
     persistDraft()
-    ElMessage.success('反馈已提交')
+    toastSuccess('反馈已提交')
     await loadFeedback()
   } catch (error) {
     console.error(error)
-    ElMessage.error(responseDetail(error, '反馈提交失败'))
+    toastError(responseDetail(error, '反馈提交失败'))
   } finally {
     saving.value = false
   }
@@ -213,7 +213,7 @@ async function addSelectedImages(event: Event) {
   try {
     for (const file of files) {
       if (selectedImages.value.length >= MAX_FEEDBACK_IMAGES) {
-        ElMessage.warning(`每次最多上传 ${MAX_FEEDBACK_IMAGES} 张图片`)
+        toast(`每次最多上传 ${MAX_FEEDBACK_IMAGES} 张图片`, 'warning')
         break
       }
       try {
@@ -226,7 +226,7 @@ async function addSelectedImages(event: Event) {
         })
         persistDraft()
       } catch (error) {
-        ElMessage.error(error instanceof Error ? error.message : '图片处理失败，请重试')
+        toastError(error instanceof Error ? error.message : '图片处理失败，请重试')
       }
     }
   } finally {
@@ -272,25 +272,13 @@ onMounted(() => {
       <div class="panel-header panel-header--wrap">
         <div>
           <h2>意见反馈</h2>
-          <p class="panel-subcopy">把使用中遇到的问题或建议发给管理员；管理员回复后会显示在这里。</p>
-          <p class="panel-subcopy">文字草稿会在当前标签页保留；图片可在切换页面后恢复，刷新或关闭应用后需重新选择。退出登录会清除草稿。</p>
         </div>
-        <div class="row-actions">
-          <button
-            :class="activeSection === 'feedback' ? 'primary-button' : 'ghost-button'"
-            @click="switchSection('feedback')"
-          >
-            意见反馈
-            <span v-if="hasUnreadFeedbackReplies" class="unread-dot unread-feedback-dot"></span>
-          </button>
-          <button
-            :class="activeSection === 'release-notes' ? 'primary-button' : 'ghost-button'"
-            @click="switchSection('release-notes')"
-          >
-            更新日志
-            <span v-if="hasUnreadReleaseNotes" class="unread-dot unread-release-dot"></span>
-          </button>
-          <button class="ghost-button" :disabled="loading || releaseNotesLoading" @click="activeSection === 'feedback' ? loadFeedback() : loadReleaseNotes()">刷新</button>
+        <div class="feedback-header-actions">
+          <div class="history-tabs feedback-section-tabs" role="tablist" aria-label="反馈分区">
+            <button type="button" role="tab" class="history-tab" :class="{ 'history-tab--active': activeSection === 'feedback' }" :aria-selected="activeSection === 'feedback'" @click="switchSection('feedback')">意见反馈<span v-if="hasUnreadFeedbackReplies" class="unread-dot unread-feedback-dot"></span></button>
+            <button type="button" role="tab" class="history-tab" :class="{ 'history-tab--active': activeSection === 'release-notes' }" :aria-selected="activeSection === 'release-notes'" @click="switchSection('release-notes')">更新日志<span v-if="hasUnreadReleaseNotes" class="unread-dot unread-release-dot"></span></button>
+          </div>
+          <button type="button" class="icon-btn-refresh" aria-label="刷新反馈" title="刷新" :disabled="loading || releaseNotesLoading" @click="activeSection === 'feedback' ? loadFeedback() : loadReleaseNotes()"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><path d="M21 3v6h-6"/></svg></button>
         </div>
       </div>
       <div v-if="activeSection === 'feedback'" class="detail-chip-group feedback-quota">
@@ -360,9 +348,17 @@ onMounted(() => {
             >×</button>
           </div>
         </div>
-        <el-dialog :model-value="draftImagePreview !== null" title="反馈图片预览" width="min(90vw, 720px)" append-to-body @update:model-value="draftImagePreview = null">
+        <van-dialog
+          :show="draftImagePreview !== null"
+          title="反馈图片预览"
+          class="feedback-preview-dialog"
+          :show-confirm-button="false"
+          :show-cancel-button="false"
+          :teleport="undefined"
+          @update:show="draftImagePreview = null"
+        >
           <img v-if="draftImagePreview" class="feedback-draft-preview" :src="draftImagePreview.url" :alt="draftImagePreview.file.name" />
-        </el-dialog>
+        </van-dialog>
         <div class="row-actions">
           <span class="panel-subcopy">{{ content.trim().length }}/1000</span>
           <button
@@ -379,11 +375,10 @@ onMounted(() => {
     <section v-if="activeSection === 'feedback'" class="panel">
       <div class="panel-header">
         <div>
-          <p class="eyebrow">History</p>
           <h2>我的反馈记录</h2>
         </div>
       </div>
-      <div v-loading="loading" class="table-like feedback-list">
+      <div v-if="!loading" class="table-like feedback-list">
         <article v-for="item in items" :key="item.id" class="table-row table-row-wrap feedback-row" @click="markFeedbackItemRead(item)">
           <div class="table-main table-main--grow">
             <strong class="feedback-history-content">
@@ -407,12 +402,11 @@ onMounted(() => {
     <section v-else class="panel">
       <div class="panel-header">
         <div>
-          <p class="eyebrow">Release Notes</p>
           <h2>更新日志</h2>
           <p class="panel-subcopy">查看管理员发布的功能更新、使用说明和重要调整。</p>
         </div>
       </div>
-      <div v-loading="releaseNotesLoading" class="table-like feedback-list">
+      <div v-if="!releaseNotesLoading" class="table-like feedback-list">
         <article
           v-for="item in releaseNotes"
           :key="item.id"
@@ -435,6 +429,20 @@ onMounted(() => {
 </template>
 
 <style scoped>
+.feedback-preview-dialog {
+  width: min(90vw, 720px);
+}
+
+.feedback-header-actions {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+
+/* 分区切换：M3 下划线 tab，压窄宽度 */
+.feedback-section-tabs { min-width: 220px; }
+.feedback-section-tabs .history-tab { min-height: 32px; display: inline-flex; align-items: center; justify-content: center; }
+
 .feedback-form {
   display: grid;
   gap: 14px;
@@ -463,9 +471,9 @@ onMounted(() => {
   gap: 6px;
   min-width: 0;
   padding: 8px;
-  border: 1px solid var(--line);
-  border-radius: 8px;
-  background: rgba(255, 255, 255, 0.9);
+  border: 0;
+  border-radius: 12px;
+  background: rgba(96, 116, 148, 0.1);
   color: var(--muted);
   text-decoration: none;
   cursor: pointer;
@@ -498,16 +506,18 @@ onMounted(() => {
 
 .feedback-image-remove {
   position: absolute;
-  top: 4px;
-  right: 4px;
-  min-width: 44px;
-  min-height: 44px;
-  border: 1px solid var(--line);
+  top: 2px;
+  right: 2px;
+  min-width: 40px;
+  min-height: 40px;
+  border: 0;
   border-radius: 50%;
-  background: #fff;
-  color: #334155;
-  font-size: 24px;
+  background: rgba(255, 255, 255, 0.92);
+  color: var(--ink);
+  font-size: 22px;
+  line-height: 1;
   cursor: pointer;
+  box-shadow: 0 1px 4px rgba(24, 33, 47, 0.14);
 }
 
 .feedback-draft-preview {
@@ -535,10 +545,10 @@ onMounted(() => {
   display: grid;
   gap: 6px;
   min-width: min(360px, 100%);
-  padding: 12px;
-  border: 1px solid var(--line);
-  border-radius: 8px;
-  background: rgba(15, 118, 110, 0.08);
+  padding: 14px 16px;
+  border: 0;
+  border-radius: 14px;
+  background: rgba(96, 116, 148, 0.1);
 }
 
 .feedback-reply p {

@@ -51,7 +51,7 @@ try {
 
   const view = await readFile(new URL('../src/views/StudentChat.vue', import.meta.url), 'utf8')
   assert.match(view, /if \(error\.code === 'topic_classifier_unavailable'\) return message/)
-  assert.match(view, /restoreSubmittedDraft\(\s*submissionDraftKey, revision\?\.text \?\? recovery\?\.message \?\? draftText,[\s\S]*?ElMessage\.error\(failureMessage\)/)
+  assert.match(view, /restoreSubmittedDraft\(\s*submissionDraftKey, revision\?\.text \?\? recovery\?\.message \?\? draftText,[\s\S]*?toastError\(failureMessage\)/)
   assert.match(view, /function restoreSubmittedDraft\([\s\S]*?setDraftInput\(value\)[\s\S]*?persistDraft\(value\)/)
 
   const repairMessage = '这一步暂时没能生成合适的引导。可以稍后重试，或说明你卡在上一问的哪一步。草稿已保留，本次不扣今日额度。'

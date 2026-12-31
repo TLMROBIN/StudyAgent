@@ -30,6 +30,9 @@ class Settings(BaseSettings):
     refresh_token_expire_days: int = Field(default=7, alias="REFRESH_TOKEN_EXPIRE_DAYS")
 
     oidc_enabled: bool = Field(default=False, alias="OIDC_ENABLED")
+    # 本机（无 Keycloak）临时登录开关：仅开放 /api/auth/local/login，默认关闭。
+    # 只应在宿主机直跑进程中经环境变量打开；Docker/远端生产保持默认。
+    local_password_login_enabled: bool = Field(default=False, alias="LOCAL_PASSWORD_LOGIN_ENABLED")
     oidc_issuer: str = Field(default="http://10.50.159.62/auth/realms/school-platform", alias="OIDC_ISSUER")
     oidc_client_id: str = Field(default="studyagent", alias="OIDC_CLIENT_ID")
     oidc_client_secret: str | None = Field(default=None, alias="OIDC_CLIENT_SECRET")

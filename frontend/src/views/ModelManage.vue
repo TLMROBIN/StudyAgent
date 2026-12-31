@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, onMounted, reactive, ref } from 'vue'
 import { isAxiosError } from 'axios'
-import { ElMessage, ElMessageBox } from 'element-plus'
+import { confirmDialog, toastError, toastSuccess } from '../utils/notify'
 
 import {
   createLLMModelConfig,
@@ -265,7 +265,7 @@ async function loadData() {
 
     if (accountsRes.status === 'rejected' || modelsRes.status === 'rejected') {
       loadError.value = '模型或供应商列表加载失败，请点击刷新重试。'
-      ElMessage.error('模型管理数据加载失败，请刷新重试')
+      toastError('模型管理数据加载失败，请刷新重试')
     }
 
     if (routingRes.status === 'fulfilled') {
@@ -302,7 +302,7 @@ async function saveRouting() {
       topic_fallback_keys: routeLists.topic_fallback_keys.filter(key => key !== topicPrimaryKey.value),
     })
     setRouting(updated)
-    ElMessage.success('模型用途已更新')
+    toastSuccess('模型用途已更新')
   } catch (error) {
     const detail = isAxiosError(error) ? error.response?.data?.detail : null
     routingError.value = typeof detail === 'string' ? detail : '无法保存模型用途，请刷新后重试'
@@ -487,11 +487,11 @@ async function submitAccount() {
   try {
     if (editingAccountId.value) {
       await updateLLMProviderAccount(editingAccountId.value, payload)
-      ElMessage.success('供应商账户已更新')
+      toastSuccess('供应商账户已更新')
     } else {
       const createdAccount = await createLLMProviderAccount({ ...payload, api_key: payload.api_key ?? '' })
       modelForm.provider_account_id = createdAccount.id
-      ElMessage.success('供应商账户已创建')
+      toastSuccess('供应商账户已创建')
     }
     accountOpen.value = false
     resetAccountForm()
@@ -579,13 +579,13 @@ async function submitModel() {
       const routeChange = changesDefaultProvider && original
         ? `${accountNames.value.get(original.provider_account_id)} / ${original.provider_model} → ${accountNames.value.get(payload.provider_account_id)} / ${payload.provider_model}`
         : `${currentName} → ${nextName}`
-      try {
-        await ElMessageBox.confirm(
-          `${routeChange}。此设置用于未手选模型的默认答疑。`,
-          '更改默认答疑模型',
-          { confirmButtonText: '确认更改', cancelButtonText: '返回编辑', type: 'warning' },
-        )
-      } catch {
+      const confirmedRoute = await confirmDialog({
+        title: '更改默认答疑模型',
+        message: `${routeChange}。此设置用于未手选模型的默认答疑。`,
+        confirmText: '确认更改',
+        cancelText: '返回编辑',
+      })
+      if (!confirmedRoute) {
         return
       }
     }
@@ -598,7 +598,7 @@ async function submitModel() {
       lastDefaultModelId.value = saved.id
     }
     modelOpen.value = false
-    ElMessage.success(modelId ? '模型配置已更新' : '模型配置已创建')
+    toastSuccess(modelId ? '模型配置已更新' : '模型配置已创建')
     await loadData()
   } catch (error) {
     const response = isAxiosError(error) ? error.response : undefined
@@ -649,13 +649,12 @@ async function deleteAccount(item: LLMProviderAccount) {
   if (deletingAccountId.value !== null) return
   deletingAccountId.value = item.id
   try {
-    try {
-      await ElMessageBox.confirm(
-        `确认删除供应商账户 ${item.display_name}？系统会检查模型配置和历史引用。`,
-        '删除供应商账户',
-        { confirmButtonText: '删除', cancelButtonText: '取消', type: 'warning' },
-      )
-    } catch {
+    const confirmedAccount = await confirmDialog({
+      title: '删除供应商账户',
+      message: `确认删除供应商账户 ${item.display_name}？系统会检查模型配置和历史引用。`,
+      confirmText: '删除',
+    })
+    if (!confirmedAccount) {
       return
     }
     try {
@@ -663,7 +662,7 @@ async function deleteAccount(item: LLMProviderAccount) {
     } catch (error) {
       const response = isAxiosError(error) ? error.response : undefined
       const detail = response?.data?.detail
-      ElMessage.error(
+      toastError(
         response?.status === 409 && typeof detail === 'string'
           ? detail
           : response?.status === 404
@@ -673,7 +672,7 @@ async function deleteAccount(item: LLMProviderAccount) {
       return
     }
     if (editingAccountId.value === item.id) resetAccountForm()
-    ElMessage.success('供应商账户已删除')
+    toastSuccess('供应商账户已删除')
     await loadData()
   } finally {
     deletingAccountId.value = null
@@ -686,15 +685,14 @@ async function deleteModel(item: LLMModelConfig) {
 
   deletingModelId.value = item.id
   try {
-    try {
-      await ElMessageBox.confirm(
-        `确认删除 ${item.display_name}？${report.hasHistoryLock
-          ? '将归档模型并保留历史答疑和用量统计。'
-          : '将移出模型列表与已分配的备用链、学生菜单。'}`,
-        '删除模型配置',
-        { confirmButtonText: '确认删除', cancelButtonText: '取消', type: 'warning' },
-      )
-    } catch {
+    const confirmedModel = await confirmDialog({
+      title: '删除模型配置',
+      message: `确认删除 ${item.display_name}？${report.hasHistoryLock
+        ? '将归档模型并保留历史答疑和用量统计。'
+        : '将移出模型列表与已分配的备用链、学生菜单。'}`,
+      confirmText: '确认删除',
+    })
+    if (!confirmedModel) {
       return
     }
 
@@ -702,7 +700,7 @@ async function deleteModel(item: LLMModelConfig) {
       await deleteLLMModelConfig(item.id)
     } catch (error) {
       const detail = isAxiosError(error) ? error.response?.data?.detail : null
-      ElMessage.error(typeof detail === 'string' ? detail : '无法删除模型，请刷新后重试')
+      toastError(typeof detail === 'string' ? detail : '无法删除模型，请刷新后重试')
       await loadData()
       return
     }
@@ -711,7 +709,7 @@ async function deleteModel(item: LLMModelConfig) {
     if (editingModelId.value === item.id) {
       modelOpen.value = false
     }
-    ElMessage.success(report.hasHistoryLock ? '模型已归档' : '模型已删除')
+    toastSuccess(report.hasHistoryLock ? '模型已归档' : '模型已删除')
     await loadData()
   } finally {
     deletingModelId.value = null
@@ -803,8 +801,8 @@ onMounted(() => {
       >恢复默认为 {{ modelName(lastDefault) }}</button>
     </section>
 
-    <el-tabs v-model="activeTab">
-      <el-tab-pane label="模型" name="models">
+    <van-tabs v-model:active="activeTab" class="model-tabs">
+      <van-tab title="模型" name="models">
         <form
           v-if="routing"
           id="routing-assignments-section"
@@ -821,12 +819,21 @@ onMounted(() => {
                 <input id="routing-restricted-toggle" v-model="routingRestricted" type="checkbox" :disabled="savingRouting" />
                 限定可选名单
               </label>
-              <el-select v-if="routingRestricted" v-model="studentModelKeys" multiple aria-label="学生可选模型" :disabled="savingRouting">
-                <el-option
+              <div v-if="routingRestricted" class="routing-model-picker" role="group" aria-label="学生可选模型">
+                <label
                   v-for="model in eligibleRoutingModels.filter(item => item.model_key !== routing?.defaultKey)"
-                  :key="model.model_key" :label="model.display_name" :value="model.model_key"
-                />
-              </el-select>
+                  :key="model.model_key"
+                  class="checkbox-label-inline"
+                >
+                  <input
+                    v-model="studentModelKeys"
+                    type="checkbox"
+                    :value="model.model_key"
+                    :disabled="savingRouting"
+                  />
+                  {{ model.display_name }}
+                </label>
+              </div>
             </fieldset>
             <fieldset>
               <legend><label for="topic-primary">学科判断主模型</label></legend>
@@ -1066,9 +1073,9 @@ onMounted(() => {
         </ul>
         <p v-else-if="!loading" class="model-note">暂无模型配置。先在供应商页保存账户，再添加模型。</p>
 
-      </el-tab-pane>
+      </van-tab>
 
-      <el-tab-pane label="供应商" name="accounts" lazy>
+      <van-tab title="供应商" name="accounts">
         <ul v-if="accounts.length" class="model-list" role="list" aria-label="供应商账户">
           <li v-for="item in accounts" :key="item.id" class="model-row account-row">
             <div class="model-identity">
@@ -1092,36 +1099,48 @@ onMounted(() => {
           </li>
         </ul>
         <p v-else-if="!loading" class="model-note">暂无供应商账户。</p>
-      </el-tab-pane>
+      </van-tab>
 
-      <el-tab-pane label="今日用量" name="usage" lazy>
-        <el-table :data="usage" stripe>
-          <el-table-column prop="model_key" label="内部模型 Key" min-width="140" />
-          <el-table-column prop="billing_mode" label="计费模式" width="120" />
-          <el-table-column prop="request_count" label="请求数" width="120" />
-          <el-table-column prop="total_tokens" label="Tokens" width="120" />
-        </el-table>
-      </el-tab-pane>
-    </el-tabs>
+      <van-tab title="今日用量" name="usage">
+        <table v-if="usage.length" class="usage-table" aria-label="今日用量">
+          <thead>
+            <tr><th scope="col">内部模型 Key</th><th scope="col">计费模式</th><th scope="col">请求数</th><th scope="col">Tokens</th></tr>
+          </thead>
+          <tbody>
+            <tr v-for="item in usage" :key="item.model_key">
+              <td>{{ item.model_key }}</td>
+              <td>{{ item.billing_mode }}</td>
+              <td>{{ item.request_count }}</td>
+              <td>{{ item.total_tokens }}</td>
+            </tr>
+          </tbody>
+        </table>
+        <p v-else class="model-note">今日暂无调用。</p>
+      </van-tab>
+    </van-tabs>
 
     <!-- 供应商弹窗 -->
-    <el-dialog
-      v-model="accountOpen"
+    <van-dialog
+      :show="accountOpen"
       :title="editingAccountId ? '编辑供应商账户' : '添加供应商'"
-      width="min(560px, 94vw)"
-      :close-on-click-modal="false"
-      :close-on-press-escape="!savingAccount"
-      :show-close="!savingAccount"
+      class="model-editor-dialog"
+      :show-confirm-button="false"
+      :show-cancel-button="false"
+      :close-on-click-overlay="false"
+      :teleport="undefined"
+      @update:show="accountOpen = $event"
     >
       <form class="model-editor" @submit.prevent="submitAccount">
         <div class="model-editor-fields">
           <label for="account-name">显示名称</label>
-          <el-input id="account-name" v-model="accountForm.display_name" maxlength="64" />
+          <input id="account-name" v-model="accountForm.display_name" class="model-input" type="text" maxlength="64" />
 
           <label for="account-provider">供应商标识</label>
-          <el-input
+          <input
             id="account-provider"
             v-model="accountForm.provider_name"
+            class="model-input"
+            type="text"
             maxlength="64"
             autocorrect="off"
             autocapitalize="none"
@@ -1129,9 +1148,11 @@ onMounted(() => {
           />
 
           <label for="account-url">Base URL</label>
-          <el-input
+          <input
             id="account-url"
             v-model="accountForm.base_url"
+            class="model-input"
+            type="text"
             maxlength="255"
             autocorrect="off"
             autocapitalize="none"
@@ -1139,21 +1160,21 @@ onMounted(() => {
           />
 
           <label for="account-key">API Key</label>
-          <el-input
+          <input
             id="account-key"
             v-model="accountForm.api_key"
+            class="model-input"
             type="password"
-            show-password
             autocomplete="new-password"
             :placeholder="editingAccountId ? '留空保留现有 Key（服务端不回显明文）' : '输入供应商 API Key'"
           />
 
           <label for="account-billing">账户计费类型</label>
-          <el-select id="account-billing" v-model="accountForm.account_billing_type">
-            <el-option label="Token Plan" value="token_plan" />
-            <el-option label="按量付费" value="pay_as_you_go" />
-            <el-option label="本地模型" value="local" />
-          </el-select>
+          <select id="account-billing" v-model="accountForm.account_billing_type" class="model-input model-select">
+            <option value="token_plan">Token Plan</option>
+            <option value="pay_as_you_go">按量付费</option>
+            <option value="local">本地模型</option>
+          </select>
 
           <label for="account-enabled">启用账户</label>
           <input id="account-enabled" v-model="accountForm.is_enabled" type="checkbox" class="model-toggle" />
@@ -1164,39 +1185,43 @@ onMounted(() => {
           <button class="primary-button" type="submit" :disabled="savingAccount">{{ accountSubmitText }}</button>
         </div>
       </form>
-    </el-dialog>
+    </van-dialog>
 
     <!-- 模型编辑弹窗 -->
-    <el-dialog
-      v-model="modelOpen"
+    <van-dialog
+      :show="modelOpen"
       :title="editingModelId ? '编辑模型' : '添加模型'"
-      width="min(660px, 94vw)"
-      :close-on-click-modal="false"
-      :close-on-press-escape="!savingModel"
-      :show-close="!savingModel"
+      class="model-editor-dialog model-editor-dialog--wide"
+      :show-confirm-button="false"
+      :show-cancel-button="false"
+      :close-on-click-overlay="false"
+      :teleport="undefined"
+      @update:show="modelOpen = $event"
     >
       <form class="model-editor" @submit.prevent="submitModel">
         <div class="model-editor-fields">
           <label for="model-provider">供应商账户</label>
-          <el-select
+          <select
             id="model-provider"
             v-model="modelForm.provider_account_id"
-            placeholder="选择供应商"
+            class="model-input model-select"
+            aria-label="选择供应商"
             @change="clearModelFieldError('provider_account_id')"
           >
-            <el-option
+            <option
               v-for="account in accounts"
               :key="account.id"
-              :label="`${account.display_name}${isAccountUsable(account) ? '' : '（未就绪）'}`"
               :value="account.id"
-            />
-          </el-select>
+            >{{ account.display_name }}{{ isAccountUsable(account) ? '' : '（未就绪）' }}</option>
+          </select>
 
           <label for="upstream-model">供应商模型 ID</label>
           <div class="field-stack">
-            <el-input
+            <input
               id="upstream-model"
               v-model="modelForm.provider_model"
+              class="model-input"
+              type="text"
               maxlength="128"
               autocorrect="off"
               autocapitalize="none"
@@ -1213,9 +1238,11 @@ onMounted(() => {
 
           <label for="model-key">内部模型 Key</label>
           <div class="field-stack">
-            <el-input
+            <input
               id="model-key"
               v-model="modelForm.model_key"
+              class="model-input"
+              type="text"
               maxlength="64"
               autocorrect="off"
               autocapitalize="none"
@@ -1243,37 +1270,39 @@ onMounted(() => {
           </div>
 
           <label for="model-name">显示名称</label>
-          <el-input
+          <input
             id="model-name"
             v-model="modelForm.display_name"
+            class="model-input"
+            type="text"
             maxlength="80"
             :aria-invalid="modelInvalidField === 'display_name' ? 'true' : undefined"
             @input="clearModelFieldError('display_name')"
           />
 
           <label for="model-description">描述</label>
-          <el-input id="model-description" v-model="modelForm.description" maxlength="255" />
+          <input id="model-description" v-model="modelForm.description" class="model-input" type="text" maxlength="255" />
 
           <label for="model-billing">计费模式</label>
-          <el-select id="model-billing" v-model="modelForm.billing_mode">
-            <el-option label="按请求次数" value="request_count" />
-            <el-option label="按 Token" value="token_usage" />
-            <el-option label="本地免费" value="free_local" />
-          </el-select>
+          <select id="model-billing" v-model="modelForm.billing_mode" class="model-input model-select">
+            <option value="request_count">按请求次数</option>
+            <option value="token_usage">按 Token</option>
+            <option value="free_local">本地免费</option>
+          </select>
 
           <template v-if="modelForm.billing_mode === 'request_count'">
             <label for="daily-requests">每人每日（次）</label>
-            <el-input-number id="daily-requests" v-model="modelForm.user_daily_request_limit" :min="1" controls-position="right" />
+            <input id="daily-requests" v-model.number="modelForm.user_daily_request_limit" class="model-input model-number" type="number" min="1" />
             <label for="rolling-requests">供应商每 5 小时（次）</label>
-            <el-input-number id="rolling-requests" v-model="modelForm.provider_rolling_5h_request_limit" :min="1" controls-position="right" placeholder="留空不限" />
+            <input id="rolling-requests" v-model.number="modelForm.provider_rolling_5h_request_limit" class="model-input model-number" type="number" min="1" placeholder="留空不限" />
             <label for="weekly-requests">供应商每周（次）</label>
-            <el-input-number id="weekly-requests" v-model="modelForm.provider_weekly_request_limit" :min="1" controls-position="right" placeholder="留空不限" />
+            <input id="weekly-requests" v-model.number="modelForm.provider_weekly_request_limit" class="model-input model-number" type="number" min="1" placeholder="留空不限" />
           </template>
           <template v-if="modelForm.billing_mode === 'token_usage'">
             <label for="daily-tokens">每人每日（Token）</label>
-            <el-input-number id="daily-tokens" v-model="modelForm.user_daily_token_limit" :min="1" controls-position="right" />
+            <input id="daily-tokens" v-model.number="modelForm.user_daily_token_limit" class="model-input model-number" type="number" min="1" />
             <label for="completion-tokens">单次输出（Token）</label>
-            <el-input-number id="completion-tokens" v-model="modelForm.max_completion_tokens" :min="1" controls-position="right" />
+            <input id="completion-tokens" v-model.number="modelForm.max_completion_tokens" class="model-input model-number" type="number" min="1" />
           </template>
 
           <label for="model-cache">缓存命中计入额度</label>
@@ -1325,7 +1354,7 @@ onMounted(() => {
           <button class="primary-button" type="submit" :disabled="savingModel">{{ modelSubmitText }}</button>
         </div>
       </form>
-    </el-dialog>
+    </van-dialog>
   </section>
 </template>
 
@@ -1408,13 +1437,13 @@ onMounted(() => {
 }
 .inline-guide-btn:hover {
   background: #eff7f4;
-  border-color: #0f766e;
+  border-color: #3d3d3d;
 }
 .inline-guide-btn:focus-visible,
 .model-workspace button:focus-visible,
 .model-workspace summary:focus-visible,
 .route-settings:focus-visible {
-  outline: 2px solid #0f766e;
+  outline: 2px solid #3d3d3d;
   outline-offset: 2px;
 }
 .restore-button {
@@ -1433,7 +1462,7 @@ onMounted(() => {
 .model-row {
   grid-template-columns: minmax(210px, 0.9fr) minmax(300px, 1.55fr) minmax(220px, 0.95fr);
   padding: 14px 0;
-  border-top: 1px solid var(--line, #dce5df);
+  border-top: 1px solid var(--line, #dce3e8);
 }
 .account-row {
   grid-template-columns: minmax(200px, 1fr) minmax(180px, 1fr) auto;
@@ -1485,8 +1514,8 @@ onMounted(() => {
 }
 .legacy-pill {
   background: #edf2f7;
-  color: #334155;
-  border: 1px solid #cbd5e1;
+  color: #3d3d3d;
+  border: 1px solid #cccccc;
 }
 .stage-list {
   display: grid;
@@ -1504,7 +1533,7 @@ onMounted(() => {
   background: #fefcf3;
 }
 .stage-card--muted {
-  border-color: #e2e8f0;
+  border-color: #e3e3e3;
   background: #f8fafc;
 }
 .stage-head {
@@ -1560,14 +1589,14 @@ onMounted(() => {
   border: 1px solid #d5dde8;
   background: #f4f7fb;
   font-size: 12px;
-  color: #334155;
+  color: #3d3d3d;
 }
 .history-badge {
   flex: 0 0 auto;
   padding: 1px 6px;
   border-radius: 4px;
-  background: #e2e8f0;
-  color: #1e293b;
+  background: #e3e3e3;
+  color: #262626;
   font-weight: 700;
   font-size: 11px;
 }
@@ -1622,8 +1651,8 @@ onMounted(() => {
   color: #854d0e;
 }
 .blocker-chip--history {
-  background: #e2e8f0;
-  color: #334155;
+  background: #e3e3e3;
+  color: #3d3d3d;
 }
 .blocker-summary {
   margin: 0;
@@ -1690,9 +1719,9 @@ onMounted(() => {
   border: 1px solid #f4c2c2;
 }
 .probe-pill--untested {
-  background: #f1f5f9;
-  color: #475569;
-  border: 1px solid #cbd5e1;
+  background: #f2f2f2;
+  color: #565656;
+  border: 1px solid #cccccc;
 }
 .probe-error-detail {
   margin: 0;
@@ -1745,7 +1774,7 @@ onMounted(() => {
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  color: var(--ink, #202a26);
+  color: var(--ink, #20242b);
   font-weight: 600;
 }
 .model-editor {
@@ -1785,7 +1814,7 @@ onMounted(() => {
   width: 18px;
   height: 18px;
   margin-top: 6px;
-  accent-color: #0f766e;
+  accent-color: #3d3d3d;
 }
 .form-error {
   margin: 0;
@@ -1797,7 +1826,7 @@ onMounted(() => {
   flex-wrap: wrap;
   gap: 8px;
   justify-content: flex-end;
-  border-top: 1px solid var(--line, #dce5df);
+  border-top: 1px solid var(--line, #dce3e8);
   padding: 8px 0 0;
 }
 .route-settings {
@@ -1805,7 +1834,7 @@ onMounted(() => {
   gap: 0.6rem;
   justify-items: start;
   padding: 10px;
-  border: 1px solid var(--line, #dce5df);
+  border: 1px solid var(--line, #dce3e8);
   border-radius: 8px;
   background: #fafcfb;
 }
@@ -1815,7 +1844,7 @@ onMounted(() => {
 }
 .route-settings h3 {
   font-size: 16px;
-  color: var(--ink, #202a26);
+  color: var(--ink, #20242b);
 }
 .route-settings .el-select {
   width: min(100%, 28rem);
@@ -1906,5 +1935,76 @@ onMounted(() => {
   .route-actions button {
     min-height: 44px;
   }
+}
+
+/* ---- Vant 化新增控件样式 ---- */
+.model-tabs {
+  --van-tabs-bottom-margin: 0;
+  margin-bottom: 14px;
+}
+
+.usage-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 14px;
+}
+
+.usage-table th,
+.usage-table td {
+  padding: 8px 10px;
+  border-bottom: 1px solid var(--line);
+  text-align: left;
+  overflow-wrap: anywhere;
+}
+
+.usage-table th {
+  color: var(--muted);
+  font-weight: 600;
+}
+
+.routing-model-picker {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px 16px;
+  padding: 8px 0;
+}
+
+.model-input {
+  width: 100%;
+  min-height: 40px;
+  padding: 7px 10px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: #fff;
+  color: var(--ink);
+  font: inherit;
+  box-sizing: border-box;
+}
+
+.model-input:focus {
+  border-color: rgba(51, 65, 85, 0.62);
+  outline: none;
+  box-shadow: var(--focus-ring);
+}
+
+.model-select {
+  appearance: auto;
+}
+
+.model-number {
+  max-width: 200px;
+}
+
+.model-editor-dialog {
+  width: min(94vw, 560px);
+}
+
+.model-editor-dialog--wide {
+  width: min(94vw, 660px);
+}
+
+.model-editor-dialog :deep(.van-dialog__content) {
+  max-height: 76vh;
+  overflow-y: auto;
 }
 </style>

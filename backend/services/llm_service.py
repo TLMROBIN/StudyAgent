@@ -1442,6 +1442,10 @@ class LLMService:
             provider_name == "302ai" and model.lower() == "glm-5.3-flash"
         ):
             return {"thinking": {"type": "enabled" if deep_reasoning else "disabled"}}
+        if model.lower() == "glm-4.5-flash":
+            # 智谱 GLM-4.5-Flash：混合推理，thinking.type enabled/disabled；
+            # 官方 2026-01-30 下线后自动路由 GLM-4.7-Flash（同样支持该参数）
+            return {"thinking": {"type": "enabled" if deep_reasoning else "disabled"}}
         return {}
 
     @staticmethod

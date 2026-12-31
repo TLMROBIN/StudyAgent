@@ -61,7 +61,7 @@ for (const selector of ['.history-drawer-content .conversation-list', '.chat-str
 }
 
 const suggestedReplyRule = ruleFor('.suggested-reply-chip')
-assert.match(suggestedReplyRule, /min-height:\s*44px/, 'suggested replies should meet the touch target baseline')
+assert.match(suggestedReplyRule, /min-height:\s*40px/, 'suggested replies should keep a compact one-line touch target')
 
 const cropHandleRule = ruleFor('.image-cropper__handle')
 assert.match(cropHandleRule, /width:\s*44px/, 'crop resize handle should expose a 44px touch target')
@@ -69,7 +69,7 @@ assert.match(cropHandleRule, /height:\s*44px/, 'crop resize handle should expose
 
 assert.match(
   studentChatSource,
-  /<el-drawer[\s\S]*?v-model="historyOpen"[\s\S]*?class="study-history-drawer"/,
+  /<van-popup[\s\S]*?:show="historyOpen"[\s\S]*?class="study-history-drawer"/,
   'conversation history should be an on-demand drawer',
 )
 assert.doesNotMatch(
@@ -78,7 +78,7 @@ assert.doesNotMatch(
   'conversation history should not permanently consume the study viewport',
 )
 assert.match(studentChatSource, /class="study-session-header"/, 'student task mode should have a focused session header')
-assert.match(studentChatSource, /class="session-subject-select"/, 'subject should stay visible near the session title')
+assert.match(studentChatSource, /class="[^"]*session-subject-select"/, 'subject should stay visible near the session title')
 assert.match(studentChatSource, /subject:\s*'物理'/, 'the first session should default to the only subject with a complete knowledge base')
 assert.doesNotMatch(studentChatSource, /class="chat-model-select"/, 'model selection should not be exposed in the primary student flow')
 assert.match(
@@ -93,7 +93,7 @@ assert.doesNotMatch(
 )
 assert.match(studentChatSource, /return replies\.slice\(0, 3\)/, 'suggested replies should stay within the working-memory limit')
 assert.match(studentChatSource, /class="chat-empty-state"/, 'first use should provide a meaningful empty state')
-assert.match(studentChatSource, /STARTER_PROMPTS/, 'first use should provide concrete starting prompts')
+assert.doesNotMatch(studentChatSource, /STARTER_PROMPTS/, 'empty state should not push canned starter prompts')
 assert.match(studentChatSource, /role="log"[\s\S]*?aria-live="off"/, 'chat chunks should not trigger repeated live announcements')
 assert.match(
   studentChatSource,
@@ -105,7 +105,9 @@ assert.doesNotMatch(studentChatSource, /class="student-notice-bar"/, 'school not
 assert.doesNotMatch(styles, /notice-marquee/, 'school notices should not animate continuously')
 
 assert.match(appSource, /saved === null \? window\.location\.pathname\.includes\('\/student'\)/, 'sidebar should collapse by default while allowing manual expansion')
-assert.match(appSource, /chatView\?\.openHistory/, 'history should live in the sidebar')
+assert.match(studentChatSource, /class="session-menu" role="menu"/, 'chat quick actions (history/new/notice/guide) should live in the more menu')
+assert.match(studentChatSource, /class="study-tool-button session-more-trigger"/, 'the more entry should be an icon trigger in the session header')
+assert.doesNotMatch(appSource, /chatView\?\.openHistory/, 'sidebar should no longer bridge chat quick actions')
 assert.match(studentChatSource, /class="chat-return-latest"/, 'return-to-latest should float over the reading area')
 
 assert.match(
@@ -115,7 +117,7 @@ assert.match(
 )
 assert.match(
   styles,
-  /@media \(min-width:\s*641px\) and \(max-width:\s*1080px\) and \(max-height:\s*620px\)[\s\S]*?\.chat-controls \.chat-message-input \.el-textarea__inner\s*\{[\s\S]*?height:\s*56px/,
+  /@media \(min-width:\s*641px\) and \(max-width:\s*1080px\) and \(max-height:\s*620px\)[\s\S]*?\.chat-composer \.chat-message-input--vant\s*\{[\s\S]*?max-height:\s*72px/,
   'low-height landscape tablets should compact the composer without hiding it',
 )
 assert.match(

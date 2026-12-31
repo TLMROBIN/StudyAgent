@@ -1,8 +1,7 @@
 <script setup lang="ts">
 import { onMounted, reactive, ref } from 'vue'
-import { ElMessage } from 'element-plus'
-
 import { api } from '../utils/api'
+import { toastError } from '../utils/notify'
 
 interface ArchiveMessage {
   id: number
@@ -90,7 +89,7 @@ async function loadArchive() {
     pageSize.value = data.page_size
   } catch (error) {
     console.error(error)
-    ElMessage.error('会话归档加载失败')
+    toastError('会话归档加载失败')
   } finally {
     loading.value = false
   }
@@ -127,7 +126,7 @@ async function exportArchive() {
     URL.revokeObjectURL(url)
   } catch (error) {
     console.error(error)
-    ElMessage.error('导出失败')
+    toastError('导出失败')
   } finally {
     exporting.value = false
   }
@@ -150,13 +149,14 @@ onMounted(loadArchive)
         </div>
       </div>
       <div class="toolbar toolbar-wrap">
-        <el-input v-model="filters.student_name" class="toolbar-field" clearable placeholder="学生姓名" @keyup.enter="applyFilters" />
-        <el-input v-model="filters.student_id" class="toolbar-field" clearable placeholder="学生 ID" @keyup.enter="applyFilters" />
-        <el-input v-model="filters.subject" class="toolbar-field" clearable placeholder="学科" @keyup.enter="applyFilters" />
-        <el-select v-model="filters.deleted_by_student" class="toolbar-field" clearable placeholder="清除状态">
-          <el-option label="学生已清除" value="true" />
-          <el-option label="仍在学生端显示" value="false" />
-        </el-select>
+        <input v-model="filters.student_name" class="toolbar-field toolbar-field--input" placeholder="学生姓名" aria-label="学生姓名" @keyup.enter="applyFilters" />
+        <input v-model="filters.student_id" class="toolbar-field toolbar-field--input" placeholder="学生 ID" aria-label="学生 ID" @keyup.enter="applyFilters" />
+        <input v-model="filters.subject" class="toolbar-field toolbar-field--input" placeholder="学科" aria-label="学科" @keyup.enter="applyFilters" />
+        <select v-model="filters.deleted_by_student" class="toolbar-field toolbar-field--input" aria-label="清除状态">
+          <option value="">全部状态</option>
+          <option value="true">学生已清除</option>
+          <option value="false">仍在学生端显示</option>
+        </select>
         <button class="primary-button" @click="applyFilters">应用筛选</button>
       </div>
     </section>
@@ -164,17 +164,24 @@ onMounted(loadArchive)
     <section class="panel">
       <div class="archive-pagination">
         <p class="panel-subcopy">共 {{ total }} 条归档会话</p>
-        <el-pagination
-          v-model:current-page="page"
-          v-model:page-size="pageSize"
-          class="table-pagination"
-          :disabled="loading"
-          :page-sizes="[10, 20, 50, 100]"
-          :total="total"
-          layout="sizes, prev, pager, next, jumper"
-          @current-change="handlePageChange"
-          @size-change="handlePageSizeChange"
-        />
+        <div class="table-pagination archive-pagination__controls">
+          <van-pagination
+            v-model:current-page="page"
+            :total-items="total"
+            :items-per-page="pageSize"
+            :show-page-size="3"
+            force-ellipses
+            :disabled="loading"
+            @change="handlePageChange"
+          />
+          <label class="archive-page-size">
+            每页
+            <select :value="pageSize" :disabled="loading" aria-label="每页条数" @change="handlePageSizeChange(Number(($event.target as HTMLSelectElement).value))">
+              <option v-for="size in [10, 20, 50, 100]" :key="size" :value="size">{{ size }}</option>
+            </select>
+            条
+          </label>
+        </div>
       </div>
       <div class="table-like">
         <article v-for="item in rows" :key="item.id" class="task-card">
@@ -216,5 +223,39 @@ onMounted(loadArchive)
 
 .table-pagination {
   margin-left: auto;
+}
+
+.archive-pagination__controls {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  flex-wrap: wrap;
+}
+
+.archive-page-size {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--muted);
+  font-size: 13px;
+}
+
+.archive-page-size select {
+  min-height: 36px;
+  padding: 4px 8px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: #fff;
+  font: inherit;
+}
+
+.toolbar-field--input {
+  min-height: 40px;
+  padding: 6px 10px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: #fff;
+  color: var(--ink);
+  font: inherit;
 }
 </style>

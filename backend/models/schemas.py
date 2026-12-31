@@ -56,6 +56,11 @@ class RefreshTokenRequest(BaseModel):
     refresh_token: str
 
 
+class LocalLoginResponse(TokenResponse):
+    """本机临时登录响应：在标准 TokenResponse 上附加 role，便于前端决定跳转目标。"""
+    role: str
+
+
 class LogoutRequest(BaseModel):
     refresh_token: str = ""
 

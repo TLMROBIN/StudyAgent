@@ -1,0 +1,62 @@
+# 本机（云电脑 Docker）适配层：端口全部落在 8000~10000 段，去 GPU，精简挂载与依赖。
+# 用法见项目根 .env 头注释。不要把冻结基线的端口（8080/3000/9090 等）加回来。
+# 注意：compose 对多文件 ports 是合并语义，必须用 !override 标签整段替换。
+#
+# 依赖预装：backend/worker 的镜像用 backend/Dockerfile.local 构建（ requirements.local.txt，
+# 不含 torch/paddle/MinerU），构建完成后每次 up -d 直接用缓存镜像，秒级启动。
+
+services:
+  backend:
+    build:
+      context: .
+      dockerfile: backend/Dockerfile.local
+    image: studyagent-backend:latest
+    pull_policy: never            # 本机镜像预构建；up -d 缺镜像才需 docker compose build backend
+    gpus: !override []          # 必须整段替换：合并语义会保留基础层 gpus: all，触发宿机 NVIDIA 钩子在 create 时报错
+    depends_on: !override        # 本机不起 postgres（backend 用 SQLite，见 .env DATABASE_URL）
+      - redis
+    volumes:
+      - ./:/app                  # 精简：去掉 modelscope/huggingface 缓存与 mineru-docker.json 挂载
+    environment:
+      NVIDIA_VISIBLE_DEVICES: void   # 无 GPU 宿机上让 nvidia 钩子直接跳过（留 all 会 fail in create）
+      INTEGRATION_INTERNAL_BIND: "127.0.0.1:9443"   # 9443 冻结基线未占用，保持环回即可
+  worker:
+    build:
+      context: .
+      dockerfile: backend/Dockerfile.local
+    image: studyagent-worker:latest
+    pull_policy: never
+    gpus: !override []
+    depends_on: !override
+      - redis
+    healthcheck: !override      # 基础版查 CUDA 快照，本机无 GPU 恒 unhealthy；改为 Celery 可导入性检查
+      test:
+        - CMD-SHELL
+        - python -c "from backend.tasks.celery_app import celery_app"
+      interval: 60s
+      timeout: 15s
+      retries: 3
+      start_period: 40s
+    environment:
+      NVIDIA_VISIBLE_DEVICES: void
+    volumes:
+      - ./:/app
+
+  nginx:
+    image: studyagent-nginx:latest
+    build:
+      context: .
+      dockerfile: nginx/Dockerfile
+    pull_policy: never            # 前端镜像预构建；改前端后才需要 docker compose build nginx
+    ports: !override
+      - "127.0.0.1:8098:80"      # 前端入口（8080 被 Rammerhead 网关占用）
+
+  prometheus:
+    ports: !override
+      - "127.0.0.1:9091:9090"    # 9090 被 sandbox-proxy 占用
+
+  grafana:
+    ports: !override
+      - "127.0.0.1:9101:3000"    # 3000 被网关占用；GRAFANA_PORT 已同步改为 9101
+
+  # internal-tls / integration-tls 档案本机用不到，保持不启动
