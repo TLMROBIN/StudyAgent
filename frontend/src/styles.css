@@ -4722,7 +4722,7 @@ summary,
   flex-direction: column;
   border-radius: 20px;
   padding: 28px 28px 22px;
-  box-shadow: 0 24px 64px rgba(0, 0, 0, 0.16), 0 6px 16px rgba(0, 0, 0, 0.08);
+  box-shadow: none;
   overflow: hidden;
 }
 
