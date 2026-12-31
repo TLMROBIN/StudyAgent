@@ -3652,43 +3652,49 @@ onMounted(async () => {
         </div>
         <RouterLink :to="`${accountPath}/growth`" class="incentive-summary-card" @click="historyOpen = false">
           <div class="incentive-cell">
-            <svg class="incentive-ring" viewBox="0 0 44 44" role="img" :aria-label="`成长积分 ${incentiveSummary.total_points}，升到下一级还差 ${incentiveSummary.next_level_points ?? 0} 分`">
-              <circle class="incentive-ring__track" cx="22" cy="22" r="19"/>
-              <circle
-                class="incentive-ring__value"
-                cx="22" cy="22" r="19"
-                :stroke-dasharray="`${2 * Math.PI * 19}`"
-                :stroke-dashoffset="ringDashOffset(growthProgress.points)"
-              />
-            </svg>
-            <div class="incentive-cell__num">{{ incentiveSummary.total_points }}</div>
+            <div class="incentive-ring-wrap">
+              <svg class="incentive-ring" viewBox="0 0 44 44" role="img" :aria-label="`成长积分 ${incentiveSummary.total_points}，升到下一级还差 ${incentiveSummary.next_level_points ?? 0} 分`">
+                <circle class="incentive-ring__track" cx="22" cy="22" r="19"/>
+                <circle
+                  class="incentive-ring__value"
+                  cx="22" cy="22" r="19"
+                  :stroke-dasharray="`${2 * Math.PI * 19}`"
+                  :stroke-dashoffset="ringDashOffset(growthProgress.points)"
+                />
+              </svg>
+              <div class="incentive-cell__num">{{ incentiveSummary.total_points }}</div>
+            </div>
             <div class="incentive-cell__label">成长积分</div>
           </div>
           <div class="incentive-cell">
-            <svg class="incentive-ring" viewBox="0 0 44 44" role="img" :aria-label="`等级 L${incentiveSummary.level}`">
-              <circle class="incentive-ring__track" cx="22" cy="22" r="19"/>
-              <circle
-                class="incentive-ring__value"
-                cx="22" cy="22" r="19"
-                :stroke-dasharray="`${2 * Math.PI * 19}`"
-                :stroke-dashoffset="ringDashOffset(growthProgress.level)"
-              />
-            </svg>
-            <div class="incentive-cell__num">L{{ incentiveSummary.level }}</div>
+            <div class="incentive-ring-wrap">
+              <svg class="incentive-ring" viewBox="0 0 44 44" role="img" :aria-label="`等级 L${incentiveSummary.level}`">
+                <circle class="incentive-ring__track" cx="22" cy="22" r="19"/>
+                <circle
+                  class="incentive-ring__value"
+                  cx="22" cy="22" r="19"
+                  :stroke-dasharray="`${2 * Math.PI * 19}`"
+                  :stroke-dashoffset="ringDashOffset(growthProgress.level)"
+                />
+              </svg>
+              <div class="incentive-cell__num">L{{ incentiveSummary.level }}</div>
+            </div>
             <div class="incentive-cell__label">等级</div>
           </div>
           <div class="incentive-cell">
-            <svg class="incentive-ring" viewBox="0 0 44 44" role="img" :aria-label="`连续学习 ${incentiveSummary.current_streak_days} 天`">
-              <circle class="incentive-ring__track" cx="22" cy="22" r="19"/>
-              <circle
-                class="incentive-ring__value"
-                cx="22" cy="22" r="19"
-                :stroke-dasharray="`${2 * Math.PI * 19}`"
-                :stroke-dashoffset="ringDashOffset(growthProgress.streak)"
-              />
-            </svg>
-            <div class="incentive-cell__num">{{ incentiveSummary.current_streak_days }} 天</div>
-            <div class="incentive-cell__label">连续学习</div>
+            <div class="incentive-ring-wrap">
+              <svg class="incentive-ring" viewBox="0 0 44 44" role="img" :aria-label="`连续学习 ${incentiveSummary.current_streak_days} 天`">
+                <circle class="incentive-ring__track" cx="22" cy="22" r="19"/>
+                <circle
+                  class="incentive-ring__value"
+                  cx="22" cy="22" r="19"
+                  :stroke-dasharray="`${2 * Math.PI * 19}`"
+                  :stroke-dashoffset="ringDashOffset(growthProgress.streak)"
+                />
+              </svg>
+              <div class="incentive-cell__num">{{ incentiveSummary.current_streak_days }}</div>
+            </div>
+            <div class="incentive-cell__label">连续学习（天）</div>
           </div>
         </RouterLink>
         <div v-if="!visibleConversations.length" class="history-empty-state">
